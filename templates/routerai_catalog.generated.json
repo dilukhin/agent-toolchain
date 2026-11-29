@@ -3,7 +3,7 @@
   "schema": 1,
   "source_url": "https://routerai.ru/api/v1/models",
   "source_state": "live",
-  "observed_at": "2026-11-28T11:43:49Z",
+  "observed_at": "2026-11-29T11:55:24Z",
   "models": {
     "aion-labs/aion-2.0": {
       "name": "AionLabs: Aion-2.0",
@@ -2444,9 +2444,9 @@
         "tokenizer": "DeepSeek"
       },
       "pricing": {
-        "prompt": "0.00000347839571352",
-        "completion": "0.00000695679142704",
-        "input_cache_read": "0.000000695679142704"
+        "prompt": "0.00000244520886792",
+        "completion": "0.00000489041773584",
+        "input_cache_read": "0.000000489041773584"
       },
       "pricing_units": {
         "prompt": "token",
@@ -2517,9 +2517,9 @@
         "tokenizer": "DeepSeek"
       },
       "pricing": {
-        "prompt": "0.000034365591331344",
-        "completion": "0.000068731182662688",
-        "input_cache_read": "0.000002863799277612"
+        "prompt": "0.00003112587675288",
+        "completion": "0.00006225175350576",
+        "input_cache_read": "0.00000257847499728"
       },
       "pricing_units": {
         "prompt": "token",
@@ -4413,9 +4413,9 @@
         "tokenizer": "Gemma"
       },
       "pricing": {
-        "prompt": "0.000010695516",
-        "completion": "0.0000363647544",
-        "input_cache_read": "0.000010695516"
+        "prompt": "0.0000112302918",
+        "completion": "0.00001882410816",
+        "input_cache_read": "0.00000566862348"
       },
       "pricing_units": {
         "prompt": "token",
@@ -7260,28 +7260,6 @@
       "pricing_units": {
         "prompt": "token",
         "seconds": "second",
-        "completion": "token"
-      }
-    },
-    "moonshotai/kimi-k2": {
-      "name": "MoonshotAI: Kimi K2 0711",
-      "created": 1752263252,
-      "context_length": 131072,
-      "architecture": {
-        "input_modalities": [
-          "text"
-        ],
-        "output_modalities": [
-          "text"
-        ],
-        "tokenizer": "Other"
-      },
-      "pricing": {
-        "prompt": "0.0000609644412",
-        "completion": "0.000245996868"
-      },
-      "pricing_units": {
-        "prompt": "token",
         "completion": "token"
       }
     },
