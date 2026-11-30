@@ -3,7 +3,7 @@
   "schema": 1,
   "source_url": "https://routerai.ru/api/v1/models",
   "source_state": "live",
-  "observed_at": "2026-11-29T11:55:24Z",
+  "observed_at": "2026-11-30T13:38:45Z",
   "models": {
     "aion-labs/aion-2.0": {
       "name": "AionLabs: Aion-2.0",
@@ -2444,9 +2444,9 @@
         "tokenizer": "DeepSeek"
       },
       "pricing": {
-        "prompt": "0.00000244520886792",
-        "completion": "0.00000489041773584",
-        "input_cache_read": "0.000000489041773584"
+        "prompt": "0.00000860989038",
+        "completion": "0.00001721978076",
+        "input_cache_read": "0.000001721978076"
       },
       "pricing_units": {
         "prompt": "token",
@@ -2468,9 +2468,9 @@
         "tokenizer": "DeepSeek"
       },
       "pricing": {
-        "prompt": "0.00000533192863632",
-        "completion": "0.00001599578590896",
-        "input_cache_read": "0.000000169652274792"
+        "prompt": "0.00000823554732",
+        "completion": "0.00001647109464",
+        "input_cache_read": "0.000001647109464"
       },
       "pricing_units": {
         "prompt": "token",
@@ -2517,9 +2517,9 @@
         "tokenizer": "DeepSeek"
       },
       "pricing": {
-        "prompt": "0.00003112587675288",
-        "completion": "0.00006225175350576",
-        "input_cache_read": "0.00000257847499728"
+        "prompt": "0.000131356979754",
+        "completion": "0.0002256390228456",
+        "input_cache_read": "0.0000299474448"
       },
       "pricing_units": {
         "prompt": "token",
@@ -2541,9 +2541,9 @@
         "tokenizer": "DeepSeek"
       },
       "pricing": {
-        "prompt": "0.00009862891470432",
-        "completion": "0.00029588674411296",
-        "input_cache_read": "0.000003138192740592"
+        "prompt": "0.00009882656784",
+        "completion": "0.00029647970352",
+        "input_cache_read": "0.000003294218928"
       },
       "pricing_units": {
         "prompt": "token",
@@ -2566,9 +2566,9 @@
         "tokenizer": "DeepSeek"
       },
       "pricing": {
-        "prompt": "0.0000059648892732",
-        "completion": "0.0000238595570928",
-        "input_cache_read": "0.000000119297785464"
+        "prompt": "0.00001647109464",
+        "completion": "0.00004941328392",
+        "input_cache_read": "0.0000004941328392"
       },
       "pricing_units": {
         "prompt": "token",
@@ -4387,8 +4387,8 @@
         "tokenizer": "Gemma"
       },
       "pricing": {
-        "prompt": "0.000005347758",
-        "completion": "0.0000203214804",
+        "prompt": "0.0000050311707264",
+        "completion": "0.0000181331778264",
         "input_cache_read": "0.0000013369395"
       },
       "pricing_units": {
@@ -4413,9 +4413,9 @@
         "tokenizer": "Gemma"
       },
       "pricing": {
-        "prompt": "0.0000112302918",
-        "completion": "0.00001882410816",
-        "input_cache_read": "0.00000566862348"
+        "prompt": "0.000010695516",
+        "completion": "0.0000363647544",
+        "input_cache_read": "0.000010695516"
       },
       "pricing_units": {
         "prompt": "token",
@@ -4843,30 +4843,6 @@
         "prompt": "0.00000673817508",
         "completion": "0.00002021452524",
         "input_cache_read": "0.000001347635016"
-      },
-      "pricing_units": {
-        "prompt": "token",
-        "completion": "token",
-        "input_cache_read": "token"
-      }
-    },
-    "inclusionai/ling-3.0-tiny": {
-      "name": "inclusionAI: Ling 3.0 Tiny",
-      "created": 1786034890,
-      "context_length": 262144,
-      "architecture": {
-        "input_modalities": [
-          "text"
-        ],
-        "output_modalities": [
-          "text"
-        ],
-        "tokenizer": "Other"
-      },
-      "pricing": {
-        "prompt": "0.0000016043274",
-        "completion": "0.0000048129822",
-        "input_cache_read": "0.00000032086548"
       },
       "pricing_units": {
         "prompt": "token",
@@ -6068,29 +6044,6 @@
       },
       "pricing_units": {
         "prompt": "token",
-        "completion": "token"
-      }
-    },
-    "minimax/hailuo-2.3": {
-      "name": "MiniMax: Hailuo 2.3",
-      "created": 1776702740,
-      "architecture": {
-        "input_modalities": [
-          "text",
-          "image"
-        ],
-        "output_modalities": [
-          "video"
-        ]
-      },
-      "pricing": {
-        "prompt": "0.0",
-        "seconds": "8.738236572",
-        "completion": "0.0"
-      },
-      "pricing_units": {
-        "prompt": "token",
-        "seconds": "second",
         "completion": "token"
       }
     },
@@ -7798,36 +7751,13 @@
         ]
       },
       "pricing": {
-        "prompt": "0.0003561606828",
-        "seconds": "0.0003561606828",
+        "prompt": "0.000355625907",
+        "seconds": "0.000355625907",
         "completion": "0.0"
       },
       "pricing_units": {
         "prompt": "token",
         "seconds": "second",
-        "completion": "token"
-      }
-    },
-    "nvidia/nemotron-3.5-content-safety": {
-      "name": "NVIDIA: Nemotron 3.5 Content Safety",
-      "created": 1780581864,
-      "context_length": 131072,
-      "architecture": {
-        "input_modalities": [
-          "text",
-          "image"
-        ],
-        "output_modalities": [
-          "text"
-        ],
-        "tokenizer": "Other"
-      },
-      "pricing": {
-        "prompt": "0.000021391032",
-        "completion": "0.000021391032"
-      },
-      "pricing_units": {
-        "prompt": "token",
         "completion": "token"
       }
     },
@@ -7894,8 +7824,8 @@
         ]
       },
       "pricing": {
-        "prompt": "0.001782589565172",
-        "seconds": "0.001782589565172",
+        "prompt": "0.0017821403535",
+        "seconds": "0.0017821403535",
         "completion": "0.0"
       },
       "pricing_units": {
@@ -11218,9 +11148,9 @@
         "tokenizer": "Qwen3"
       },
       "pricing": {
-        "prompt": "0.0000085564128",
-        "completion": "0.0000139041708",
-        "input_cache_read": "0.0000042782064"
+        "prompt": "0.00000812859216",
+        "completion": "0.00001197897792",
+        "input_cache_read": "0.00000737990604"
       },
       "pricing_units": {
         "prompt": "token",
@@ -13318,7 +13248,7 @@
       "pricing": {
         "prompt": "0.00000280757295",
         "completion": "0.0000112302918",
-        "input_cache_read": "0.000001403786475"
+        "input_cache_read": "0.0000012577926816"
       },
       "pricing_units": {
         "prompt": "token",
@@ -14672,9 +14602,9 @@
         "tokenizer": "Other"
       },
       "pricing": {
-        "prompt": "0.000096131297808",
-        "completion": "0.000302126935968",
-        "input_cache_read": "0.0000178529553072"
+        "prompt": "0.000096259644",
+        "completion": "0.000310169964",
+        "input_cache_read": "0.0000096259644"
       },
       "pricing_units": {
         "prompt": "token",
@@ -14696,9 +14626,9 @@
         "tokenizer": "Other"
       },
       "pricing": {
-        "prompt": "0.00002021452524",
-        "completion": "0.00006353136504",
-        "input_cache_read": "0.000003754126116"
+        "prompt": "0.0000601622775",
+        "completion": "0.000192519288",
+        "input_cache_read": "0.0000112302918"
       },
       "pricing_units": {
         "prompt": "token",
@@ -14720,9 +14650,9 @@
         "tokenizer": "Other"
       },
       "pricing": {
-        "prompt": "0.000007476165684",
-        "completion": "0.000149737224",
-        "input_cache_read": "0.000007369210524"
+        "prompt": "0.000007465470168",
+        "completion": "0.0001411808112",
+        "input_cache_read": "0.000007518947748"
       },
       "pricing_units": {
         "prompt": "token",
@@ -15025,9 +14955,9 @@
         "tokenizer": "DeepSeek"
       },
       "pricing": {
-        "prompt": "0.00009862891470432",
-        "completion": "0.00029588674411296",
-        "input_cache_read": "0.000003138192740592"
+        "prompt": "0.00009882656784",
+        "completion": "0.00029647970352",
+        "input_cache_read": "0.000003294218928"
       },
       "pricing_units": {
         "prompt": "token",
@@ -15289,9 +15219,9 @@
         "tokenizer": "Other"
       },
       "pricing": {
-        "prompt": "0.000007476165684",
-        "completion": "0.000149737224",
-        "input_cache_read": "0.000007369210524"
+        "prompt": "0.000007465470168",
+        "completion": "0.0001411808112",
+        "input_cache_read": "0.000007518947748"
       },
       "pricing_units": {
         "prompt": "token",
