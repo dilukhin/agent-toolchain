@@ -2,18 +2,18 @@
   "_managed_notice": "НЕ РЕДАКТИРОВАТЬ ВРУЧНУЮ. Этот файл и ветка automation/routerai-status полностью принадлежат автоматизации обновления RouterAI. Здесь хранится машинно-читаемое состояние последней попытки, последней успешной проверки, опубликованных данных и кандидата. Подробности, решённые проблемы и схема повторного применения: docs/routerai_refresh_status_design_ru.md. Штатный ручной запуск полного обновления: gh workflow run routerai_catalog.yml --repo dilukhin/agent-toolchain --ref main",
   "schema": 1,
   "owner": "agent-toolchain:routerai-status:v1",
-  "updated_at": "2026-12-01T21:07:50Z",
+  "updated_at": "2026-12-02T10:41:15Z",
   "published": {
-    "catalog_observed_at": "2026-08-29T07:50:20Z",
-    "main_sha": "48b02a7ebaf5500dc8e25889964a4c69a17a6ef7"
+    "catalog_observed_at": "2026-12-01T21:02:06Z",
+    "main_sha": "540f940b6346acfef8740501bf9ab03c9e60c18c"
   },
   "last_successful_check": {
-    "at": "2026-12-01T21:02:08Z",
+    "at": "2026-12-02T10:35:15Z",
     "catalog_changed": true
   },
   "last_attempt": {
-    "at": "2026-12-01T21:07:50Z",
-    "trigger": "schedule",
+    "at": "2026-12-02T10:41:15Z",
+    "trigger": "push",
     "status": "failed",
     "phase": "publish-prices",
     "error": {
@@ -23,9 +23,9 @@
     }
   },
   "candidate": {
-    "catalog_observed_at": "2026-12-01T21:02:06Z",
-    "branch_sha": "8e04b87ad92eb1d69ad383630f53561ac2c254f6",
-    "pr_number": 34,
+    "catalog_observed_at": "2026-12-02T10:35:13Z",
+    "branch_sha": "8e28cafca847f7ff16324fcd900ee8e5470cba85",
+    "pr_number": 134,
     "validation": "success"
   }
 }
