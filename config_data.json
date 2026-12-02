@@ -28,12 +28,33 @@
       "price_input_rub_per_1m": 35,
       "price_output_rub_per_1m": 96
     },
-    "anthropic/claude-opus-4.7": {
+    "~anthropic/claude-opus-latest": {
       "description": "Топовая модель для сложного агентного программирования",
-      "name": "Anthropic Claude Opus 4.7 [топ код/агент, 540/2699 ₽]",
-      "price_input_rub_per_1m": 540,
-      "price_output_rub_per_1m": 2699,
-      "cache_read_rub_per_1m": 54
+      "name": "Anthropic Claude Opus Latest [топ код/агент, 432/2159 ₽]",
+      "price_input_rub_per_1m": 432,
+      "price_output_rub_per_1m": 2159,
+      "cache_read_rub_per_1m": 22
+    },
+    "~anthropic/claude-sonnet-latest": {
+      "description": "Быстрая универсальная модель для кодинга и агентных задач",
+      "name": "Anthropic Claude Sonnet Latest [код/агент, 216/1080 ₽]",
+      "price_input_rub_per_1m": 216,
+      "price_output_rub_per_1m": 1080,
+      "cache_read_rub_per_1m": 11
+    },
+    "~anthropic/claude-fable-latest": {
+      "description": "Модель для сложного анализа и агентной работы",
+      "name": "Anthropic Claude Fable Latest [сложные задачи, 864/4318 ₽]",
+      "price_input_rub_per_1m": 864,
+      "price_output_rub_per_1m": 4318,
+      "cache_read_rub_per_1m": 22
+    },
+    "~anthropic/claude-haiku-latest": {
+      "description": "Быстрая и недорогая модель для простых задач",
+      "name": "Anthropic Claude Haiku Latest [дешёвая быстрая, 11/54 ₽]",
+      "price_input_rub_per_1m": 11,
+      "price_output_rub_per_1m": 54,
+      "cache_read_rub_per_1m": 1
     },
     "qwen/qwen3.6-plus": {
       "description": "Основная рабочая модель для OpenCode",
@@ -42,12 +63,12 @@
       "price_output_rub_per_1m": 211,
       "cache_read_rub_per_1m": 4
     },
-    "deepseek/deepseek-v4-pro": {
+    "~deepseek/deepseek-v4-pro-latest": {
       "description": "Сильная reasoning/code модель",
-      "name": "DeepSeek V4 Pro [reasoning, 120/238 ₽]",
-      "price_input_rub_per_1m": 120,
-      "price_output_rub_per_1m": 238,
-      "cache_read_rub_per_1m": 30
+      "name": "DeepSeek V4 Pro Latest [reasoning, 88/263 ₽]",
+      "price_input_rub_per_1m": 88,
+      "price_output_rub_per_1m": 263,
+      "cache_read_rub_per_1m": 9
     },
     "minimax/minimax-m2.7": {
       "description": "Дешёвая рабочая модель",
@@ -55,19 +76,19 @@
       "price_input_rub_per_1m": 65,
       "price_output_rub_per_1m": 194
     },
-    "z-ai/glm-5": {
+    "~z-ai/glm-latest": {
       "description": "Для архитектора/ревьюера: планирование, декомпозиция",
-      "name": "GLM-5 [архитектор, 65/207 ₽]",
-      "price_input_rub_per_1m": 65,
-      "price_output_rub_per_1m": 207,
-      "cache_read_rub_per_1m": 13
+      "name": "GLM Latest [архитектор, 8/142 ₽]",
+      "price_input_rub_per_1m": 8,
+      "price_output_rub_per_1m": 142,
+      "cache_read_rub_per_1m": 8
     },
-    "moonshotai/kimi-k2.5": {
+    "~moonshotai/kimi-latest": {
       "description": "Запасная агентная для tool-use и анализа кода",
-      "name": "Kimi K2.5 [агентная, 54/270 ₽]",
-      "price_input_rub_per_1m": 54,
-      "price_output_rub_per_1m": 270,
-      "cache_read_rub_per_1m": 16
+      "name": "Kimi Latest [агентная, 27/972 ₽]",
+      "price_input_rub_per_1m": 27,
+      "price_output_rub_per_1m": 972,
+      "cache_read_rub_per_1m": 11
     },
     "z-ai/glm-5-turbo": {
       "description": "Дорогой fallback для длинных цепочек",

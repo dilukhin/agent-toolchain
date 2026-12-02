@@ -7,11 +7,13 @@ bash -n "$SCRIPT_DIR/setup_linux.sh"
 bash -n "$SCRIPT_DIR/install_bmad_linux.sh" 2>/dev/null || true
 bash -n "$SCRIPT_DIR/validate_setup.sh"
 python3 -m py_compile "$SCRIPT_DIR/setup_core.py" "$SCRIPT_DIR/setup_lib.py" "$SCRIPT_DIR/setup_migration.py" "$SCRIPT_DIR/setup_runtime.py" "$SCRIPT_DIR/setup_inventory.py"
-python3 - <<'PY' "$SCRIPT_DIR/config_data.json"
+python3 - <<'PY' "$SCRIPT_DIR/config_data.json" "$SCRIPT_DIR/templates/routerai_model_policy.json"
 import json, sys
 with open(sys.argv[1], encoding="utf-8") as fh:
     data=json.load(fh)
-assert len(data["models"]) == 13
+with open(sys.argv[2], encoding="utf-8") as fh:
+    policy=json.load(fh)
+assert policy["models"] and set(data["models"]) == set(policy["models"]), "RouterAI models differ from policy"
 skills=data["bmad"]["skills"]
 assert skills and len(skills) == len(set(skills))
 assert data["managed_environment"]["owned_skills"] == ["remote-long-running"]
@@ -142,7 +144,7 @@ python3 "${core_args[@]}" > "$test_root/install.out"
 for skill in ssh-relay remote-long-running recovery-mode risk-gate safe-cli unknown-system-safety; do
   [[ -f "$skills_dir/$skill/SKILL.md" ]]
 done
-node -e 'const fs=require("node:fs"); const d=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); if(Object.keys(d.provider.routerai.models).length!==13) process.exit(1)' "$config_dir/opencode.jsonc"
+node -e 'const fs=require("node:fs"); const d=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); const p=JSON.parse(fs.readFileSync(process.argv[2],"utf8")); const actual=Object.keys(d.provider.routerai.models).sort(); const expected=Object.keys(p.models).sort(); if(JSON.stringify(actual)!==JSON.stringify(expected)) { console.error("Installed RouterAI models differ from policy"); process.exit(1); }' "$config_dir/opencode.jsonc" "$SCRIPT_DIR/templates/routerai_model_policy.json"
 [[ "$(wc -l < "$config_dir/AGENTS.md")" -le 12 ]]
 grep -q '^configured.*OpenCode config' "$test_root/install.out"
 grep -q '^configured.*ownership manifest' "$test_root/install.out"
