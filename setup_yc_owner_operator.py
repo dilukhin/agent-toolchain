@@ -70,7 +70,9 @@ def report_summary(path):
                     library.require(info.file_size <= MAX_FILE and not (info.flag_bits & 1)
                                     and info.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED),
                                     'YC59_REPORT_ARCHIVE_INVALID')
-                    files[name] = archive.read(info)
+                    with archive.open(info) as stream:
+                        files[name] = stream.read(MAX_FILE + 1)
+                    library.require(len(files[name]) == info.file_size, 'YC59_REPORT_ARCHIVE_INVALID')
         except zipfile.BadZipFile as error:
             raise ValueError('YC59_REPORT_ARCHIVE_INVALID') from error
     records = {name: json.loads(raw.decode('utf-8-sig'), object_pairs_hook=_report_fields,
@@ -127,6 +129,7 @@ def _describe_projection(projection):
                     and all(re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,49}', item) for item in ids)
                     and vm['folder_id'] == disk['folder_id'] == snapshot['folder_id']
                     and disk['instance_ids'] == [vm['id']] and snapshot['source_disk_id'] == disk['id']
+                    and re.fullmatch(r'[1-9][0-9]{0,18}', disk['size']) and snapshot['disk_size'] == disk['size']
                     and vm['selected_disk_role'] in roles and disk['status'] in statuses and snapshot['status'] in statuses
                     and projection['snapshot_ready'] is (disk['status'] == snapshot['status'] == 'READY'),
                     'YC59_REPORT_PROJECTION_INVALID')

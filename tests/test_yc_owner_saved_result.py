@@ -20,8 +20,8 @@ def report(role='boot', status='READY'):
     projection = {
         'schema': 'yc-snapshot-projection/v1', 'representation': 'compute-rest-json/v1',
         'vm': {'id': vm, 'folder_id': 'folder', 'selected_disk_role': role},
-        'disk': {'id': disk, 'folder_id': 'folder', 'instance_ids': [vm], 'status': 'READY'},
-        'snapshot': {'id': snap, 'folder_id': 'folder', 'source_disk_id': disk, 'status': status},
+        'disk': {'id': disk, 'folder_id': 'folder', 'instance_ids': [vm], 'status': 'READY', 'size': '4096'},
+        'snapshot': {'id': snap, 'folder_id': 'folder', 'source_disk_id': disk, 'status': status, 'disk_size': '4096'},
         'restore_verified': False, 'snapshot_ready': status == 'READY',
     }
     value = {'state': 'consumed', 'ok': True, 'logical_reads_completed': 3,
@@ -102,5 +102,22 @@ class SavedResultTests(unittest.TestCase):
                         raw = '{"exit_code":1,' + raw[1:]
                     (Path(tmp) / (name + '.json')).write_text(raw, encoding='utf-8')
                 rc, text, err = self.invoke('--report', tmp)
+                self.assertEqual((rc, text), (2, ''))
+                self.assertIn('YC59_REPORT_UNCONFIRMED', err)
+
+    def test_archive_with_duplicate_or_oversized_member(self):
+        for duplicate in (True, False):
+            with self.subTest(duplicate=duplicate), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / 'report.zip'
+                with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as archive:
+                    for name, record in report().items():
+                        raw = json.dumps(record)
+                        if name == 'status' and not duplicate:
+                            raw += ' ' * (128 * 1024)
+                        archive.writestr(name + '.json', raw)
+                    if duplicate:
+                        with self.assertWarns(UserWarning):
+                            archive.writestr('status.json', '{}')
+                rc, text, err = self.invoke('--report', str(path))
                 self.assertEqual((rc, text), (2, ''))
                 self.assertIn('YC59_REPORT_UNCONFIRMED', err)
