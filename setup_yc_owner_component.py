@@ -236,6 +236,10 @@ def add_cli_parser(sub):
     actions = command.add_subparsers(dest="yc_owner_command", required=True)
     for name in ("plan", "check", "stage", "apply"):
         actions.add_parser(name)
+    summary = actions.add_parser("result", help="показать сохранённый результат YC59")
+    source = summary.add_mutually_exclusive_group(required=True)
+    source.add_argument("--r11b", action="store_true", help="показать опубликованный итог R11b")
+    source.add_argument("--report", type=Path, metavar="PATH", help="прочитать сохранённый отчёт (каталог или ZIP)")
     reader = actions.add_parser("read", help="один запрос чтения с подтверждением в отдельной консоли владельца")
     reader.add_argument("--owner-sid", required=True)
 
@@ -243,6 +247,17 @@ def add_cli_parser(sub):
 def run_cli(args):
     try:
         action = args.yc_owner_command
+        if action == "result":
+            import setup_yc_owner_operator as operator
+            if args.r11b:
+                print(operator.R11B_RESULT)
+                return 0
+            try:
+                print(operator.report_summary(args.report))
+            except (ComponentConflict, OSError, ValueError, KeyError, TypeError, RecursionError):
+                print("YC59_REPORT_UNCONFIRMED: недостаточно согласованных данных. Облачный запрос не повторялся.", file=sys.stderr)
+                return 2
+            return 0
         if action == "apply":
             import setup_yc_owner_release as release
             # Stage client libraries and exact bootstrap data, never start under
