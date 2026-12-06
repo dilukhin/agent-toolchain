@@ -69,7 +69,11 @@ toolchainctl update --apply  обновить core и затем примени�
 
 Обычные `check`/`apply`/`updates`/`update` и ранние ошибки оставляют identity один раз в stderr. Для `opencode-proxied` и `codex-proxied` собственная версия доступна через `--wrapper-version`, структурированные метаданные — через `--health-json`; `--version` по-прежнему передаётся дочернему CLI. [Контракт диагностической identity и provenance](docs/diagnostic_identity_ru.md).
 
-Чтобы возобновить сессию через прокси, используйте идентификатор из строки `Continue` при выходе из OpenCode: `opencode-proxied -s <идентификатор>`.
+После установки строка `защита opencode` в отчёте `toolchainctl check` показывает, куда ведёт команда. При активной защите запускайте `opencode -s <идентификатор>` прямо из строки Continue. Обёртка проверяет SOCKS5 до запуска OpenCode, включая запрос версии. При недоступном прокси команда завершается с кодом 78.
+
+Защита распознаёт одну внешнюю установку OpenCode 2 из npm (`@opencode/cli`) или из `~/.opencode/bin`. Для интерактивного сеанса и поддерживаемых подкоманд она использует частный сервер. Выбор стороннего сервера, управление фоновой службой, неизвестная установка и несколько исполняемых файлов требуют отдельной проверки. Пользовательские файлы сохраняются.
+
+В Windows установщик может переместить свой каталог в пользовательском PATH перед подтверждённым каталогом npm. После обновления откройте новый терминал и проверьте `where.exe opencode` (в PowerShell — `Get-Command opencode -All`), в Linux — `type -a opencode`. Если первым найден другой файл, функция или псевдоним, используйте `opencode-proxied -s <идентификатор>` до исправления порядка команд. Явный путь к исходной программе находится вне этой защиты.
 
 `check` не создаёт state/runtime/skills, не выполняет package install, clone/pull, chmod или backup. `apply` меняет только доказанно управляемые ресурсы. Неизвестное содержимое не усыновляется автоматически.
 
@@ -122,7 +126,7 @@ Bootstrap публикует core атомарно из staging-каталога
 | `ssh_relay` | `ssh_relay` | `main` (`follow-branch`) | отдельный non-editable Python venv |
 | `agent-safe` | `safe` | `master` (`follow-branch`) | отдельный non-editable Python venv |
 | `tunnelctl` | `tunnelctl` | `main` (`follow-branch`) | собранный из исходников Go binary |
-| `proxy-tools` | `opencode-proxied`, `codex-proxied` | текущий core | встроенный runtime |
+| `proxy-tools` | `opencode`, `opencode-proxied`, `codex-proxied` | текущий core | встроенный runtime |
 
 Для всех отдельных собственных Git-инструментов (`ssh_relay/main`, `agent-safe/master`, `tunnelctl/main`) действует `follow-branch`: во время `toolchainctl update --apply` определяется текущий HEAD рабочей ветки каждого репозитория и фиксируется точный SHA для установки. Обновление выполняется только по явной команде, не в фоне. Если ветку не удалось подтвердить, изменения установленных инструментов не выполняются. Новые runtime публикуются отдельно от прежних и проходят штатные проверки перед переключением. Работающие процессы `ssh_relay` и туннели `tunnelctl` автоматически не перезапускаются.
 

@@ -22,6 +22,8 @@ from setup_lib import (
     STATE_OUTDATED,
     STATE_SKIPPED,
     atomic_write,
+    data_root,
+    public_bin_dir,
     run,
 )
 from setup_tools import ToolSpec
@@ -29,31 +31,6 @@ from core_identity import BUNDLED_IDENTITY, read_identity
 
 _RUNTIME_MARKER = ".agent-toolchain-managed-tool.json"
 _ENTRYPOINT_MARKER = "agent-toolchain:managed-entrypoint:v1"
-
-
-def data_root() -> Path:
-    override = os.environ.get("AGENT_TOOLCHAIN_DATA_DIR")
-    if override:
-        return Path(override).expanduser().resolve()
-    if os.name == "nt":
-        base = os.environ.get("LOCALAPPDATA")
-        if base:
-            return (Path(base) / "agent-toolchain").resolve()
-    base = os.environ.get("XDG_DATA_HOME")
-    if base:
-        return (Path(base) / "agent-toolchain").expanduser().resolve()
-    return (Path.home() / ".local" / "share" / "agent-toolchain").resolve()
-
-
-def public_bin_dir() -> Path:
-    override = os.environ.get("AGENT_TOOLCHAIN_BIN_DIR")
-    if override:
-        return Path(override).expanduser().resolve()
-    if os.name == "nt":
-        base = os.environ.get("LOCALAPPDATA")
-        if base:
-            return (Path(base) / "agent-toolchain" / "bin").resolve()
-    return (Path.home() / ".local" / "bin").resolve()
 
 
 def platform_name() -> str:
@@ -125,13 +102,12 @@ def _builtin_payload(spec: ToolSpec) -> dict[str, bytes]:
             payload[dependency] = _canonical_text_payload(source_dir / dependency)
         payload[BUNDLED_IDENTITY] = (json.dumps(read_identity(source_dir), sort_keys=True) + "\n").encode("utf-8")
     for command in spec.entrypoints:
-        script = (
-            "#!/usr/bin/env python3\n"
-            "import sys as _sys\n"
-            "_sys.dont_write_bytecode = True\n"
-            f"from {spec.module} import main\n"
-            f"raise SystemExit(main([\"{command.removesuffix('-proxied')}\", *_sys.argv[1:]]))\n"
+        dispatch = (
+            'from proxy_tools import launch\nraise SystemExit(launch("opencode", _sys.argv[1:], guarded=True))\n'
+            if spec.name == "proxy-tools" and command == "opencode" else
+            f'from {spec.module} import main\nraise SystemExit(main(["{command.removesuffix("-proxied")}", *_sys.argv[1:]]))\n'
         )
+        script = "#!/usr/bin/env python3\nimport sys as _sys\n_sys.dont_write_bytecode = True\n" + dispatch
         payload[f"{command}.py"] = script.encode("utf-8")
     return payload
 
@@ -163,7 +139,7 @@ def _builtin_release_payload_matches(release: Path, spec: ToolSpec) -> bool:
             target = release / relative
             if target.read_bytes() != content:
                 return False
-            if os.name != "nt" and relative.endswith("-proxied.py"):
+            if os.name != "nt" and relative in {f"{cmd}.py" for cmd in spec.entrypoints}:
                 if target.stat().st_mode & required_exec != required_exec:
                     return False
     except OSError:
@@ -615,6 +591,36 @@ def _report_resolution(spec: ToolSpec, command: str, target: Path, reporter: Rep
         )
 
 
+def _check_opencode_guard(spec: ToolSpec, target: Path, reporter: Reporter, check: bool, manifest: dict) -> None:
+    from setup_inventory import OpenCodeNotInstalled, guarded_opencode_target
+    from setup_path import PathOwnershipError, promote_owned_public_bin_before
+
+    public = _public_entrypoint(spec, "opencode")
+    resolved = shutil.which("opencode")
+    try:
+        candidate, _ = guarded_opencode_target()
+        if (os.name == "nt" and not check and resolved and Path(resolved).resolve() == candidate
+                and candidate.suffix.lower() == ".cmd"):
+            # Only move the proven-owned user bin before the verified npm shim.
+            # The helper checks persistent and process PATH before either write.
+            if promote_owned_public_bin_before(manifest, candidate.parent):
+                reporter.add("защита opencode", STATE_CONFIGURED,
+                             "обновлён пользовательский PATH; откройте новый терминал")
+            resolved = shutil.which("opencode")
+    except OpenCodeNotInstalled as exc:
+        reporter.add("защита opencode", STATE_MISSING, str(exc))
+        return
+    except (ValueError, OSError, PathOwnershipError) as exc:
+        reporter.add("защита opencode", STATE_CONFLICT, f"защита не готова: {exc}; opencode -> {resolved}; ожидается {public}")
+        return
+    if not resolved or Path(resolved).resolve() not in {public.resolve(), target.resolve()}:
+        reporter.add("защита opencode", STATE_CONFLICT,
+                     f"защита не активна: opencode -> {resolved}; ожидается {public}. "
+                     "Проверьте порядок PATH в новом терминале.")
+        return
+    reporter.add("защита opencode", STATE_OK, f"{public} -> {candidate} через прокси")
+
+
 def _manifest_record(spec: ToolSpec, release: Path) -> dict[str, object]:
     venv = release / "venv"
     entries: dict[str, dict[str, str]] = {}
@@ -710,13 +716,21 @@ def reconcile_builtin_tool(spec: ToolSpec, reporter: Reporter, *, check: bool, m
             reporter.add(f"{spec.name} health", STATE_CONFLICT, f"health command failed: {cp.stderr.strip()[-240:]}")
             return False
     reporter.add(f"{spec.name} health", STATE_OK, "builtin runtime checks passed")
+    desired = _manifest_record(spec, release)
     for command in spec.entrypoints:
         target = release / f"{command}.py"
-        ok, changed = _reconcile_entrypoint(spec, command, target, manifest.get("managed_tools", {}).get(spec.name), reporter, check)
+        ok, _ = _reconcile_entrypoint(spec, command, target, manifest.get("managed_tools", {}).get(spec.name), reporter, check)
         if not ok:
-            return False
-        _report_resolution(spec, command, target, reporter)
-    desired = _manifest_record(spec, release)
+            if command != "opencode":
+                return False
+            reporter.add("защита opencode", STATE_CONFLICT if not check else STATE_OUTDATED,
+                         f"защита не активна; проверьте {_public_entrypoint(spec, command)}")
+            del desired["entrypoints"][command]
+            continue
+        if command == "opencode":
+            _check_opencode_guard(spec, target, reporter, check, manifest)
+        else:
+            _report_resolution(spec, command, target, reporter)
     previous = manifest.setdefault("managed_tools", {}).get(spec.name)
     if previous != desired:
         if check:
