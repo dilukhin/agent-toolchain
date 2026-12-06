@@ -273,37 +273,40 @@ def _show_routerai_status() -> None:
         )
 
 
-def _opencode_launch_args(version: str | None, argv: list[str]) -> list[str]:
+def _opencode_launch_args(version: str | None, argv: list[str]) -> tuple[list[str], bool]:
     """Keep the V2 interactive server inside the lifetime of our proxy.
 
     Command names and root value flags follow OpenCode v2.0.22 commands.ts.
     Subcommands and explicitly selected servers retain their own semantics.
     """
     if not isinstance(version, str) or re.match(r"^(?:opencode\s+)?v?2\.\d+\.\d+\b", version.strip()) is None:
-        return argv
+        return argv, False
     commands = {
         "upgrade", "update", "uninstall", "acp", "api", "debug", "auth", "mcp",
         "plugin", "models", "stats", "mini", "run", "session", "service",
         "reload", "pair", "serve",
     }
-    value_flags = {"--session", "-s", "--prompt"}
+    value_flags = {"--session", "-s", "--prompt", "--server"}
     index = 0
+    explicit_server = False
     directory_seen = False
     while index < len(argv):
         arg = argv[index]
         if arg == "--":
             break
-        if arg in {"--help", "-h", "--version", "-v", "--server", "--standalone", "--no-standalone"} or arg.startswith(("--server=", "--standalone=")):
-            return argv
+        if arg in {"--help", "-h", "--version", "-v"}:
+            return argv, False
+        if arg in {"--server", "--standalone", "--no-standalone"} or arg.startswith(("--server=", "--standalone=")):
+            explicit_server = True
         if arg in value_flags:
             index += 2
             continue
         if not arg.startswith("-") and not directory_seen:
             if arg in commands:
-                return argv
+                return argv, False
             directory_seen = True
         index += 1
-    return ["--standalone", *argv]
+    return (argv if explicit_server else ["--standalone", *argv]), True
 
 
 def _codex_launch_args(argv: list[str]) -> list[str]:
@@ -344,8 +347,10 @@ def launch(command: str, argv: list[str]) -> int:
     if not inventory.active:
         print(f"{command}: no executable found", file=sys.stderr)
         return 127
-    child_args = _opencode_launch_args(inventory.active.version, argv) if command == "opencode" else argv
-    if command == "codex":
+    interactive = False
+    if command == "opencode":
+        child_args, interactive = _opencode_launch_args(inventory.active.version, argv)
+    else:
         child_args = _codex_launch_args(argv)
     record = load_cache().get("tools", {}).get(command)
     if record and cache_fresh(record):
@@ -378,9 +383,16 @@ def launch(command: str, argv: list[str]) -> int:
     env.update({"http_proxy": proxy, "https_proxy": proxy, "all_proxy": env["ALL_PROXY"], "no_proxy": env["NO_PROXY"]})
     try:
         child = subprocess.Popen([str(inventory.active.canonical_path), *child_args], cwd=os.getcwd(), env=env)
-        return child.wait()
+        exit_code = child.wait()
     finally:
         bridge.close()
+    if interactive and exit_code == 0:
+        print(
+            "Чтобы продолжить через прокси, в строке Continue замените opencode на opencode-proxied. "
+            "Сохраните -s и идентификатор сессии из этой строки.",
+            file=sys.stderr,
+        )
+    return exit_code
 
 
 def main(argv: list[str] | None = None) -> int:
