@@ -243,7 +243,9 @@ class PublicProxyIntegrationTests(unittest.TestCase):
                 for cmd, args, expect_hint in (
                     (public, ["-s", "ses_initial"], True),
                     (public, ["--standalone", "-c"], True),
-                    (public, ["--server", "http://localhost:4096", "session", "list"], False),
+                    (public, ["--server", "http://localhost:4096", "-c"], False),
+                    (public, ["machine", "list"], False),
+                    (public, ["login"], False),
                     (public, ["--version"], False),
                     (public, ["--help"], False),
                     (public_paths[1], [], False),

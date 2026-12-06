@@ -276,7 +276,7 @@ def _show_routerai_status() -> None:
 def _opencode_launch_args(version: str | None, argv: list[str]) -> tuple[list[str], bool]:
     """Keep the V2 interactive server inside the lifetime of our proxy.
 
-    Command names and root value flags follow OpenCode v2.0.22 commands.ts.
+    Command names and root value flags follow OpenCode v2.4.2 commands.ts.
     Subcommands and explicitly selected servers retain their own semantics.
     """
     if not isinstance(version, str) or re.match(r"^(?:opencode\s+)?v?2\.\d+\.\d+\b", version.strip()) is None:
@@ -284,11 +284,11 @@ def _opencode_launch_args(version: str | None, argv: list[str]) -> tuple[list[st
     commands = {
         "upgrade", "update", "uninstall", "acp", "api", "debug", "auth", "mcp",
         "plugin", "models", "stats", "mini", "run", "session", "service",
-        "reload", "pair", "serve",
+        "reload", "pair", "serve", "login", "machine",
     }
-    value_flags = {"--session", "-s", "--prompt", "--server"}
+    value_flags = {"--session", "-s", "--prompt"}
     index = 0
-    explicit_server = False
+    explicit_standalone = False
     directory_seen = False
     while index < len(argv):
         arg = argv[index]
@@ -296,8 +296,11 @@ def _opencode_launch_args(version: str | None, argv: list[str]) -> tuple[list[st
             break
         if arg in {"--help", "-h", "--version", "-v"}:
             return argv, False
-        if arg in {"--server", "--standalone", "--no-standalone"} or arg.startswith(("--server=", "--standalone=")):
-            explicit_server = True
+        if arg in {"--standalone", "--standalone=true"}:
+            explicit_standalone = True
+        elif arg in {"--server", "--no-standalone"} or arg.startswith(("--server=", "--standalone=")):
+            # A different server may own the session ID shown at exit.
+            return argv, False
         if arg in value_flags:
             index += 2
             continue
@@ -306,7 +309,7 @@ def _opencode_launch_args(version: str | None, argv: list[str]) -> tuple[list[st
                 return argv, False
             directory_seen = True
         index += 1
-    return (argv if explicit_server else ["--standalone", *argv]), True
+    return (argv if explicit_standalone else ["--standalone", *argv]), True
 
 
 def _codex_launch_args(argv: list[str]) -> list[str]:
