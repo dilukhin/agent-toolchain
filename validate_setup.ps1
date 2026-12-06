@@ -26,7 +26,11 @@ if ($python) {
 if ($LASTEXITCODE -ne 0) { throw "setup Python modules compile failed" }
 
 $data = Get-Content -LiteralPath (Join-Path $root "config_data.json") -Raw | ConvertFrom-Json
-if (@($data.models.PSObject.Properties).Count -ne 13) { throw "config_data.json must contain 13 RouterAI models." }
+$policy = Get-Content -LiteralPath (Join-Path $root "templates/routerai_model_policy.json") -Raw | ConvertFrom-Json
+$policyModels = @($policy.models.PSObject.Properties.Name | Sort-Object)
+if ($policyModels.Count -eq 0 -or @(Compare-Object -ReferenceObject $policyModels -DifferenceObject @($data.models.PSObject.Properties.Name | Sort-Object) -CaseSensitive).Count -ne 0) {
+    throw "config_data.json RouterAI models differ from policy."
+}
 if ($data.bmad.skills.Count -eq 0 -or @($data.bmad.skills | Sort-Object -Unique).Count -ne $data.bmad.skills.Count) { throw "config_data.json BMAD skills must be non-empty and unique." }
 Write-Host "PASS config_data.json"
 
@@ -153,7 +157,9 @@ try {
         if (-not (Test-Path -LiteralPath (Join-Path $skillsDir "$skill\SKILL.md"))) { throw "Missing managed skill: $skill" }
     }
     $generated = Get-Content -LiteralPath (Join-Path $configDir "opencode.jsonc") -Raw | ConvertFrom-Json
-    if (@($generated.provider.routerai.models.PSObject.Properties).Count -ne 13) { throw "Generated config must contain 13 models." }
+    if (@(Compare-Object -ReferenceObject $policyModels -DifferenceObject @($generated.provider.routerai.models.PSObject.Properties.Name | Sort-Object) -CaseSensitive).Count -ne 0) {
+        throw "Generated RouterAI models differ from policy."
+    }
     if ((Get-Content -LiteralPath (Join-Path $configDir "AGENTS.md")).Count -gt 12) { throw "AGENTS.md is not compact." }
     Write-Host "PASS isolated Windows core reconciliation + ownership boundaries"
 
