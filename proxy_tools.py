@@ -31,7 +31,7 @@ from setup_external_updates import (
 from setup_inventory import (
     ExecutableInstance, ExternalCliInventory, ExternalCliSpec, external_cli_inventory, guarded_opencode_target,
 )
-from setup_lib import run
+from setup_lib import data_root, run
 
 SOCKS_HOST, SOCKS_PORT = "127.0.0.1", 1080
 
@@ -208,16 +208,7 @@ class _BridgeServer(socketserver.ThreadingTCPServer):
 
 
 def _bridge_log_path() -> Path:
-    override = os.environ.get("AGENT_TOOLCHAIN_DATA_DIR")
-    if override:
-        root = Path(override).expanduser()
-    elif os.name == "nt" and os.environ.get("LOCALAPPDATA"):
-        root = Path(os.environ["LOCALAPPDATA"]) / "agent-toolchain"
-    elif os.environ.get("XDG_DATA_HOME"):
-        root = Path(os.environ["XDG_DATA_HOME"]).expanduser() / "agent-toolchain"
-    else:
-        root = Path.home() / ".local" / "share" / "agent-toolchain"
-    return root / "log" / "proxy-tools.log"
+    return data_root() / "log" / "proxy-tools.log"
 
 
 class HttpSocksBridge:
@@ -353,12 +344,14 @@ def _guarded_args(argv: list[str], version: str) -> tuple[list[str], bool]:
     if not re.fullmatch(r"(?:opencode\s+)?v?2\.\d+\.\d+(?:[-+][\w.+-]+)?", version):
         raise ValueError("для этой версии OpenCode отдельный сервер не подтверждён")
     options = argv[:argv.index("--")] if "--" in argv else argv
-    for arg in options:
+    for index, arg in enumerate(options):
         flag = arg.partition("=")[0]
         if flag in {"--server", "--attach", "--remote", "--no-standalone"} or (
             flag == "--standalone" and arg not in {"--standalone", "--standalone=true"}
         ):
             raise ValueError("нельзя подтвердить прокси для выбранного сервера")
+        if arg == "--standalone" and options[index + 1:index + 2] in (["false"], ["0"]):
+            raise ValueError("отключение отдельного сервера запрещено")
     # Only ordinary local sessions and commands with the V2 private-server
     # contract may run. Command names in a prompt are data, not subcommands.
     i = 0
@@ -424,7 +417,7 @@ def _launch_with_proxy(command: str, argv: list[str], env: dict[str, str], guard
     _show_routerai_status()
     child = subprocess.Popen([*executable, *child_args], cwd=os.getcwd(), env=env)
     exit_code = child.wait()
-    if interactive and exit_code == 0:
+    if interactive and not guarded and exit_code == 0:
         print(
             "Чтобы продолжить через прокси, в строке Continue замените opencode на opencode-proxied. "
             "Сохраните -s и идентификатор сессии из этой строки.",

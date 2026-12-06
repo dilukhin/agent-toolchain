@@ -33,7 +33,7 @@ class SocksProbe(socketserver.BaseRequestHandler):
 
 class OpencodeGuardTests(unittest.TestCase):
     def test_explicit_server_and_service_are_refused(self):
-        for args in (["service", "start"], ["--no-standalone"], ["--server=x"], ["run", "--attach", "x"]):
+        for args in (["service", "start"], ["--no-standalone"], ["--standalone", "false"], ["--server=x"], ["run", "--attach", "x"]):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 _guarded_args(args, "opencode v2.4.2")
         args, _ = _guarded_args(["--prompt", "--standalone"], "opencode v2.4.2")
@@ -61,6 +61,7 @@ class OpencodeGuardTests(unittest.TestCase):
                 "if (args[0] === '--version') console.log('opencode v2.4.2'); else process.exitCode = 37;\n"
             )
             if os.name == "nt":
+                (npm / "opencode.ps1").write_text('node "$PSScriptRoot/node_modules/@opencode/cli/bin/opencode.cjs" @args\n')
                 (npm / "opencode.cmd").write_text('@node "%~dp0node_modules\\@opencode\\cli\\bin\\opencode.cjs" %*\n')
             else:
                 target.chmod(0o755)
@@ -87,6 +88,15 @@ class OpencodeGuardTests(unittest.TestCase):
                 self.assertFalse(report.has_conflict, report.results)
                 self.assertFalse(reconcile_builtin_tool(spec, Reporter(), check=False, manifest=manifest))
                 self.assertFalse(log.exists())
+                shadowed = os.pathsep.join([str(npm), str(bindir), *system_dirs])
+                with patch.dict(os.environ, {"PATH": shadowed}):
+                    blocked = Reporter()
+                    before = json.dumps(manifest, sort_keys=True)
+                    self.assertFalse(reconcile_builtin_tool(spec, blocked, check=True, manifest=manifest))
+                    self.assertTrue(blocked.has_conflict)
+                    self.assertEqual(os.environ["PATH"], shadowed)
+                    self.assertEqual(json.dumps(manifest, sort_keys=True), before)
+                    self.assertFalse(log.exists())
 
                 def invoke(args):
                     shell = ([os.environ["COMSPEC"], "/d", "/c", "opencode", *args] if os.name == "nt"
@@ -101,6 +111,15 @@ class OpencodeGuardTests(unittest.TestCase):
                         self.assertEqual(cp.returncode, 78, cp.stderr)
                         self.assertIn(b"SOCKS5", cp.stderr)
                         self.assertFalse(log.exists(), args)
+
+                    if os.name == "nt":
+                        ps = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+                        cp = subprocess.run([str(ps), "-NoProfile", "-NonInteractive", "-Command",
+                                             "opencode -s ses_guard; exit $LASTEXITCODE"],
+                                            cwd=cwd, capture_output=True, timeout=20)
+                        self.assertEqual(cp.returncode, 78, cp.stderr)
+                        self.assertIn(b"SOCKS5", cp.stderr)
+                        self.assertFalse(log.exists())
 
                 with socketserver.TCPServer(("127.0.0.1", 0), SocksProbe) as server:
                     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -125,6 +144,17 @@ class OpencodeGuardTests(unittest.TestCase):
                     finally:
                         server.shutdown()
                         thread.join()
+
+                public = bindir / ("opencode.cmd" if os.name == "nt" else "opencode")
+                public.unlink()
+                public.write_bytes(b"foreign command")
+                if os.name != "nt":
+                    public.chmod(0o755)
+                conflict = Reporter()
+                reconcile_builtin_tool(spec, conflict, check=False, manifest=manifest)
+                self.assertTrue(conflict.has_conflict)
+                self.assertEqual(public.read_bytes(), b"foreign command")
+                self.assertNotIn("opencode", manifest["managed_tools"]["proxy-tools"]["entrypoints"])
 
 
 if __name__ == "__main__":
