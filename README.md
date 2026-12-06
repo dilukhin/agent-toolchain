@@ -69,6 +69,8 @@ toolchainctl update --apply  обновить core и затем примени�
 
 Обычные `check`/`apply`/`updates`/`update` и ранние ошибки оставляют identity один раз в stderr. Для `opencode-proxied` и `codex-proxied` собственная версия доступна через `--wrapper-version`, структурированные метаданные — через `--health-json`; `--version` по-прежнему передаётся дочернему CLI. [Контракт диагностической identity и provenance](docs/diagnostic_identity_ru.md).
 
+Чтобы возобновить сессию через прокси, используйте идентификатор из строки `Continue` при выходе из OpenCode: `opencode-proxied -s <идентификатор>`.
+
 `check` не создаёт state/runtime/skills, не выполняет package install, clone/pull, chmod или backup. `apply` меняет только доказанно управляемые ресурсы. Неизвестное содержимое не усыновляется автоматически.
 
 `toolchainctl agents inspect [--project PATH] [--json]` также строго read-only и не обращается к сети: он перечисляет известные global/custom/project/inline/system-managed config layers и Markdown-agent sources, показывает только безопасные metadata (`model`, `mode`, наличие `description`/prompt/permission/tools`, path/hash) и отмечает коллизии имён. Содержимое prompt/description, permission patterns и inline config не выводятся; remote organizational config и фактический runtime merge остаются отдельными источниками evidence.

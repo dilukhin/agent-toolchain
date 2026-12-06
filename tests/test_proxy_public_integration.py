@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 from urllib.parse import urlsplit
@@ -151,7 +152,7 @@ class PublicProxyIntegrationTests(unittest.TestCase):
                 "    print(os.environ.get('FAKE_VERSION', 'fake-cli 1.0'))\n"
                 "    raise SystemExit(0)\n"
                 "json.dump({'argv': sys.argv[1:], 'cwd': os.getcwd(), 'http': os.environ.get('HTTP_PROXY'), 'all': os.environ.get('ALL_PROXY')}, open(os.environ['FAKE_RESULT'], 'w'))\n"
-                "raise SystemExit(37)\n"
+                "raise SystemExit(int(os.environ.get('FAKE_EXIT', '37')))\n"
             )
             (fakebin / "fake.py").write_text(fake, encoding="utf-8")
             if os.name == "nt":
@@ -170,7 +171,14 @@ class PublicProxyIntegrationTests(unittest.TestCase):
             thread.start()
             old_env = os.environ.copy()
             try:
+                cache = root / "routerai-status.json"
+                cache.write_text(json.dumps({
+                    "schema": 1, "fetched_at": time.time(),
+                    "status": {"schema": 1, "_managed_notice": "test fixture"},
+                }), encoding="utf-8")
                 os.environ.update({
+                    "AGENT_TOOLCHAIN_ROUTERAI_STATUS_CACHE": str(cache),
+                    "PYTHONIOENCODING": "utf-8",
                     "AGENT_TOOLCHAIN_DATA_DIR": str(data),
                     "AGENT_TOOLCHAIN_BIN_DIR": str(bindir),
                     "AGENT_TOOLCHAIN_SOCKS_HOST": "127.0.0.1",
@@ -229,6 +237,26 @@ class PublicProxyIntegrationTests(unittest.TestCase):
                     bridge = urlsplit(payload["http"])
                     with self.assertRaises(OSError):
                         socket.create_connection((bridge.hostname, bridge.port), timeout=0.25)
+                # The child may have switched sessions. Its final banner supplies
+                # the ID, so the wrapper must never replay the incoming -s value.
+                os.environ["FAKE_EXIT"] = "0"
+                for cmd, args, expect_hint in (
+                    (public, ["-s", "ses_initial"], True),
+                    (public, ["--standalone", "-c"], True),
+                    (public, ["--server", "http://localhost:4096", "-c"], False),
+                    (public, ["machine", "list"], False),
+                    (public, ["login"], False),
+                    (public, ["--version"], False),
+                    (public, ["--help"], False),
+                    (public_paths[1], [], False),
+                ):
+                    with self.subTest(cmd=cmd, args=args):
+                        done = subprocess.run([str(cmd), *args], cwd=root, env=os.environ, capture_output=True)
+                        self.assertEqual(done.returncode, 0, done.stderr)
+                        self.assertEqual(b"Continue" in done.stderr, expect_hint)
+                        self.assertNotIn(b"Continue", done.stdout)
+                        self.assertNotIn(b"ses_initial", done.stderr)
+                os.environ.pop("FAKE_EXIT")
                 os.environ.pop("FAKE_VERSION")
 
                 interactive = subprocess.run([str(public_paths[1]), "-m", "gpt-test"], cwd=root, env=os.environ, check=False)
