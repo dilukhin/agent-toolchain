@@ -52,8 +52,15 @@ def report_summary(path):
                     'YC59_REPORT_LOCAL_PATH_REQUIRED')
     library._ancestors(path.parent)
     names = ('status', 'native-exit', 'owner-result', 'agent-result', 'approval-ready', 'inputs-delivered')
+    cancellation = 'trusted-no-consume.json'
     if path.is_dir():
         library._ordinary(path, directory=True)
+        try:
+            (path / cancellation).lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise library.ComponentConflict('YC59_REPORT_CANCELLATION_PRESENT')
         files = {name: _read(path / (name + '.json')) for name in names}
     else:
         library._ordinary(path)
@@ -64,6 +71,7 @@ def report_summary(path):
                 members = archive.namelist()
                 library.require(len(members) <= 128 and len(set(members)) == len(members),
                                 'YC59_REPORT_ARCHIVE_INVALID')
+                library.require(cancellation not in members, 'YC59_REPORT_CANCELLATION_PRESENT')
                 files = {}
                 for name in names:
                     info = archive.getinfo(name + '.json')
@@ -110,10 +118,12 @@ def _saved_result(records):
     library.require(value['ok'] is True and value['state'] == 'consumed' and value['profile'] == 'yc-snapshot-read/v1'
                     and type(value['logical_reads_completed']) is int and value['logical_reads_completed'] == 3
                     and value['restore_verified'] is False and request['approval_automated'] is False
+                    and request['phrase_copied'] is True
                     and re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', value['request_id'])
                     and request['request_id'] == value['request_id']
                     and re.fullmatch(r'[0-9a-f]{64}', value['operation_sha256']) and request['operation_sha256'] == value['operation_sha256']
                     and delivery['schema'] == 'yc59-input-delivery/v1' and delivery['manual_approval_required'] is True
+                    and delivery['secret_logged'] is False
                     and type(agent['server_pid']) is int and type(delivery['server_pid']) is int
                     and agent['server_pid'] == delivery['server_pid'] > 0, 'YC59_REPORT_REQUEST_MISMATCH')
     return _describe_projection(value['projection'])

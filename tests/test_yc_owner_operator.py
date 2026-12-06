@@ -246,8 +246,9 @@ def saved_report(role='boot', status='READY'):
                    'automatic_retry': False, 'restore_verified': False},
         'native-exit': {'exit_code': 0, 'native_parent_returned': True},
         'approval-ready': {'request_id': value['request_id'], 'operation_sha256': value['operation_sha256'],
-                           'approval_automated': False},
-        'inputs-delivered': {'schema': 'yc59-input-delivery/v1', 'manual_approval_required': True, 'server_pid': 17},
+                           'phrase_copied': True, 'approval_automated': False},
+        'inputs-delivered': {'schema': 'yc59-input-delivery/v1', 'manual_approval_required': True,
+                             'secret_logged': False, 'server_pid': 17},
         'owner-result': {'schema': 'yc-owner-result/v1', 'component_id': release.MANIFEST['artifact_id'],
                          'result': value, 'result_sha256': digest},
         'agent-result': {'schema': 'yc-owner-agent-result/v1', 'component_independently_confirmed': False,
@@ -285,13 +286,57 @@ class SavedResultTests(unittest.TestCase):
                         bundle.writestr(name + '.json', raw)
                     bundle.writestr('unrelated.json', b'not json')
                 before = {p.name: p.read_bytes() for p in folder.iterdir()}
+                outputs = []
                 for path in (folder, archive):
                     rc, text, _ = self.invoke('--report', str(path))
                     self.assertEqual(rc, 0)
                     self.assertIn('Предварительный', text)
                     self.assertIn(label, text)
                     self.assertIn('Состояние снимка: ' + status, text)
+                    outputs.append(text)
+                self.assertEqual(outputs[0], outputs[1])
                 self.assertEqual(before, {p.name: p.read_bytes() for p in folder.iterdir()})
+
+    def assert_unconfirmed_in_both_formats(self, records):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            path = folder / 'report.zip'
+            with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as archive:
+                for name, record in records.items():
+                    filename = name + '.json'
+                    raw = json.dumps(record).encode('utf-8')
+                    (folder / filename).write_bytes(raw)
+                    archive.writestr(filename, raw)
+            for report in (folder, path):
+                with self.subTest(format=report.suffix or 'directory'):
+                    rc, text, err = self.invoke('--report', str(report))
+                    self.assertEqual((rc, text), (2, ''), err)
+                    self.assertIn('YC59_REPORT_UNCONFIRMED', err)
+
+    def test_consumed_receipts_conflict_with_owner_cancellation(self):
+        for state in ('rejected', 'expired'):
+            with self.subTest(state=state):
+                records = saved_report()
+                request = records['approval-ready']
+                agent = records['agent-result']
+                records['trusted-no-consume'] = {
+                    'schema': 'yc59-trusted-no-consume/v1', 'state': state,
+                    'request_id': request['request_id'], 'operation_sha256': request['operation_sha256'],
+                    'owner_sid': agent['owner_sid'], 'server_pid': agent['server_pid'],
+                }
+                self.assert_unconfirmed_in_both_formats(records)
+
+    def test_report_flags_must_be_present_with_exact_boolean_values(self):
+        flags = (('approval-ready', 'phrase_copied', True), ('inputs-delivered', 'secret_logged', False))
+        for record, field, expected in flags:
+            for invalid in (None, not expected, int(expected)):
+                with self.subTest(record=record, field=field, invalid=invalid):
+                    records = saved_report()
+                    if invalid is None:
+                        del records[record][field]
+                    else:
+                        records[record][field] = invalid
+                    self.assert_unconfirmed_in_both_formats(records)
 
     def test_unconfirmed_report_does_not_fall_back_to_r11b(self):
         for defect in ('partial', 'mismatch', 'exit', 'request', 'rejected', 'duplicate', 'forged-acceptance'):
