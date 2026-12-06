@@ -164,7 +164,7 @@ class ToolSpecTests(unittest.TestCase):
 
         proxy = parsed["proxy-tools"]
         self.assertEqual(proxy.source, "builtin")
-        self.assertEqual(proxy.entrypoints, ("opencode-proxied", "codex-proxied"))
+        self.assertEqual(proxy.entrypoints, ("opencode-proxied", "codex-proxied", "opencode"))
         tunnel = parsed["tunnelctl"]
         self.assertEqual(tunnel.update_policy, "follow-branch")
         self.assertEqual(tunnel.tracking_branch, "main")

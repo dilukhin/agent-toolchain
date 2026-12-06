@@ -28,7 +28,10 @@ from setup_external_updates import (
     load_cache,
     routerai_status_advisory,
 )
-from setup_inventory import ExternalCliSpec, external_cli_inventory
+from setup_inventory import (
+    ExecutableInstance, ExternalCliInventory, ExternalCliSpec, external_cli_inventory, guarded_opencode_target,
+)
+from setup_lib import data_root, run
 
 SOCKS_HOST, SOCKS_PORT = "127.0.0.1", 1080
 
@@ -205,16 +208,7 @@ class _BridgeServer(socketserver.ThreadingTCPServer):
 
 
 def _bridge_log_path() -> Path:
-    override = os.environ.get("AGENT_TOOLCHAIN_DATA_DIR")
-    if override:
-        root = Path(override).expanduser()
-    elif os.name == "nt" and os.environ.get("LOCALAPPDATA"):
-        root = Path(os.environ["LOCALAPPDATA"]) / "agent-toolchain"
-    elif os.environ.get("XDG_DATA_HOME"):
-        root = Path(os.environ["XDG_DATA_HOME"]).expanduser() / "agent-toolchain"
-    else:
-        root = Path.home() / ".local" / "share" / "agent-toolchain"
-    return root / "log" / "proxy-tools.log"
+    return data_root() / "log" / "proxy-tools.log"
 
 
 class HttpSocksBridge:
@@ -344,17 +338,71 @@ def _codex_launch_args(argv: list[str]) -> list[str]:
     return ["--no-daemon", *argv]
 
 
-def launch(command: str, argv: list[str]) -> int:
-    emit_identity(command + "-proxied", read_identity(Path(__file__).resolve().parent, bundled=True))
-    inventory = external_cli_inventory(ExternalCliSpec(command, command.title()))
-    if not inventory.active:
-        print(f"{command}: no executable found", file=sys.stderr)
-        return 127
-    interactive = False
-    if command == "opencode":
-        child_args, interactive = _opencode_launch_args(inventory.active.version, argv)
+def _guarded_args(argv: list[str], version: str) -> tuple[list[str], bool]:
+    if argv in (["--version"], ["-v"], ["--help"], ["-h"]):
+        return argv, False
+    if not re.fullmatch(r"(?:opencode\s+)?v?2\.\d+\.\d+(?:[-+][\w.+-]+)?", version):
+        raise ValueError("для этой версии OpenCode отдельный сервер не подтверждён")
+    options = argv[:argv.index("--")] if "--" in argv else argv
+    for index, arg in enumerate(options):
+        flag = arg.partition("=")[0]
+        if flag in {"--server", "--attach", "--remote", "--no-standalone"} or (
+            flag == "--standalone" and arg not in {"--standalone", "--standalone=true"}
+        ):
+            raise ValueError("нельзя подтвердить прокси для выбранного сервера")
+        if arg == "--standalone" and options[index + 1:index + 2] in (["false"], ["0"]):
+            raise ValueError("отключение отдельного сервера запрещено")
+    # Only ordinary local sessions and commands with the V2 private-server
+    # contract may run. Command names in a prompt are data, not subcommands.
+    i = 0
+    interactive = True
+    explicit = False
+    while i < len(options):
+        arg = options[i]
+        if arg in {"--standalone", "--standalone=true"}:
+            explicit = True
+        if arg in {"--session", "-s", "--prompt"}:
+            i += 2
+            continue
+        if not arg.startswith("-"):
+            if arg in {"api", "auth", "login", "mini", "models", "run", "session", "stats"}:
+                interactive = False
+            elif arg in {"acp", "debug", "machine", "mcp", "pair", "plugin", "reload", "serve",
+                         "service", "uninstall", "update", "upgrade"} or not Path(arg).is_dir():
+                raise ValueError("для этой команды отдельный сервер не подтверждён")
+            break
+        i += 1
+    args = argv if explicit else ["--standalone", *argv]
+    return args, interactive
+
+
+def _launch_with_proxy(command: str, argv: list[str], env: dict[str, str], guarded: bool,
+                       inventory: ExternalCliInventory | None) -> int:
+    spec = ExternalCliSpec(command, command.title())
+    if guarded:
+        try:
+            path, executable = guarded_opencode_target()
+            probe = run([*executable, "--version"], env=env, timeout=10)
+            if probe.returncode:
+                raise ValueError("не удалось проверить версию OpenCode")
+            version = (probe.stdout or probe.stderr).strip()
+            child_args, interactive = _guarded_args(argv, version)
+        except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+            print(f"Защита opencode остановила запуск: {exc}", file=sys.stderr)
+            return 78
+        inventory = external_cli_inventory(spec, instances=[ExecutableInstance(path, version, "unknown", True)])
     else:
-        child_args = _codex_launch_args(argv)
+        if inventory is None:
+            inventory = external_cli_inventory(spec, env=env)
+        if not inventory.active:
+            print(f"{command}: no executable found", file=sys.stderr)
+            return 127
+        executable = [str(inventory.active.canonical_path)]
+        interactive = False
+        if command == "opencode":
+            child_args, interactive = _opencode_launch_args(inventory.active.version, argv)
+        else:
+            child_args = _codex_launch_args(argv)
     record = load_cache().get("tools", {}).get(command)
     if record and cache_fresh(record):
         message = advisory(inventory, record)
@@ -367,7 +415,25 @@ def launch(command: str, argv: list[str]) -> int:
         )
 
     _show_routerai_status()
+    child = subprocess.Popen([*executable, *child_args], cwd=os.getcwd(), env=env)
+    exit_code = child.wait()
+    if interactive and not guarded and exit_code == 0:
+        print(
+            "Чтобы продолжить через прокси, в строке Continue замените opencode на opencode-proxied. "
+            "Сохраните -s и идентификатор сессии из этой строки.",
+            file=sys.stderr,
+        )
+    return exit_code
 
+
+def launch(command: str, argv: list[str], *, guarded: bool = False) -> int:
+    emit_identity(command + "-proxied", read_identity(Path(__file__).resolve().parent, bundled=True))
+    inventory = None
+    if command == "codex":
+        inventory = external_cli_inventory(ExternalCliSpec(command, command.title()))
+        if not inventory.active:
+            print(f"{command}: no executable found", file=sys.stderr)
+            return 127
     try:
         socks5_preflight(*socks_address())
     except (OSError, ConnectionError, ValueError) as exc:
@@ -385,17 +451,9 @@ def launch(command: str, argv: list[str]) -> int:
     env.update({"HTTP_PROXY": proxy, "HTTPS_PROXY": proxy, "ALL_PROXY": f"socks5://{socks_host}:{socks_port}", "NO_PROXY": "localhost,127.0.0.1,::1"})
     env.update({"http_proxy": proxy, "https_proxy": proxy, "all_proxy": env["ALL_PROXY"], "no_proxy": env["NO_PROXY"]})
     try:
-        child = subprocess.Popen([str(inventory.active.canonical_path), *child_args], cwd=os.getcwd(), env=env)
-        exit_code = child.wait()
+        return _launch_with_proxy(command, argv, env, guarded, inventory)
     finally:
         bridge.close()
-    if interactive and exit_code == 0:
-        print(
-            "Чтобы продолжить через прокси, в строке Continue замените opencode на opencode-proxied. "
-            "Сохраните -s и идентификатор сессии из этой строки.",
-            file=sys.stderr,
-        )
-    return exit_code
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -1,13 +1,14 @@
 """Read-only inventory of executable instances and duplicate-installation reporting."""
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
-from setup_lib import Reporter, STATE_INFO, run
+from setup_lib import Reporter, STATE_INFO, data_root, public_bin_dir, run
 
 
 @dataclass(frozen=True)
@@ -59,6 +60,19 @@ def _windows_names(command: str) -> list[str]:
     return names
 
 
+def _proxy_entrypoint(path: Path) -> bool:
+    # POSIX resolves our symlink to the release. On Windows the public .cmd is
+    # a regular file. Exclude both before any --version probe, including check.
+    if path.name in {"opencode.py", "opencode-proxied.py"}:
+        return path.parent.parent == data_root() / "tools/proxy-tools/releases"
+    if os.name == "nt" and path.parent == public_bin_dir() and path.suffix.lower() == ".cmd":
+        with path.open("rb") as stream:
+            return stream.readline(100).removeprefix(b"\xef\xbb\xbf").rstrip() == (
+                b"@REM agent-toolchain:managed-entrypoint:v1:proxy-tools"
+            )
+    return False
+
+
 def command_paths(command: str) -> list[Path]:
     """Return all physical command candidates in PATH order without changing PATH."""
     names = _windows_names(command) if os.name == "nt" else [command]
@@ -74,6 +88,8 @@ def command_paths(command: str) -> list[Path]:
                 if not candidate.is_file():
                     continue
                 resolved = candidate.resolve()
+                if command == "opencode" and _proxy_entrypoint(resolved):
+                    continue
             except OSError:
                 continue
             key = os.path.normcase(str(resolved))
@@ -84,6 +100,58 @@ def command_paths(command: str) -> list[Path]:
             seen.add(key)
             found.append(resolved)
     return found
+
+
+class OpenCodeNotInstalled(FileNotFoundError):
+    """No external OpenCode command was found on PATH."""
+
+
+def guarded_opencode_target() -> tuple[Path, list[str]]:
+    """Resolve the installed program without executing PATH launchers or probing versions."""
+    candidates = command_paths("opencode")
+    if not candidates:
+        raise OpenCodeNotInstalled("внешняя программа OpenCode не найдена в PATH")
+    if len(candidates) != 1:
+        raise ValueError(f"ожидалась одна внешняя установка OpenCode, найдено {len(candidates)}")
+    path = candidates[0]
+    native = Path.home() / ".opencode/bin" / ("opencode.exe" if os.name == "nt" else "opencode")
+    if path == native:
+        return path, [str(path)]
+
+    # npm's Windows shim and POSIX symlink must refer to the bin declared by
+    # the installed package. The published bin can be native, including .exe.
+    if os.name == "nt" and path.suffix.lower() == ".cmd":
+        package = path.parent / "node_modules/@opencode/cli"
+    else:
+        package = next((p for p in path.parents if p.parts[-3:] == ("node_modules", "@opencode", "cli")), None)
+    if package is None:
+        raise ValueError(f"не удалось подтвердить установку OpenCode: {path}")
+    metadata = json.loads((package / "package.json").read_text(encoding="utf-8"))
+    if not isinstance(metadata, dict) or metadata.get("name") != "@opencode/cli":
+        raise ValueError("неизвестный владелец пакета OpenCode")
+    bins = metadata.get("bin")
+    relative = bins.get("opencode") if isinstance(bins, dict) else None
+    if not isinstance(relative, str) or not relative:
+        raise ValueError("пакет OpenCode не объявляет команду opencode")
+    target = (package / relative).resolve(strict=True)
+    if not target.is_file() or not target.is_relative_to(package.resolve()):
+        raise ValueError("исполняемый файл находится вне пакета OpenCode")
+    if os.name == "nt" and path.suffix.lower() == ".cmd":
+        expected = target.relative_to(path.parent.resolve()).as_posix().lower()
+        with path.open("rb") as stream:
+            shim = stream.read(16384).decode("utf-8-sig").replace(chr(92), "/").lower()
+        if expected not in shim:
+            raise ValueError("команда npm не соответствует установленному пакету OpenCode")
+    elif path != target:
+        raise ValueError("ссылка npm не соответствует установленному пакету OpenCode")
+    if os.name == "nt" and target.suffix.lower() in {".js", ".cjs", ".mjs"}:
+        nodes = command_paths("node.exe")
+        if not nodes:
+            raise ValueError("не найден node.exe для запуска OpenCode")
+        return path, [str(nodes[0]), str(target)]
+    if os.name == "nt" and target.suffix.lower() != ".exe":
+        raise ValueError("неизвестный формат исполняемого файла OpenCode")
+    return path, [str(target)]
 
 
 def _looks_like_node_installer_npm(path: Path) -> bool:
@@ -119,8 +187,8 @@ def infer_manager(path: Path, *, command: str | None = None) -> str:
     return "unknown"
 
 
-def _version_for(path: Path, args: tuple[str, ...]) -> str | None:
-    cp = run([str(path), *args])
+def _version_for(path: Path, args: tuple[str, ...], env: dict[str, str] | None = None) -> str | None:
+    cp = run([str(path), *args], env=env)
     if cp.returncode != 0:
         return None
     text = (cp.stdout or cp.stderr).strip()
@@ -129,7 +197,7 @@ def _version_for(path: Path, args: tuple[str, ...]) -> str | None:
     return text.splitlines()[0].strip()
 
 
-def executable_inventory(command: str, *, version_args: tuple[str, ...] = ("--version",)) -> list[ExecutableInstance]:
+def executable_inventory(command: str, *, version_args: tuple[str, ...] = ("--version",), env: dict[str, str] | None = None) -> list[ExecutableInstance]:
     paths = command_paths(command)
     active_raw = shutil.which(command)
     active: Path | None = None
@@ -144,7 +212,7 @@ def executable_inventory(command: str, *, version_args: tuple[str, ...] = ("--ve
         result.append(
             ExecutableInstance(
                 path=path,
-                version=_version_for(path, version_args),
+                version=_version_for(path, version_args, env),
                 manager=infer_manager(path, command=command),
                 active=is_active,
             )
@@ -279,8 +347,9 @@ def _external_provider(path: Path, command: str, version: str | None = None) -> 
     return "unknown", f"path:{path}", "unknown", None
 
 
-def external_cli_inventory(spec: ExternalCliSpec) -> ExternalCliInventory:
-    raw = executable_inventory(spec.command)
+def external_cli_inventory(spec: ExternalCliSpec, *, env: dict[str, str] | None = None,
+                           instances: list[ExecutableInstance] | None = None) -> ExternalCliInventory:
+    raw = instances if instances is not None else executable_inventory(spec.command, env=env)
     items: list[ExternalCliInstance] = []
     for item in raw:
         provider, evidence, scope, package = _external_provider(item.path, spec.command, item.version)

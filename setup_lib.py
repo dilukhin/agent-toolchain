@@ -165,6 +165,31 @@ def _decode_subprocess_output(data: bytes | None) -> str:
             return data.decode("utf-8", errors="replace")
 
 
+def data_root() -> Path:
+    override = os.environ.get("AGENT_TOOLCHAIN_DATA_DIR")
+    if override:
+        return Path(override).expanduser().resolve()
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA")
+        if base:
+            return (Path(base) / "agent-toolchain").resolve()
+    base = os.environ.get("XDG_DATA_HOME")
+    if base:
+        return (Path(base) / "agent-toolchain").expanduser().resolve()
+    return (Path.home() / ".local" / "share" / "agent-toolchain").resolve()
+
+
+def public_bin_dir() -> Path:
+    override = os.environ.get("AGENT_TOOLCHAIN_BIN_DIR")
+    if override:
+        return Path(override).expanduser().resolve()
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA")
+        if base:
+            return (Path(base) / "agent-toolchain" / "bin").resolve()
+    return (Path.home() / ".local" / "bin").resolve()
+
+
 def run(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = None, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
     raw = subprocess.run(
         cmd,
