@@ -3,7 +3,7 @@
   "schema": 1,
   "source_url": "https://routerai.ru/api/v1/models",
   "source_state": "live",
-  "observed_at": "2026-12-06T21:34:46Z",
+  "observed_at": "2026-12-07T13:22:59Z",
   "models": {
     "aion-labs/aion-2.0": {
       "name": "AionLabs: Aion-2.0",
@@ -257,9 +257,9 @@
         "tokenizer": "Other"
       },
       "pricing": {
-        "prompt": "0.0000829196199",
-        "completion": "0.0002585141091",
-        "input_cache_read": "0.000004180807235358"
+        "prompt": "0.000086713328",
+        "completion": "0.00027097915",
+        "input_cache_read": "0.0000032517498"
       },
       "pricing_units": {
         "prompt": "token",
@@ -1092,6 +1092,30 @@
         "completion": "token"
       }
     },
+    "baidu/ernie-5.5-flash-preview": {
+      "name": "Baidu: ERNIE-5.5-Flash-Preview",
+      "created": 1794333533,
+      "context_length": 1024000,
+      "architecture": {
+        "input_modalities": [
+          "text"
+        ],
+        "output_modalities": [
+          "text"
+        ],
+        "tokenizer": "Other"
+      },
+      "pricing": {
+        "prompt": "0.0000303496648",
+        "completion": "0.0001224825758",
+        "input_cache_read": "0.00000303496648"
+      },
+      "pricing_units": {
+        "prompt": "token",
+        "completion": "token",
+        "input_cache_read": "token"
+      }
+    },
     "baidu/ernie-light-dt-1.0-intl": {
       "name": "Baidu: ERNIE-Light-DT-1.0",
       "created": 1794331260,
@@ -1591,6 +1615,25 @@
       "pricing_units": {
         "prompt": "token",
         "completion": "token"
+      }
+    },
+    "bytedance-seed/seed3d-3.0": {
+      "name": "ByteDance Seed: Seed3D 3.0",
+      "created": 1796637117,
+      "context_length": 0,
+      "architecture": {
+        "input_modalities": [
+          "image"
+        ],
+        "output_modalities": [
+          "3d"
+        ]
+      },
+      "pricing": {
+        "model_3d": "49.42659696"
+      },
+      "pricing_units": {
+        "model_3d": "model_3d"
       }
     },
     "bytedance-seed/seedream-4.5": {
@@ -2580,9 +2623,9 @@
         "tokenizer": "DeepSeek"
       },
       "pricing": {
-        "prompt": "0.00000422770830664",
-        "completion": "0.00000845541661328",
-        "input_cache_read": "0.000000845541661328"
+        "prompt": "0.00001062238268",
+        "completion": "0.00002124476536",
+        "input_cache_read": "0.000002124476536"
       },
       "pricing_units": {
         "prompt": "token",
@@ -2653,9 +2696,9 @@
         "tokenizer": "DeepSeek"
       },
       "pricing": {
-        "prompt": "0.00003795529079888",
-        "completion": "0.00007591058159776",
-        "input_cache_read": "0.00000314422527328"
+        "prompt": "0.00013505600836",
+        "completion": "0.0002286695494356",
+        "input_cache_read": "0.0000303496648"
       },
       "pricing_units": {
         "prompt": "token",
@@ -2677,9 +2720,9 @@
         "tokenizer": "DeepSeek"
       },
       "pricing": {
-        "prompt": "0.0000220338566448",
-        "completion": "0.0000661015699344",
-        "input_cache_read": "0.00000070107725688"
+        "prompt": "0.00004546986780336",
+        "completion": "0.00013640960341008",
+        "input_cache_read": "0.000001446768521016"
       },
       "pricing_units": {
         "prompt": "token",
@@ -2702,9 +2745,9 @@
         "tokenizer": "DeepSeek"
       },
       "pricing": {
-        "prompt": "0.0000076025910324",
-        "completion": "0.0000304103641296",
-        "input_cache_read": "0.000000152051820648"
+        "prompt": "0.00001669231564",
+        "completion": "0.00005007694692",
+        "input_cache_read": "0.0000005007694692"
       },
       "pricing_units": {
         "prompt": "token",
@@ -4951,9 +4994,9 @@
         "tokenizer": "Other"
       },
       "pricing": {
-        "prompt": "0.0000065034996",
-        "completion": "0.0000195104988",
-        "input_cache_read": "0.00000130069992"
+        "prompt": "0.0000130069992",
+        "completion": "0.0000390209976",
+        "input_cache_read": "0.00000260139984"
       },
       "pricing_units": {
         "prompt": "token",
@@ -6462,9 +6505,9 @@
         "tokenizer": "Other"
       },
       "pricing": {
-        "prompt": "0.0000081293745",
-        "completion": "0.000032517498",
-        "input_cache_read": "0.00000081293745"
+        "prompt": "0.0000146328741",
+        "completion": "0.0000585314964",
+        "input_cache_read": "0.00000146328741"
       },
       "pricing_units": {
         "prompt": "token",
@@ -13082,9 +13125,9 @@
         "tokenizer": "Other"
       },
       "pricing": {
-        "prompt": "0.00000894231195",
-        "completion": "0.0000357692478",
-        "input_cache_read": "0.0000022355779875"
+        "prompt": "0.00001430769912",
+        "completion": "0.00005723079648",
+        "input_cache_read": "0.00000357692478"
       },
       "pricing_units": {
         "prompt": "token",
@@ -13156,9 +13199,9 @@
         "tokenizer": "Other"
       },
       "pricing": {
-        "prompt": "0.000081358779996",
-        "completion": "0.000243978787494",
-        "input_cache_read": "0.000004097204748"
+        "prompt": "0.00009039864444",
+        "completion": "0.00027108754166",
+        "input_cache_read": "0.00000455244972"
       },
       "pricing_units": {
         "prompt": "token",
@@ -14170,9 +14213,9 @@
         "tokenizer": "Other"
       },
       "pricing": {
-        "prompt": "0.000027097915",
-        "completion": "0.00005419583",
-        "input_cache_read": "0.0000027097915"
+        "prompt": "0.00005419583",
+        "completion": "0.00010839166",
+        "input_cache_read": "0.000005419583"
       },
       "pricing_units": {
         "prompt": "token",
@@ -14649,9 +14692,9 @@
         "tokenizer": "Other"
       },
       "pricing": {
-        "prompt": "0.000092111232668",
-        "completion": "0.000289492445528",
-        "input_cache_read": "0.0000171063717812"
+        "prompt": "0.000092132911",
+        "completion": "0.000298077065",
+        "input_cache_read": "0.0000092132911"
       },
       "pricing_units": {
         "prompt": "token",
@@ -14673,9 +14716,9 @@
         "tokenizer": "Other"
       },
       "pricing": {
-        "prompt": "0.00002048602374",
-        "completion": "0.00006438464604",
-        "input_cache_read": "0.000003804547266"
+        "prompt": "0.00006097030875",
+        "completion": "0.000195104988",
+        "input_cache_read": "0.0000113811243"
       },
       "pricing_units": {
         "prompt": "token",
@@ -15028,9 +15071,9 @@
         "tokenizer": "DeepSeek"
       },
       "pricing": {
-        "prompt": "0.0000220338566448",
-        "completion": "0.0000661015699344",
-        "input_cache_read": "0.00000070107725688"
+        "prompt": "0.00004546986780336",
+        "completion": "0.00013640960341008",
+        "input_cache_read": "0.000001446768521016"
       },
       "pricing_units": {
         "prompt": "token",
@@ -15430,7 +15473,8 @@
     "~deepseek/deepseek-v4-pro-latest": [
       "DeepSeek V4 Pro Latest",
       "DeepSeek V4 Pro Latest [reasoning, 196/393 ₽]",
-      "DeepSeek V4 Pro Latest [reasoning, 22/66 ₽]"
+      "DeepSeek V4 Pro Latest [reasoning, 22/66 ₽]",
+      "DeepSeek V4 Pro Latest [reasoning, 45/136 ₽]"
     ],
     "minimax/minimax-m2.7": [
       "MiniMax M2.7",
