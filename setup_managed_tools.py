@@ -593,7 +593,9 @@ def _report_resolution(spec: ToolSpec, command: str, target: Path, reporter: Rep
 
 def _check_opencode_guard(spec: ToolSpec, target: Path, reporter: Reporter, check: bool, manifest: dict) -> None:
     from setup_inventory import OpenCodeNotInstalled, guarded_opencode_target
-    from setup_path import PathOwnershipError, promote_owned_public_bin_before
+    from setup_path import (
+        PathOwnershipError, promote_linux_bash_opencode_path, promote_owned_public_bin_before,
+    )
 
     public = _public_entrypoint(spec, "opencode")
     resolved = shutil.which("opencode")
@@ -607,6 +609,13 @@ def _check_opencode_guard(spec: ToolSpec, target: Path, reporter: Reporter, chec
                 reporter.add("защита opencode", STATE_CONFIGURED,
                              "обновлён пользовательский PATH; откройте новый терминал")
             resolved = shutil.which("opencode")
+        if (os.name != "nt" and not check and resolved and Path(resolved).resolve() == candidate
+                and candidate == Path.home() / ".opencode/bin/opencode"):
+            if promote_linux_bash_opencode_path(candidate):
+                reporter.add("защита opencode", STATE_CONFIGURED,
+                             "исправлен ~/.bashrc; защита заработает после открытия нового терминала "
+                             "(текущий терминал всё ещё запускает OpenCode без обёртки)")
+                return
     except OpenCodeNotInstalled as exc:
         reporter.add("защита opencode", STATE_MISSING, str(exc))
         return
