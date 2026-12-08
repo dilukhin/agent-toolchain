@@ -30,7 +30,7 @@ from setup_external_updates import (
 )
 from setup_inventory import (
     ExecutableInstance, ExternalCliInventory, ExternalCliSpec, command_paths, external_cli_inventory,
-    guarded_opencode_target,
+    guarded_opencode_origin, guarded_opencode_target,
 )
 from setup_lib import data_root, run
 
@@ -385,13 +385,7 @@ def _launch_with_proxy(command: str, argv: list[str], env: dict[str, str], guard
             if legacy_origin is None:
                 path, executable = guarded_opencode_target()
             else:
-                from opencode_legacy import guarded_backend
-                path = legacy_origin
-                backend = guarded_backend(path)
-                if backend == path:
-                    raise ValueError(f"нет подтверждённого backend для {path}")
-                from setup_inventory import opencode_backend_argv
-                executable = opencode_backend_argv(backend)
+                path, executable = guarded_opencode_origin(legacy_origin)
             probe = run([*executable, "--version"], env=env, timeout=10)
             if probe.returncode:
                 raise ValueError("не удалось проверить версию OpenCode")
@@ -408,7 +402,7 @@ def _launch_with_proxy(command: str, argv: list[str], env: dict[str, str], guard
             # verified original as the bare-command guard.
             verified = True
             try:
-                path, executable = guarded_opencode_target()
+                path, executable = guarded_opencode_target(allow_v1=True)
             except (ValueError, OSError) as exc:
                 paths = command_paths("opencode")
                 if not paths:
@@ -422,6 +416,7 @@ def _launch_with_proxy(command: str, argv: list[str], env: dict[str, str], guard
                 normalized = str(path).replace("\\", "/").lower()
                 if (len(paths) != 1 or "node_modules" in normalized or
                         (path.parent / "node_modules/@opencode/cli").exists() or
+                        (path.parent / "node_modules/opencode-ai").exists() or
                         path == Path.home() / ".opencode/bin" / ("opencode.exe" if os.name == "nt" else "opencode") or
                         any(os.path.lexists(p) for p in _paths(path))):
                     print(f"Защита opencode остановила запуск: {exc}", file=sys.stderr)

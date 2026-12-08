@@ -626,8 +626,11 @@ def _check_opencode_guard(spec: ToolSpec, target: Path, reporter: Reporter, chec
     return True
 
 
-def _npm_owns_public_slot(public: Path) -> bool:
-    """Keep a verified npm shim, or reserve npm's empty slot on fresh install."""
+def _npm_owns_public_slot(public: Path) -> bool | str:
+    """Keep a verified npm shim, or reserve npm's empty slot on fresh install.
+
+    An uncertain npm prefix is a conflict, not permission to publish into its slot.
+    """
     from setup_inventory import OpenCodeNotInstalled, raw_opencode_target
     if os.path.lexists(public):
         try:
@@ -641,10 +644,20 @@ def _npm_owns_public_slot(public: Path) -> bool:
     except OpenCodeNotInstalled:
         npm = shutil.which("npm")
         if npm:
-            cp = run([npm, "prefix", "-g"], timeout=15)
-            if cp.returncode == 0 and cp.stdout.strip():
-                prefix = Path(cp.stdout.strip())
+            try:
+                cp = run([npm, "prefix", "-g"], timeout=15)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                return f"cannot verify npm global prefix for {public}: {exc}"
+            if cp.returncode != 0:
+                return f"cannot verify npm global prefix for {public}: npm prefix -g exited {cp.returncode}: {(cp.stderr or cp.stdout).strip()[-240:]}"
+            raw_prefix = cp.stdout.strip()
+            if not raw_prefix or len(raw_prefix.splitlines()) != 1 or "\x00" in raw_prefix or not Path(raw_prefix).is_absolute():
+                return f"cannot verify npm global prefix for {public}: npm prefix -g returned an invalid absolute path"
+            try:
+                prefix = Path(raw_prefix)
                 return (prefix if os.name == "nt" else prefix / "bin").resolve() == public.parent.resolve()
+            except (OSError, ValueError) as exc:
+                return f"cannot verify npm global prefix for {public}: {exc}"
     except (ValueError, OSError):
         pass
     return False
@@ -748,10 +761,16 @@ def reconcile_builtin_tool(spec: ToolSpec, reporter: Reporter, *, check: bool, m
     desired = _manifest_record(spec, release)
     for command in spec.entrypoints:
         target = release / f"{command}.py"
-        if command == "opencode" and _npm_owns_public_slot(_public_entrypoint(spec, command)):
-            del desired["entrypoints"][command]
-            _check_opencode_guard(spec, target, reporter, check, manifest)
-            continue
+        if command == "opencode":
+            npm_slot = _npm_owns_public_slot(_public_entrypoint(spec, command))
+            if isinstance(npm_slot, str):
+                reporter.add("защита opencode", STATE_CONFLICT, npm_slot)
+                del desired["entrypoints"][command]
+                continue
+            if npm_slot:
+                del desired["entrypoints"][command]
+                _check_opencode_guard(spec, target, reporter, check, manifest)
+                continue
         # A newly published public shim must not shadow an unsupported installation.
         guarded_first = (command == "opencode" and not os.path.lexists(_public_entrypoint(spec, command))
                          and bool(shutil.which(command)))
@@ -766,8 +785,9 @@ def reconcile_builtin_tool(spec: ToolSpec, reporter: Reporter, *, check: bool, m
                          f"защита не активна; проверьте {_public_entrypoint(spec, command)}")
             del desired["entrypoints"][command]
             continue
-        if command == "opencode" and not guarded_first:
-            _check_opencode_guard(spec, target, reporter, check, manifest)
+        if command == "opencode":
+            if not guarded_first:
+                _check_opencode_guard(spec, target, reporter, check, manifest)
         else:
             _report_resolution(spec, command, target, reporter)
     previous = manifest.setdefault("managed_tools", {}).get(spec.name)

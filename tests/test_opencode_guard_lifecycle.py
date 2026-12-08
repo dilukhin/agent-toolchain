@@ -26,6 +26,7 @@ class LifecycleTests(unittest.TestCase):
         self.addCleanup(home.stop)
         self.path = self.root / "opencode.cjs"
         self.path.write_bytes(b"process.exit(41)\n")
+        self.path.chmod(0o755)
 
     def test_interpreter_move_reissues_only_known_wrapper(self):
         legacy.reconcile(self.path, check=False)
@@ -41,6 +42,74 @@ class LifecycleTests(unittest.TestCase):
         self.assertNotEqual(self.path.read_bytes(), old_wrapper)
         self.assertEqual(legacy.guarded_backend(self.path), backup)
         self.assertEqual(backup.read_bytes(), original)
+
+    def test_vendor_wins_between_validation_and_os_replacement(self):
+        actual_swap = legacy._capture_replace
+        arrived = self.root / "vendor-update"
+        arrived.write_bytes(b"version installed concurrently")
+        arrived.chmod(0o755)
+        def race(stage, path, backup):
+            if arrived.exists():
+                arrived.replace(path)
+            actual_swap(stage, path, backup)
+        with patch.object(legacy, "_capture_replace", side_effect=race), self.assertRaisesRegex(ValueError, "adopt"):
+            legacy.reconcile(self.path, check=False)
+        self.assertEqual(self.path.read_bytes(), b"version installed concurrently")
+        with self.assertRaisesRegex(ValueError, "adopt"):
+            legacy.reconcile(self.path, check=True)
+        legacy.reconcile(self.path, check=False, expected_sha=legacy._digest(self.path))
+        self.assertEqual(legacy.guarded_backend(self.path).read_bytes(), b"version installed concurrently")
+
+    def test_interruption_after_exchange_retains_unexpected_displaced_bytes(self):
+        code = """
+import os, sys
+from pathlib import Path
+import opencode_legacy as g
+target = Path(sys.argv[1])
+replace = g._capture_replace
+def concurrent(stage, dst, saved):
+    update = dst.with_name('update')
+    update.write_bytes(b'concurrent vendor')
+    update.chmod(0o755)
+    update.replace(dst)
+    replace(stage, dst, saved)
+    os._exit(51)
+g._capture_replace = concurrent
+g.reconcile(target, check=False)
+"""
+        cp = subprocess.run([sys.executable, "-B", "-c", code, str(self.path)],
+                            cwd=Path(legacy.__file__).parent,
+                            env={**os.environ, "HOME": str(self.root), "USERPROFILE": str(self.root)})
+        self.assertEqual(cp.returncode, 51)
+        with self.assertRaises(ValueError):
+            legacy.reconcile(self.path, check=True)
+        with self.assertRaisesRegex(ValueError, "adopt"):
+            legacy.reconcile(self.path, check=False)
+        self.assertEqual(self.path.read_bytes(), b"concurrent vendor")
+
+    @unittest.skipIf(os.name == "nt", "POSIX execution mode")
+    def test_nonexecutable_backend_is_not_healthy(self):
+        legacy.reconcile(self.path, check=False)
+        backend = legacy.guarded_backend(self.path)
+        backend.chmod(0o644)
+        for check in (True, False):
+            with self.assertRaisesRegex(ValueError, "право исполнения"):
+                legacy.reconcile(self.path, check=check)
+        backend.chmod(0o755)
+        self.assertFalse(legacy.reconcile(self.path, check=True))
+
+    def test_changed_package_metadata_with_old_guard_requests_reinstall_not_adoption(self):
+        pkg = self.root / "node_modules/@opencode/cli"
+        pkg.mkdir(parents=True)
+        vendor = pkg / "bin.cjs"
+        shutil.copy2(self.path, vendor)
+        data = {"name":"@opencode/cli", "bin":{"opencode":"bin.cjs"}, "version":"2.4.1"}
+        (pkg / "package.json").write_text(json.dumps(data))
+        legacy.reconcile_installation(vendor, check=False)
+        (pkg / "package.json").write_text(json.dumps({**data, "version":"2.4.2"}))
+        for kwargs in ({"check":True}, {"check":False}, {"check":False, "expected_sha":legacy._digest(vendor)}):
+            with self.assertRaisesRegex(ValueError, "Переустановите @opencode/cli@2.4.2"):
+                legacy.reconcile_installation(vendor, **kwargs)
 
     def test_updated_vendor_requires_exact_adoption(self):
         legacy.reconcile(self.path, check=False)
@@ -64,6 +133,7 @@ class LifecycleTests(unittest.TestCase):
     def test_schema_one_reissued_with_its_existing_backend(self):
         backend, meta = legacy._paths(self.path)
         backend.write_bytes(self.path.read_bytes())
+        backend.chmod(0o755)
         self.path.write_bytes(b"old-wrapper")
         meta.write_text(json.dumps({"schema": 1, "path": str(self.path), "backend": legacy._digest(backend),
                                     "guard": legacy._digest(self.path)}))
@@ -76,6 +146,7 @@ class LifecycleTests(unittest.TestCase):
             with self.subTest(failpoint=failpoint):
                 path = self.root / (failpoint + ".cjs")
                 path.write_bytes(b"previous")
+                path.chmod(0o755)
                 legacy.reconcile(path, check=False)
                 previous = legacy.guarded_backend(path)
                 path.write_bytes(b"approved")
@@ -115,6 +186,7 @@ g.reconcile(target, check=False, expected_sha=sha)
         alias = self.root / "alias"
         alias.symlink_to(sub, target_is_directory=True)
         (sub / "cli.cjs").write_bytes(b"test")
+        (sub / "cli.cjs").chmod(0o755)
         legacy.reconcile(alias / "cli.cjs", check=False)
         self.assertEqual(legacy.guarded_backend(alias / "cli.cjs").read_bytes(), b"test")
         leaf = self.root / "leaf.cjs"

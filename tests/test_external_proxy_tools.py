@@ -89,6 +89,35 @@ class UpdateCacheTests(unittest.TestCase):
 
 
 class ProxyLaunchTests(unittest.TestCase):
+    def test_explicit_and_legacy_entries_refuse_verification_failure_without_fallback(self) -> None:
+        for guarded, origin in ((False, None), (True, Path("/cached/node_modules/@opencode/cli/bin/opencode"))):
+            with self.subTest(guarded=guarded), \
+                 mock.patch("proxy_tools.guarded_opencode_target", side_effect=ValueError("damaged record")), \
+                 mock.patch("proxy_tools.guarded_opencode_origin", side_effect=ValueError("damaged record")), \
+                 mock.patch("proxy_tools.command_paths", return_value=[
+                     Path("/other/node_modules/@opencode/cli/bin/opencode"),
+                     Path("/another/opencode"),
+                 ]), \
+                 mock.patch("proxy_tools.run") as run, \
+                 mock.patch("proxy_tools.subprocess.Popen") as popen:
+                self.assertEqual(proxy_tools._launch_with_proxy(
+                    "opencode", [], {}, guarded, None, origin,
+                ), 78)
+                run.assert_not_called()
+                popen.assert_not_called()
+
+    def test_verified_system_v2_launch_uses_direct_bin_without_write(self) -> None:
+        target = Path("/usr/local/lib/node_modules/@opencode/cli/bin/opencode")
+        child = mock.Mock()
+        child.wait.return_value = 37
+        with mock.patch("proxy_tools.guarded_opencode_target", return_value=(target, [str(target)])), \
+             mock.patch("proxy_tools.run", return_value=mock.Mock(returncode=0, stdout="opencode v2.4.2", stderr="")), \
+             mock.patch("proxy_tools.load_cache", return_value={"tools": {}}), \
+             mock.patch("proxy_tools._show_routerai_status"), \
+             mock.patch("proxy_tools.subprocess.Popen", return_value=child) as popen:
+            self.assertEqual(proxy_tools._launch_with_proxy("opencode", ["-s", "ses_test"], {}, False, None), 37)
+        self.assertEqual(popen.call_args.args[0], [str(target), "--standalone", "-s", "ses_test"])
+
     def test_v2_interactive_launch_owns_server_lifetime_and_preserves_arguments(self) -> None:
         cases = [
             ("opencode", "opencode v2.0.22", [], ["--standalone"]),

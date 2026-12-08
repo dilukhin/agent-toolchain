@@ -15,6 +15,7 @@ import sys
 import sysconfig
 import tempfile
 import zipfile
+import uuid
 
 
 def _digest(path: Path) -> str:
@@ -75,6 +76,9 @@ def _record(path: Path) -> dict | None:
             or not all(isinstance(data.get(k), str) and re.fullmatch("[0-9a-f]{64}", data[k])
                        for k in ("backend", "guard"))):
         raise ValueError(f"не подтверждена запись {meta}")
+    if "swap" in data and (not isinstance(data.get("source"), str)
+                           or not re.fullmatch("[0-9a-f]{64}", data["source"])):
+        raise ValueError(f"не подтверждён checkpoint замены: {meta}")
     return data
 
 
@@ -100,6 +104,8 @@ def _verify_backend(path: Path, data: dict, *, quick: bool = False) -> list[int]
     backend = _backend(path, data)
     if not _regular(backend):
         raise ValueError(f"не подтверждён оригинал OpenCode: {backend}")
+    if os.name != "nt" and not os.access(backend, os.X_OK):
+        raise ValueError(f"backend нельзя выполнить: {backend}; проверьте право исполнения и параметры монтирования")
     before = _stamp(backend)
     if quick and before is not None and before == data.get("stamp"):
         return before
@@ -170,25 +176,79 @@ def _wrapper(path: Path) -> bytes:
     return pe + f'#!"{sys.executable}"\n'.encode() + payload.getvalue()
 
 
-def _publish(stage: Path, path: Path, original: str) -> None:
-    try:
-        stage.replace(path)
-    except OSError as exc:
-        if os.name != "nt" or getattr(exc, "winerror", None) not in (5, 32, 33, 1224):
-            raise
-        if not _regular(path) or _digest(path) != original:
-            raise
+def _capture_replace(stage: Path, path: Path, displaced: Path) -> None:
+    """Exchange names without discarding an unobserved destination inode."""
+    if os.path.lexists(displaced):
+        raise ValueError(f"путь для вытесненного файла занят: {displaced}")
+    if os.name == "nt":
         from opencode_winlock import replace_open_file
+        replace_open_file(stage, path, displaced)
+        return
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    if not hasattr(libc, "renameat2"):
+        raise ValueError("нет renameat2 для безопасной замены; исходный файл сохранён")
+    exchange = libc.renameat2
+    exchange.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    exchange.restype = ctypes.c_int
+    os.link(stage, displaced)
+    if exchange(-100, os.fsencode(displaced), -100, os.fsencode(path), 2):  # RENAME_EXCHANGE
+        code = ctypes.get_errno()
+        displaced.unlink()  # syscall failed: this is still the staged link
+        raise OSError(code, os.strerror(code), str(path))
+
+
+def _finish_exchange(path: Path, displaced: Path, original: str, guard: str) -> None:
+    other = displaced.with_suffix(".concurrent")
+    if os.path.lexists(other):
+        raise ValueError(f"несколько одновременных замен: проверьте {path}, {displaced} и {other}; файлы сохранены")
+    if not os.path.lexists(displaced):
+        return
+    if not _regular(displaced):
+        raise ValueError(f"необычный вытесненный файл сохранён: {displaced}")
+    observed = _digest(displaced)
+    if not os.path.lexists(path):
+        # ReplaceFileW can leave the destination under its backup name on error 1177.
         try:
-            replace_open_file(stage, path)
-        except OSError as retry:
-            if getattr(retry, "winerror", None) in (1, 50, 87, 120):
-                # Unsupported by this OS/filesystem; report the original sharing error.
-                raise exc from retry
-            raise
+            os.link(displaced, path)  # never overwrite a newly arrived vendor update
+        except OSError as exc:
+            raise ValueError(f"публикация {path} прервана; фактический исходный файл сохранён: {displaced}") from exc
+    if observed in (original, guard):
+        displaced.unlink()
+        return
+    if _regular(path) and _digest(path) == guard:
+        # Restore the racing update, retaining even a second writer's bytes.
+        _capture_replace(displaced, path, other)
+        if not _regular(other) or _digest(other) != guard:
+            raise ValueError(f"обнаружена ещё одна замена: сохранены {path} и {other}; требуется проверка")
+        other.unlink()
+        displaced.unlink(missing_ok=True)
+        raise _vendor_drift(path, observed)
+    raise ValueError(f"конкурирующая запись: вытесненный файл сохранён в {displaced}, проверьте его и {path}")
+
+
+def _displaced_path(path: Path, token: str) -> Path:
+    if not isinstance(token, str) or not re.fullmatch("[0-9a-f]{32}", token):
+        raise ValueError("неизвестная запись незавершённой замены")
+    # Outside the staging TemporaryDirectory (and outside an npm package tree).
+    return _paths(path)[1].parent / (".agent-toolchain-swap-" + token + ".saved")
+
+
+def _publish(stage: Path, path: Path, original: str) -> None:
+    rec = _record(path) or {}
+    displaced = _displaced_path(path, rec.get("swap", uuid.uuid4().hex))
+    guard = _digest(stage)
+    try:
+        _capture_replace(stage, path, displaced)
+    except OSError:
+        _finish_exchange(path, displaced, original, guard)
+        raise
+    _finish_exchange(path, displaced, original, guard)
 
 
 def _validate_program(path: Path) -> None:
+    if os.name != "nt" and not os.access(path, os.X_OK):
+        raise ValueError(f"программа недоступна для исполнения: {path}")
     with path.open("rb") as stream:
         magic = stream.read(4)
     if path.suffix.lower() not in (".js", ".mjs", ".cjs") and not (
@@ -259,11 +319,25 @@ def native_version(path: Path) -> str | None:
     return _NATIVE_RELEASES.get(_digest(path))
 
 
-def reconcile_installation(path: Path, *, check: bool, expected_sha: str | None = None) -> bool:
-    return reconcile(path, check=check, expected_sha=expected_sha, verify_release=True)
+def reconcile_installation(path: Path, *, check: bool, expected_sha: str | None = None,
+                           packaged_source: Path | None = None, expected_placeholder: str | None = None) -> bool:
+    # Support npm installs with lifecycle scripts disabled. The reviewed hash is
+    # the platform payload's, not the diagnostic stub's.
+    package = _package(path)
+    if (packaged_source is None and package and path.name == "opencode.exe" and _regular(path)
+            and path.stat().st_size <= 4096 and path.read_bytes().startswith(b'echo "Error: @opencode/cli')):
+        from setup_inventory import npm_opencode_version
+        from setup_opencode_npm_fresh import platform_source
+        vendor, packaged_source, expected_placeholder = platform_source(package, npm_opencode_version(package))
+        if vendor != path:
+            raise ValueError(f"не подтверждена заглушка npm: {path}")
+    return reconcile(path, check=check, expected_sha=expected_sha, verify_release=True,
+                     packaged_source=packaged_source, expected_placeholder=expected_placeholder)
 
 
-def reconcile(path: Path, *, check: bool, expected_sha: str | None = None, verify_release: bool = False) -> bool:
+def reconcile(path: Path, *, check: bool, expected_sha: str | None = None,
+              verify_release: bool = False, packaged_source: Path | None = None,
+              expected_placeholder: str | None = None) -> bool:
     """Caller verified native location/npm metadata. Never execute the candidate to identify it."""
     if not _regular(path):
         raise ValueError(f"нужен обычный файл, а не ссылка: {path}")
@@ -273,20 +347,30 @@ def reconcile(path: Path, *, check: bool, expected_sha: str | None = None, verif
     if os.name != "nt" and any(p.stat().st_uid != os.getuid() or p.stat().st_mode & stat.S_IWOTH
                                for p in (path, path.parent)):
         raise ValueError(f"небезопасный владелец или права: {path}")
-    if expected_sha is not None and (not _record(path) or _digest(path) != expected_sha):
+    if expected_sha is not None and (not _record(path) or _digest(packaged_source or path) != expected_sha):
         raise ValueError(f"нет записи установки или изменился проверенный SHA-256: {path}")
     with nullcontext() if check else _writer_lock(path):
-        return _reconcile_locked(path, check, expected_sha, verify_release)
+        return _reconcile_locked(path, check, expected_sha, verify_release, packaged_source, expected_placeholder)
 
 
-def _reconcile_locked(path: Path, check: bool, expected_sha: str | None, verify_release: bool) -> bool:
+def _reconcile_locked(path: Path, check: bool, expected_sha: str | None,
+                      verify_release: bool, packaged_source: Path | None, expected_placeholder: str | None) -> bool:
     record = _record(path)
+    if record and "swap" in record:
+        saved = _displaced_path(path, record["swap"])
+        if os.path.lexists(saved) or os.path.lexists(saved.with_suffix(".concurrent")):
+            if check:
+                raise ValueError(f"незавершённая публикация {path}; сохранён {saved}; повторите toolchainctl apply")
+            _finish_exchange(path, saved, record["source"], record["guard"])
     current = _digest(path)
-    if expected_sha is not None and (not record or current != expected_sha):
+    if packaged_source and (current != expected_placeholder or not _regular(packaged_source)):
+        raise ValueError(f"заглушка или платформенный пакет изменились: {path}")
+    proposed = _digest(packaged_source) if packaged_source else current
+    if expected_sha is not None and (not record or proposed != expected_sha):
         raise ValueError(f"нет записи установки или изменился проверенный SHA-256: {path}")
     wrapper = _wrapper(path)
     guard = hashlib.sha256(wrapper).hexdigest()
-    backend_sha = record["backend"] if record else current
+    backend_sha = record["backend"] if record else proposed
     versioned = bool(record and record.get("versioned"))
     package_version = None
     if verify_release or (record and record.get("package_version")):
@@ -307,6 +391,9 @@ def _reconcile_locked(path: Path, check: bool, expected_sha: str | None, verify_
         archive = store / ("sha256-" + backend_sha) if store else None
         moved = Path(record["path"]) != path
         version_changed = record.get("package_version") not in (None, package_version)
+        if version_changed and current in (record["guard"], guard):
+            raise ValueError(f"метаданные npm изменены, но {path} всё ещё guard. Переустановите @opencode/cli@{package_version} "
+                             "через npm, затем проверьте SHA-256 исходной программы перед adopt")
         # Never inspect paths supplied by an earlier record outside the active bin.
         backend = _backend(path, record)
         # Schema 1 also allowed the initial checkpoint to precede the backup.
@@ -316,34 +403,34 @@ def _reconcile_locked(path: Path, check: bool, expected_sha: str | None, verify_
             if not archive or not _regular(archive):
                 raise ValueError("не подтверждена предыдущая установка npm")
             stamp = None
-        elif os.path.lexists(backend) or current != backend_sha:
+        elif os.path.lexists(backend) or proposed != backend_sha:
             stamp = _verify_backend(path, record)
         else:
             stamp = None
         if expected_sha is not None:
-            if current in (guard, record["guard"]) or (not moved and not version_changed
-                    and current in (backend_sha, record.get("source"))):
+            if proposed in (guard, record["guard"]) or (not moved and not version_changed
+                    and proposed in (backend_sha, record.get("source"))):
                 raise ValueError("явное принятие не требуется; используйте toolchainctl apply")
-            _validate_program(path)
-            backend_sha, versioned = current, True
-        elif moved or version_changed:
-            raise _vendor_drift(path, current)
+            _validate_program(packaged_source or path)
+            backend_sha, versioned = proposed, True
+        elif moved or version_changed or (packaged_source and proposed != backend_sha):
+            raise _vendor_drift(path, proposed)
         elif current == record["guard"] == guard and "source" not in record:
             if (not archive or archive.exists()) and os.path.lexists(backend) and (check or (record["schema"] == 2 and record.get("stamp") == stamp)):
                 return False
             if check:
                 raise ValueError(f"нужно восстановить сохранённую копию: toolchainctl apply ({path})")
-        elif current not in (record["guard"], backend_sha, record.get("source")):
-            raise _vendor_drift(path, current)
+        elif current not in (record["guard"], backend_sha, record.get("source")) and proposed != backend_sha:
+            raise _vendor_drift(path, proposed)
     else:
-        _validate_program(path)
+        _validate_program(packaged_source or path)
     if check:
         raise ValueError(f"требуется завершить установку/обновление guard по пути {path}: toolchainctl apply")
 
     desired = {"schema": 2, "path": str(path), "backend": backend_sha, "guard": guard, "versioned": versioned}
     if package_version:
         desired["package_version"] = package_version
-    pending = {**desired, "source": current}
+    pending = {**desired, "source": current, "swap": uuid.uuid4().hex}
     backend = _backend(path, desired)
     store = _store(path)
     archive = store / ("sha256-" + backend_sha) if store else None
@@ -351,12 +438,12 @@ def _reconcile_locked(path: Path, check: bool, expected_sha: str | None, verify_
         directory = Path(tmp)
         stage = directory / "launcher"
         stage.write_bytes(wrapper)
-        stage.chmod(path.stat().st_mode & 0o777)
+        stage.chmod((packaged_source or path).stat().st_mode & 0o777)
         saved = directory / "original"
         if os.path.lexists(backend):
             _verify_backend(path, desired)
-        elif current == backend_sha or (archive and _regular(archive)):
-            shutil.copy2(path if current == backend_sha else archive, saved)
+        elif proposed == backend_sha or (archive and _regular(archive)):
+            shutil.copy2((packaged_source or path) if proposed == backend_sha else archive, saved)
             if _digest(saved) != backend_sha:
                 raise ValueError(f"оригинал изменился во время копирования: {path}")
         else:

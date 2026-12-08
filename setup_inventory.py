@@ -122,32 +122,38 @@ def raw_opencode_target() -> tuple[Path, list[str]]:
     # npm's Windows shim and POSIX symlink must refer to the bin declared by
     # the installed package. The published bin can be native, including .exe.
     if os.name == "nt" and path.suffix.lower() == ".cmd":
-        package = path.parent / "node_modules/@opencode/cli"
+        packages = [path.parent / "node_modules" / name for name in ("@opencode/cli", "opencode-ai")]
     else:
-        package = next((p for p in path.parents if p.parts[-3:] == ("node_modules", "@opencode", "cli")), None)
-    if package is None:
+        packages = [p for p in path.parents if p.parts[-3:] == ("node_modules", "@opencode", "cli")
+                    or p.parts[-2:] == ("node_modules", "opencode-ai")]
+    matches = []
+    for package in packages:
+        result = _npm_package_bin(package)
+        if result is None:
+            continue
+        if os.name == "nt" and path.suffix.lower() == ".cmd":
+            target = result[0]
+            try:
+                with path.open("rb") as stream:
+                    shim = stream.read(16384).decode("utf-8-sig").replace("\\", "/").lower()
+                if target.relative_to(path.parent.resolve()).as_posix().lower() in shim:
+                    matches.append((package, result))
+            except (OSError, ValueError):
+                pass
+        elif result[0] == path:
+            matches.append((package, result))
+    if len(matches) != 1:
         raise ValueError(f"не удалось подтвердить установку OpenCode: {path}")
-    metadata = json.loads((package / "package.json").read_text(encoding="utf-8"))
-    if not isinstance(metadata, dict) or metadata.get("name") != "@opencode/cli":
-        raise ValueError("неизвестный владелец пакета OpenCode")
-    bins = metadata.get("bin")
-    relative = bins.get("opencode") if isinstance(bins, dict) else None
-    if not isinstance(relative, str) or not relative:
-        raise ValueError("пакет OpenCode не объявляет команду opencode")
-    declared = package / relative
-    if declared.is_symlink() or getattr(declared.lstat(), "st_file_attributes", 0) & 0x400:
-        raise ValueError(f"bin.opencode указывает на ссылку: {declared}")
-    target = declared.resolve(strict=True)
-    if not target.is_file() or not target.is_relative_to(package.resolve()):
-        raise ValueError("исполняемый файл находится вне пакета OpenCode")
-    if os.name == "nt" and path.suffix.lower() == ".cmd":
-        expected = target.relative_to(path.parent.resolve()).as_posix().lower()
-        with path.open("rb") as stream:
-            shim = stream.read(16384).decode("utf-8-sig").replace(chr(92), "/").lower()
-        if expected not in shim:
-            raise ValueError("команда npm не соответствует установленному пакету OpenCode")
-    elif path != target:
-        raise ValueError("ссылка npm не соответствует установленному пакету OpenCode")
+    package, (target, _) = matches[0]
+    if os.name == "nt" and package.name == "opencode-ai" and not target.suffix:
+        # V1's declared bin is an extensionless Node script on Windows.
+        with target.open("rb") as stream:
+            if stream.readline(128).rstrip() != b"#!/usr/bin/env node":
+                raise ValueError(f"не подтверждён Node launcher OpenCode 1: {target}")
+        nodes = command_paths("node.exe")
+        if not nodes:
+            raise ValueError("не найден node.exe")
+        return path, [str(nodes[0]), str(target)]
     return path, opencode_backend_argv(target)
 
 
@@ -162,16 +168,19 @@ def opencode_backend_argv(target: Path) -> list[str]:
     return [str(target)]
 
 
-def _npm_bin_version(vendor: Path) -> tuple[Path, str] | None:
-    """Resolve the installed V2 package and version from a single metadata snapshot."""
+def _npm_package_bin(vendor: Path) -> tuple[Path, str] | None:
+    """Verify an npm V1/V2 bin from a bounded metadata snapshot, without execution."""
     try:
-        if vendor.name != "cli" or vendor.parent.name != "@opencode" or vendor.is_symlink():
+        name = ("@opencode/cli" if vendor.name == "cli" and vendor.parent.name == "@opencode"
+                else "opencode-ai" if vendor.name == "opencode-ai" and vendor.parent.name == "node_modules"
+                else None)
+        if name is None or vendor.is_symlink():
             return None
         metadata = vendor / "package.json"
         if not stat.S_ISREG(metadata.lstat().st_mode) or metadata.stat().st_size > 65536:
             return None
         data = json.loads(metadata.read_text(encoding="utf-8"))
-        if not isinstance(data, dict) or data.get("name") != "@opencode/cli":
+        if not isinstance(data, dict) or data.get("name") != name:
             return None
         bins = data.get("bin")
         relative = bins.get("opencode") if isinstance(bins, dict) else None
@@ -182,12 +191,15 @@ def _npm_bin_version(vendor: Path) -> tuple[Path, str] | None:
             return None
         version = data.get("version")
         if not isinstance(version, str) or not re.fullmatch(
-            r"2\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", version
+            rf"{'2' if name == '@opencode/cli' else '1'}\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", version
         ):
             return None
         return binary.resolve(), version
     except (OSError, ValueError):
         return None
+
+def _npm_bin_version(vendor: Path) -> tuple[Path, str] | None:
+    return _npm_package_bin(vendor) if vendor.parts[-2:] == ("@opencode", "cli") else None
 
 
 def npm_opencode_version(package: Path) -> str | None:
@@ -204,30 +216,88 @@ def _opencode_metadata_version(path: Path) -> str | None:
         except (OSError, ValueError):
             return None
     if os.name == "nt" and path.suffix.lower() == ".cmd":
-        vendor = path.parent / "node_modules/@opencode/cli"
-        result = _npm_bin_version(vendor)
+        try:
+            return _npm_version_for_path(path)
+        except ValueError:
+            pass
+        return None
+    vendor = next((p for p in path.parents if p.parts[-3:] == ("node_modules", "@opencode", "cli")
+                   or p.parts[-2:] == ("node_modules", "opencode-ai")), None)
+    if vendor is None:
+        return None
+    result = _npm_package_bin(vendor)
+    return result[1] if result and result[0] == path else None
+
+
+def _npm_version_for_path(path: Path) -> str:
+    # The same verifier as launch; a neighbouring package alone is not evidence.
+    candidates = [path.parent / "node_modules" / name for name in ("@opencode/cli", "opencode-ai")]
+    versions = []
+    for package in candidates:
+        result = _npm_package_bin(package)
         if result:
             target, version = result
-            # A package next to an unrelated shim is not evidence of its version.
             try:
                 with path.open("rb") as stream:
                     shim = stream.read(16384).decode("utf-8-sig").replace("\\", "/").lower()
                 if target.relative_to(path.parent.resolve()).as_posix().lower() in shim:
-                    return version
+                    versions.append(version)
             except (OSError, ValueError):
                 pass
-        return None
-    vendor = next((p for p in path.parents if p.parts[-3:] == ("node_modules", "@opencode", "cli")), None)
-    if vendor is None:
-        return None
-    result = _npm_bin_version(vendor)
-    return result[1] if result and result[0] == path else None
+    if len(versions) != 1:
+        raise ValueError(f"не удалось подтвердить npm shim: {path}")
+    return versions[0]
 
 
-def guarded_opencode_target() -> tuple[Path, list[str]]:
+def _guarded_backend_for(target: Path) -> Path:
     from opencode_legacy import guarded_backend
+    if target.is_relative_to(Path.home().resolve()):
+        return guarded_backend(target)
+    # A shared/system npm installation is read-only. Do not let the HOME-only
+    # ownership store reject a clean external bin, or bypass a damaged record.
+    store = next((p.parents[2] / ".agent-toolchain-opencode" for p in target.parents
+                  if p.parts[-3:] == ("node_modules", "@opencode", "cli")), None)
+    artifacts = [target.with_name(".agent-toolchain-" + target.name + ".json"),
+                 target.with_name(".agent-toolchain-backend-" + target.name)]
+    if store is not None:
+        artifacts.extend((store, store / "install.json"))
+    if any(os.path.lexists(p) for p in artifacts) or any(target.parent.glob(".agent-toolchain-*" + target.name)):
+        raise ValueError(f"не подтверждена managed-запись OpenCode вне HOME: {target}")
+    return target
+
+
+def guarded_opencode_target(*, allow_v1: bool = False) -> tuple[Path, list[str]]:
     candidate, argv = raw_opencode_target()
-    return candidate, [*argv[:-1], str(guarded_backend(Path(argv[-1])))]
+    if not allow_v1 and any(p.parts[-2:] == ("node_modules", "opencode-ai") for p in Path(argv[-1]).parents):
+        raise ValueError("для защиты обычной команды требуется OpenCode V2")
+    return candidate, [*argv[:-1], str(_guarded_backend_for(Path(argv[-1])))]
+
+
+def guarded_opencode_origin(origin: Path) -> tuple[Path, list[str]]:
+    """Verify a cached direct bin without requiring it to occur in PATH."""
+    origin = origin.parent.resolve() / origin.name
+    paths = command_paths("opencode")
+    if len(paths) > 1:
+        raise ValueError(f"ожидалась одна внешняя установка OpenCode, найдено {len(paths)}")
+    if paths:
+        candidate, argv = raw_opencode_target()
+        if Path(argv[-1]) != origin:
+            raise ValueError(f"закэшированный путь не соответствует установке в PATH: {origin}")
+    else:
+        native = Path.home() / ".opencode/bin" / ("opencode.exe" if os.name == "nt" else "opencode")
+        if origin == native.parent.resolve() / native.name:
+            argv = [str(origin)]
+        else:
+            vendor = next((p for p in origin.parents if p.parts[-3:] == ("node_modules", "@opencode", "cli")
+                           or p.parts[-2:] == ("node_modules", "opencode-ai")), None)
+            result = _npm_package_bin(vendor) if vendor else None
+            if not result or result[0] != origin:
+                raise ValueError(f"не удалось подтвердить закэшированный путь OpenCode: {origin}")
+            argv = opencode_backend_argv(origin)
+    backend = _guarded_backend_for(origin)
+    if backend == origin:
+        raise ValueError(f"нет подтверждённого backend для {origin}")
+    return origin, [*argv[:-1], str(backend)]
 
 
 def _looks_like_node_installer_npm(path: Path) -> bool:
@@ -423,6 +493,9 @@ def _external_provider(path: Path, command: str, version: str | None = None) -> 
     return "unknown", f"path:{path}", "unknown", None
 
 
+V2_NPM_UPDATE = 'npm install -g --ignore-scripts --include=optional --prefix "<prefix>" @opencode/cli@2'
+
+
 def external_cli_inventory(spec: ExternalCliSpec, *, env: dict[str, str] | None = None,
                            instances: list[ExecutableInstance] | None = None) -> ExternalCliInventory:
     raw = instances if instances is not None else executable_inventory(spec.command, env=env)
@@ -439,7 +512,7 @@ def external_cli_inventory(spec: ExternalCliSpec, *, env: dict[str, str] | None 
         commands = {"chocolatey": f"choco upgrade {spec.command} -y",
                     "scoop": f"scoop update {spec.command}"}
         if active.provider == "npm" and active.package:
-            advice = f"npm install -g {active.package}@latest"
+            advice = V2_NPM_UPDATE if active.package == "@opencode/cli" else f"npm install -g {active.package}@latest"
         elif active.provider in commands:
             advice = commands[active.provider]
     return ExternalCliInventory(spec, tuple(items), active, conflict, advice)

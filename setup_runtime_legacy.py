@@ -246,6 +246,11 @@ def _known_opencode_managers(npm: str | None) -> dict[str, str]:
 
 
 def _update_command(manager: str, cli_package: str = "opencode-ai") -> str | None:
+    if cli_package == "@opencode/cli":
+        if manager == "curl":
+            return "opencode-proxied upgrade <версия-из-поддерживаемого-релиза> --method curl; затем toolchainctl check"
+        if manager == "npm":
+            return setup_inventory.V2_NPM_UPDATE + "; затем toolchainctl check и adopt для проверенного SHA-256"
     return {
         "curl": "opencode upgrade --method curl",
         "npm": f"npm install -g {cli_package}@latest",
@@ -369,6 +374,13 @@ def _reconcile_opencode_cli(config: dict[str, Any], reporter: Reporter, check: b
         if collision:
             reporter.add("OpenCode CLI", STATE_CONFLICT, collision)
             return
+        if cli_package == "@opencode/cli":
+            try:
+                from setup_opencode_npm_fresh import preflight
+                package, command = preflight(npm, runner=run)
+            except (OSError, ValueError) as exc:
+                reporter.add("OpenCode CLI", STATE_CONFLICT, f"V2 fresh-install остановлена до npm install: {exc}")
+                return
         if check:
             reporter.add(
                 "OpenCode CLI",
@@ -376,34 +388,23 @@ def _reconcile_opencode_cli(config: dict[str, Any], reporter: Reporter, check: b
                 f"OpenCode не найден; обычный apply установит автоматически через npm: {cli_package}@{latest_cli}",
             )
             return
-        cp = run([npm, "install", "-g", f"{cli_package}@{latest_cli}"])
+        npm_options = (["--prefix", str(command.parent if os.name == "nt" else command.parent.parent),
+                        "--ignore-scripts", "--bin-links=false"] if cli_package == "@opencode/cli" else [])
+        cp = run([npm, "install", "-g", *npm_options, f"{cli_package}@{latest_cli}"])
         if cp.returncode != 0:
             reporter.add("OpenCode CLI", STATE_FAILED,
                           "npm install не выполнил установку OpenCode: " + cp.stderr.strip()[-400:])
             return
         if cli_package == "@opencode/cli":
-            # Validate the installed package without spawning its bin, then guard it
-            # before returning to the remaining apply phases.
             try:
-                import opencode_legacy
-
-                candidate, argv = setup_inventory.raw_opencode_target()
-                vendor = Path(argv[-1])
-                package = next(
-                    (p for p in vendor.parents if p.parts[-3:] == ("node_modules", "@opencode", "cli")),
-                    None,
-                )
-                if package is None:
-                    raise ValueError("установленный bin не принадлежит @opencode/cli")
-                if setup_inventory.npm_opencode_version(package) != latest_cli:
-                    raise ValueError("package.json установленного @opencode/cli не подтверждает целевую версию")
-                opencode_legacy.reconcile_installation(vendor, check=False)
+                from setup_opencode_npm_fresh import materialize_and_guard
+                vendor = materialize_and_guard(package, command, latest_cli, npm=npm, runner=run)
             except (OSError, ValueError) as exc:
                 reporter.add("OpenCode CLI", STATE_FAILED,
-                             f"npm install завершён, но защита/версия установленного bin не подтверждены: {exc}")
+                             f"npm install завершён без скриптов, но bin/защита не подтверждены: {exc}")
                 return
             reporter.add("OpenCode CLI", STATE_CONFIGURED,
-                         f"OpenCode установлен через npm: {candidate}; {cli_package}@{latest_cli}; bin защищён")
+                         f"OpenCode установлен через npm: {command}; {cli_package}@{latest_cli}; bin защищён: {vendor}")
             return
         after = active_instance(executable_inventory("opencode"))
         after_version = _version_number(after.version) if after else None

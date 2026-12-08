@@ -22,6 +22,7 @@ class GuardMigrationTests(unittest.TestCase):
             path = Path(tmp).resolve() / "opencode.cjs"
             original = b"process.exit(41)\n"
             path.write_bytes(original)
+            path.chmod(0o755)
             with patch.object(legacy, "_publish", side_effect=PermissionError("in use")), self.assertRaises(OSError):
                 legacy.reconcile(path, check=False)
             self.assertEqual(path.read_bytes(), original)
@@ -119,14 +120,7 @@ class GuardMigrationTests(unittest.TestCase):
             if handle == c.c_void_p(-1).value:
                 raise c.WinError(c.get_last_error())
             with os.fdopen(msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY), "rb") as existing:
-                # Enter the retry branch regardless of whether this Windows build
-                # already permits replacing this handle with the default API.
-                error = PermissionError("sharing violation")
-                error.winerror = 32
-                with patch.object(Path, "replace", side_effect=error), \
-                        patch.object(locks, "replace_open_file", wraps=locks.replace_open_file) as retry:
-                    legacy._publish(stage, old, legacy._digest(old))
-                retry.assert_called_once_with(stage, old)
+                legacy._publish(stage, old, legacy._digest(old))
                 self.assertEqual(existing.read(), b"old")
                 self.assertEqual(old.read_bytes(), b"guard")
 

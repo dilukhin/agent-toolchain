@@ -1,104 +1,199 @@
-"""Offline, disposable npm upgrade against the real inherited OpenCode entrypoint."""
+"""Disposable cross-platform npm registry: real install, optional dependency and shims."""
 from __future__ import annotations
 
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import socket
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
+from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import opencode_legacy
 import setup_inventory
-import setup_managed_tools
+import setup_opencode_npm_fresh as npm_fresh
 import setup_runtime
-import toolchainctl
-from setup_tools import parse_tool_specs
-from setup_manifest import empty_manifest
-from setup_lib import Reporter, STATE_CONFIGURED, STATE_CONFLICT
+from setup_lib import Reporter, STATE_CONFIGURED, STATE_CONFLICT, STATE_FAILED
+
+VERSION = "2.4.1"
+PLACEHOLDER = (
+    b'echo "Error: @opencode/cli\'s postinstall script was not run." >&2\n'
+    b'echo "" >&2\n'
+    b'echo "This occurs when installation scripts are disabled." >&2\n'
+    b'echo "Run the package postinstall script or reinstall with scripts enabled." >&2\n'
+    b'exit 1\n'
+)
 
 
-def _archive(destination: Path, version: str) -> None:
-    """Create a minimal npm tarball with an observable, never-approved vendor bin."""
-    metadata = json.dumps({
-        "name": "@opencode/cli",
-        "version": version,
-        "bin": {"opencode": "cli.cjs"},
-    }).encode()
-    vendor = (
-        "#!/usr/bin/env node\n"
-        "const fs = require('node:fs');\n"
-        f"fs.appendFileSync(process.env.VENDOR_LAUNCH_LOG, {json.dumps(version + chr(10))});\n"
-        "process.exit(41);\n"
-    ).encode()
+def _archive(destination: Path, metadata: dict, files: dict[str, bytes]) -> None:
     with tarfile.open(destination, "w:gz") as archive:
-        for name, payload, mode in (
-            ("package/package.json", metadata, 0o644),
-            ("package/cli.cjs", vendor, 0o755),
-        ):
+        for name, content in {"package/package.json": json.dumps(metadata).encode(),
+                              **{"package/" + name: payload for name, payload in files.items()}}.items():
             info = tarfile.TarInfo(name)
-            info.size = len(payload)
-            info.mode = mode
-            archive.addfile(info, io.BytesIO(payload))
+            info.size = len(content)
+            info.mode = 0o755 if name.startswith("package/bin/") else 0o644
+            archive.addfile(info, io.BytesIO(content))
 
 
-class NpmReinstallE2E(unittest.TestCase):
+class NpmFreshE2E(unittest.TestCase):
     def setUp(self) -> None:
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name).resolve()
+        self.npm, self.node = shutil.which("npm"), shutil.which("node")
+        self.assertIsNotNone(self.npm, "integration requires real npm")
+        self.assertIsNotNone(self.node, "integration requires real node")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
         self.home = self.root / "home"
-        self.home.mkdir()
+        self.home.mkdir(mode=0o700)
         self.prefix = self.home / "npm"
-        self.prefix.mkdir()
-        self.cache = self.root / "npm-cache"
-        self.cache.mkdir()
-        self.log = self.root / "vendor-launches.log"
-        self.first = self.root / "cli-2.4.1.tgz"
-        self.second = self.root / "cli-2.4.2.tgz"
-        _archive(self.first, "2.4.1")
-        _archive(self.second, "2.4.2")
-        self.npm = shutil.which("npm")
-        self.node = shutil.which("node")
-        if not self.npm or not self.node:
-            self.skipTest("real npm and node are needed for the offline E2E")
+        self.prefix.mkdir(mode=0o700)
         self.bin = self.prefix if os.name == "nt" else self.prefix / "bin"
-        self.bin.mkdir(exist_ok=True)
-        self.public = self.bin / ("opencode.cmd" if os.name == "nt" else "opencode")
-        # This is deliberately the inherited PATH, not a newly published proxy path.
+        if os.name != "nt":
+            self.bin.mkdir(mode=0o700)
+        self.command = self.bin / ("opencode.cmd" if os.name == "nt" else "opencode")
+        system = {"Windows": "windows", "Linux": "linux", "Darwin": "darwin"}.get(platform.system())
+        arch = {"x86_64": "x64", "AMD64": "x64", "arm64": "arm64",
+                "aarch64": "arm64"}.get(platform.machine())
+        self.assertIsNotNone(system, "integration needs supported OS")
+        self.assertIsNotNone(arch, "integration needs supported CPU")
+        self.optional_name = f"@opencode/cli-{system}-{arch}"
+        # A non-runnable native header is enough: a successful guard must never execute it.
+        self.native = (b"MZ" + b"\0" * 126 if os.name == "nt" else
+                       b"\x7fELF" + b"\0" * 126 if system == "linux" else
+                       b"\xcf\xfa\xed\xfe" + b"\0" * 126)
+        self.log = self.root / "postinstall.log"
+        self.main_tarball = self.root / "cli.tgz"
+        self.optional_tarball = self.root / "optional.tgz"
+        _archive(self.main_tarball, {
+            "name": "@opencode/cli", "version": VERSION,
+            "bin": {"opencode": "./bin/opencode.exe", "opencode2": "./bin/opencode.exe"},
+            "scripts": {"postinstall": "node ./postinstall.mjs"},
+            "optionalDependencies": {self.optional_name: VERSION},
+        }, {
+            "bin/opencode.exe": PLACEHOLDER,
+            "postinstall.mjs": (
+                "import fs from 'node:fs';\n"
+                "import { spawnSync } from 'node:child_process';\n"
+                "import path from 'node:path';\n"
+                "import { fileURLToPath } from 'node:url';\n"
+                "fs.appendFileSync(process.env.VENDOR_LAUNCH_LOG, '--version\\n');\n"
+                "spawnSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "
+                "'bin/opencode.exe'), ['--version']);\n"
+            ).encode(),
+        })
+        _archive(self.optional_tarball, {
+            "name": self.optional_name, "version": VERSION,
+            "os": [platform.system().lower().replace("windows", "win32")],
+            "cpu": [arch],
+        }, {"bin/" + ("opencode.exe" if os.name == "nt" else "opencode"): self.native})
+
+        archives = {"/tar/cli.tgz": self.main_tarball.read_bytes(),
+                     "/tar/optional.tgz": self.optional_tarball.read_bytes()}
+        second = "2.4.2"
+        # npm replaces the whole package tree. Exercise a genuine second
+        # install, not an edit that leaves all our adjacent files intact.
+        for filename, original in (("cli", self.main_tarball), ("optional", self.optional_tarball)):
+            with tarfile.open(original, "r:gz") as tgz:
+                data = json.load(tgz.extractfile("package/package.json"))
+                entries = {m.name.removeprefix("package/"): tgz.extractfile(m).read()
+                           for m in tgz if m.isfile() and m.name != "package/package.json"}
+            data["version"] = second
+            if filename == "cli":
+                data["optionalDependencies"] = {self.optional_name: second}
+            else:
+                for entry in entries:
+                    entries[entry] += b"updated"
+            archive = self.root / f"{filename}-{second}.tgz"
+            _archive(archive, data, entries)
+            archives["/tar/" + archive.name] = archive.read_bytes()
+        self.optional_available = True
+        owner = self
+
+        class Registry(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requested = unquote(self.path).split("?", 1)[0].lower()
+                if not owner.optional_available and (requested == "/" + owner.optional_name or
+                                                     requested == "/tar/optional.tgz"):
+                    self.send_error(404)
+                    return
+                if requested in archives:
+                    payload, content_type = archives[requested], "application/octet-stream"
+                elif requested in ("/@opencode/cli", "/@opencode/plugin", "/" + owner.optional_name):
+                    name = requested[1:]
+                    filename = "cli.tgz" if name == "@opencode/cli" else "optional.tgz"
+                    metadata = {
+                        "name": name, "version": VERSION,
+                        "dist": {"tarball": owner.registry + "/tar/" + filename},
+                    }
+                    if name == "@opencode/cli":
+                        metadata.update({
+                            "bin": {"opencode": "bin/opencode.exe", "opencode2": "bin/opencode.exe"},
+                            "scripts": {"postinstall": "node ./postinstall.mjs"},
+                            "optionalDependencies": {owner.optional_name: VERSION},
+                        })
+                    updated = {**metadata, "version": second,
+                               "dist": {"tarball": owner.registry + "/tar/" + filename.replace(".tgz", "-2.4.2.tgz")}}
+                    if name == "@opencode/cli":
+                        updated["optionalDependencies"] = {owner.optional_name: second}
+                    payload = json.dumps({
+                        "name": name, "dist-tags": {"latest": VERSION},
+                        "versions": {VERSION: metadata, second: updated},
+                    }).encode()
+                    content_type = "application/json"
+                else:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, _format, *_args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Registry)
+        self.registry = f"http://127.0.0.1:{server.server_port}"
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
         self.env = {
-            "HOME": str(self.home),
-            "USERPROFILE": str(self.home),
+            "HOME": str(self.home), "USERPROFILE": str(self.home),
             "PATH": os.pathsep.join((str(self.bin), str(Path(self.node).parent),
-                                     str(Path(self.npm).parent), os.defpath)),
+                                     str(Path(self.npm).parent),
+                                     str(Path(os.environ["SystemRoot"]) / "System32")
+                                     if os.name == "nt" else os.defpath)),
             "npm_config_prefix": str(self.prefix),
-            "npm_config_cache": str(self.cache),
+            "npm_config_registry": self.registry,
+            "npm_config_cache": str(self.root / "npm-cache"),
             "npm_config_userconfig": str(self.root / "empty-user.npmrc"),
             "npm_config_globalconfig": str(self.root / "empty-global.npmrc"),
-            "npm_config_offline": "true",
-            "npm_config_ignore_scripts": "true",
-            "npm_config_audit": "false",
-            "npm_config_fund": "false",
+            "npm_config_ignore_scripts": "false",
+            "npm_config_audit": "false", "npm_config_fund": "false",
             "npm_config_update_notifier": "false",
             "VENDOR_LAUNCH_LOG": str(self.log),
-            "AGENT_TOOLCHAIN_BIN_DIR": str(self.bin),
+            "AGENT_TOOLCHAIN_BIN_DIR": str(self.root / "public"),
             "AGENT_TOOLCHAIN_DATA_DIR": str(self.root / "toolchain-data"),
             "AGENT_TOOLCHAIN_STATE_DIR": str(self.root / "toolchain-state"),
         }
         if os.name == "nt":
             self.env.update({key: os.environ[key] for key in
-                             ("SystemRoot", "WINDIR", "ComSpec", "PATHEXT") if key in os.environ})
-            self.env.update({"TEMP": str(self.root), "TMP": str(self.root)})
+                             ("SystemRoot", "WINDIR", "ComSpec", "PATHEXT", "TEMP", "TMP")
+                             if key in os.environ})
         (self.root / "empty-user.npmrc").write_text("")
         (self.root / "empty-global.npmrc").write_text("")
         environment = patch.dict(os.environ, self.env)
@@ -108,125 +203,110 @@ class NpmReinstallE2E(unittest.TestCase):
         home.start()
         self.addCleanup(home.stop)
 
-    def _npm_install(self, archive: Path) -> None:
-        cp = subprocess.run(
-            [self.npm, "install", "-g", str(archive)],
+    def _apply(self) -> Reporter:
+        reporter = Reporter()
+        setup_runtime._reconcile_opencode_cli(
+            {"dependencies": {"opencode-cli-package": "@opencode/cli"}},
+            reporter, check=False, npm=self.npm,
+        )
+        return reporter
+
+    def _vendor(self) -> Path:
+        package, command = npm_fresh.preflight(self.npm)  # only before installation
+        self.assertEqual(command, self.command)
+        return package / "bin/opencode.exe"
+
+    def test_postinstall_active_without_ignore_scripts(self) -> None:
+        probe = self.root / "probe"
+        result = subprocess.run(
+            [self.npm, "install", "-g", "--prefix", str(probe), "@opencode/cli@" + VERSION],
             env=self.env, cwd=self.root, capture_output=True, text=True, timeout=90,
         )
-        self.assertEqual(cp.returncode, 0, cp.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.log.read_text().splitlines(), ["--version"])
+        optional = (probe / "node_modules/@opencode/cli/node_modules" if os.name == "nt" else
+                    probe / "lib/node_modules/@opencode/cli/node_modules") / self.optional_name
+        self.assertTrue((optional / "package.json").is_file())
 
-    def _snapshot(self) -> tuple[tuple[str, bytes], ...]:
-        # Check not just the wrapper but also the backend, ownership record and archive.
-        return tuple(sorted(
-            (str(path.relative_to(self.prefix)), path.read_bytes())
-            for path in self.prefix.rglob("*") if path.is_file()
-        ))
+    def test_platform_source_for_explicit_adopt_uses_installed_optional_package(self) -> None:
+        package, command = npm_fresh.preflight(self.npm)
+        result = subprocess.run(
+            [self.npm, "install", "-g", "--prefix", str(self.prefix), "--ignore-scripts",
+             "--bin-links=false", "@opencode/cli@" + VERSION],
+            env=self.env, cwd=self.root, capture_output=True, text=True, timeout=90,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(command.exists())
+        vendor, source, digest = npm_fresh.platform_source(package, VERSION)
+        self.assertEqual(vendor, package / "bin/opencode.exe")
+        self.assertEqual(source.name, "opencode.exe" if os.name == "nt" else "opencode")
+        self.assertEqual(source.read_bytes(), self.native)
+        self.assertEqual(digest, hashlib.sha256(vendor.read_bytes()).hexdigest())
+        self.assertEqual(vendor.read_bytes(), PLACEHOLDER)
+        self.assertFalse(self.log.exists())
 
-    def test_fresh_install_then_unapproved_npm_reinstall_requires_adoption(self) -> None:
-        self.assertFalse(self.public.exists())
-        self.assertEqual(setup_inventory.command_paths("opencode"), [])
-        self.assertTrue(setup_managed_tools._npm_owns_public_slot(self.public))
-        specs, error = parse_tool_specs(json.loads((ROOT / "config_data.json").read_text())["managed_environment"])
-        self.assertIsNone(error)
-        proxy = specs["proxy-tools"]
-        manifest = empty_manifest()
-        def managed(check):
-            report = Reporter()
-            setup_managed_tools.reconcile_builtin_tool(proxy, report, check=check, manifest=manifest)
-            return report
-        self.assertFalse(managed(False).has_conflict)
-        self.assertFalse(self.public.exists(), "reserved npm public bin must not become a proxy shim")
-        real_run = setup_runtime.run
-        redirected = []
+    def test_outside_home_refused_before_install(self) -> None:
+        outside = self.root / "outside"
+        with patch.dict(os.environ, {"npm_config_prefix": str(outside)}):
+            reporter = self._apply()
+        self.assertEqual(reporter.results[-1].state, STATE_CONFLICT, reporter.results)
+        self.assertIn("вне домашнего", reporter.results[-1].detail)
+        self.assertFalse((outside / "node_modules/@opencode/cli").exists())
+        self.assertFalse((outside / "lib/node_modules/@opencode/cli").exists())
+        self.assertFalse(self.log.exists())
 
-        def local_npm_run(cmd, *, cwd=None, env=None, timeout=None):
-            args = list(map(str, cmd))
-            if args[:2] == [self.npm, "view"]:
-                self.assertEqual(args[2:], ["@opencode/cli", "version", "--json"])
-                redirected.append("view")
-                return subprocess.CompletedProcess(args, 0, '"2.4.1"\n', "")
-            if args[:3] == [self.npm, "install", "-g"]:
-                self.assertEqual(args[3:], ["@opencode/cli@2.4.1"])
-                redirected.append("install")
-                args[-1] = str(self.first)
-            return real_run(args, cwd=cwd, env=env, timeout=timeout)
-
-        reporter = Reporter()
-        with patch.object(setup_runtime, "run", side_effect=local_npm_run):
-            setup_runtime._reconcile_opencode_cli(
-                {"dependencies": {"opencode-cli-package": "@opencode/cli"}},
-                reporter, check=False, npm=self.npm,
-            )
-        self.assertEqual(redirected, ["view", "install"])
-        self.assertTrue(any(row.component == "OpenCode CLI" and row.state == STATE_CONFIGURED
-                            for row in reporter.results), reporter.results)
-        candidate, argv = setup_inventory.raw_opencode_target()
-        self.assertEqual(candidate, self.public.resolve())
-        vendor = Path(argv[-1])
-        self.assertEqual(setup_inventory.npm_opencode_version(vendor.parent), "2.4.1")
-        self.assertTrue(setup_managed_tools._npm_owns_public_slot(self.public))
+    def test_off_path_prefix_install_is_guarded_before_shims(self) -> None:
+        vendor = self._vendor()
+        path = self.env["PATH"].split(os.pathsep)
+        with patch.dict(os.environ, {"PATH": os.pathsep.join(path[1:])}):
+            self.assertEqual(setup_inventory.command_paths("opencode"), [])
+            reporter = self._apply()
+        self.assertEqual(reporter.results[-1].state, STATE_CONFIGURED,
+                         (reporter.results, [str(p.relative_to(self.prefix)) for p in self.prefix.rglob("*")]))
+        self.assertTrue(self.command.exists())
         self.assertNotEqual(opencode_legacy.guarded_backend(vendor), vendor)
-        self.assertFalse(managed(False).has_conflict)
-        self.assertNotIn("opencode", manifest["managed_tools"]["proxy-tools"]["entrypoints"])
-        self.assertFalse(self.log.exists(), "fresh-install verification must not launch vendor")
-
+        self.assertFalse(self.log.exists(), "npm postinstall or raw vendor was executed")
         with socket.socket() as closed:
             closed.bind(("127.0.0.1", 0))
-            inherited = {**self.env, "AGENT_TOOLCHAIN_SOCKS_HOST": "127.0.0.1",
-                         "AGENT_TOOLCHAIN_SOCKS_PORT": str(closed.getsockname()[1])}
-            command = (["cmd", "/d", "/c", "opencode", "--version"] if os.name == "nt"
-                       else ["opencode", "--version"])
-            launched = subprocess.run(
-                command, env=inherited, cwd=self.root,
-                capture_output=True, text=True, timeout=30, shell=False,
+            env = {**self.env, "AGENT_TOOLCHAIN_SOCKS_HOST": "127.0.0.1",
+                   "AGENT_TOOLCHAIN_SOCKS_PORT": str(closed.getsockname()[1])}
+            result = subprocess.run(
+                ["cmd", "/d", "/c", "opencode", "--version"] if os.name == "nt" else
+                ["opencode", "--version"], env=env, cwd=self.root,
+                capture_output=True, text=True, timeout=30,
             )
-        self.assertEqual(launched.returncode, 78, launched.stderr)
-        self.assertIn("SOCKS5", launched.stderr)
-        self.assertFalse(self.log.exists(), "guard must block even vendor --version")
-
-        # This is a genuine npm replacement, not a hand-edited vendor file.
-        self._npm_install(self.second)
-        candidate, argv = setup_inventory.raw_opencode_target()
-        self.assertEqual(candidate, self.public.resolve())
-        vendor = Path(argv[-1])
-        self.assertEqual(setup_inventory.npm_opencode_version(vendor.parent), "2.4.2")
-        reviewed_sha = hashlib.sha256(vendor.read_bytes()).hexdigest()
-        before = self._snapshot()
-        # Drive the public check dispatcher through the two relevant phases.
-        # Stub unrelated git/network reconciliation, keep guard and inventories real.
-        def managed_phase(*args, **kwargs):
-            report = managed(kwargs["check"])
-            self.assertTrue(any(reviewed_sha in row.detail for row in report.results))
-            return 2 if report.has_conflict else 0
-        def inventory_phase(_):
-            setup_inventory.external_cli_inventory(setup_inventory.ExternalCliSpec("opencode"))
-            setup_inventory.executable_inventory("opencode")
-            return 0
-        with patch.object(toolchainctl, "_managed_phase", side_effect=managed_phase), \
-                patch.object(toolchainctl.setup_core, "main", side_effect=inventory_phase) as inventory_check, \
-                patch.object(toolchainctl, "_reconcile_routerai_model_labels", return_value=0):
-            self.assertEqual(toolchainctl.main(["check"]), 2)
-            inventory_check.assert_called_once()
-        self.assertFalse(self.log.exists(), "toolchainctl check started an unapproved program")
-        with self.assertRaisesRegex(ValueError, "adopt opencode-backend --expected-sha " + reviewed_sha):
-            opencode_legacy.reconcile_installation(vendor, check=True)
-        # Inventory remains read-only: it reads package metadata rather than executing --version.
-        inventory = setup_inventory.executable_inventory("opencode")
-        self.assertEqual(len(inventory), 1)
-        self.assertEqual(inventory[0].version, "2.4.2")
-        self.assertEqual(inventory[0].manager, "npm")
-        self.assertFalse(self.log.exists())
-        with self.assertRaisesRegex(ValueError, "adopt opencode-backend --expected-sha " + reviewed_sha):
-            opencode_legacy.reconcile_installation(vendor, check=False)
-        self.assertEqual(self._snapshot(), before, "unapproved check/apply must leave installation unchanged")
+        self.assertEqual(result.returncode, 78, result.stderr)
         self.assertFalse(self.log.exists())
 
-        self.assertTrue(opencode_legacy.reconcile_installation(
-            vendor, check=False, expected_sha=reviewed_sha,
-        ))
-        self.assertEqual(hashlib.sha256(opencode_legacy.guarded_backend(vendor).read_bytes()).hexdigest(),
-                         reviewed_sha)
-        self.assertFalse(opencode_legacy.reconcile_installation(vendor, check=False))
+    def test_optional_missing_fail_closed_without_published_command(self) -> None:
+        self.optional_available = False
+        reporter = self._apply()
+        self.assertEqual(reporter.results[-1].state, STATE_FAILED, reporter.results)
+        self.assertIn("optionalDependency", reporter.results[-1].detail)
+        self.assertFalse(self.command.exists())
+        self.assertFalse(self.log.exists())
+
+    def test_external_npm_reinstall_accepts_platform_sha_not_stub(self):
+        vendor = self._vendor()
+        self.assertEqual(self._apply().results[-1].state, STATE_CONFIGURED)
+        subprocess.run([self.npm, "install", "-g", "--prefix", str(self.prefix), "--ignore-scripts",
+                        "@opencode/cli@2.4.2"], check=True, env=self.env, cwd=self.root, timeout=60)
+        self.assertEqual(vendor.read_bytes(), PLACEHOLDER)
+        sha = hashlib.sha256(self.native + b"updated").hexdigest()
+        for check in (True, False):
+            with self.assertRaisesRegex(ValueError, sha):
+                opencode_legacy.reconcile_installation(vendor, check=check)
+        with self.assertRaises(ValueError):
+            opencode_legacy.reconcile_installation(vendor, check=False, expected_sha=hashlib.sha256(PLACEHOLDER).hexdigest())
+        self.assertTrue(opencode_legacy.reconcile_installation(vendor, check=False, expected_sha=sha))
+        self.assertEqual(opencode_legacy.guarded_backend(vendor).read_bytes(), self.native + b"updated")
+        self.assertFalse(self.log.exists())
+
+    def test_foreign_shim_refused_before_install(self) -> None:
+        self.command.write_bytes(b"foreign shim")
+        reporter = self._apply()
+        self.assertEqual(reporter.results[-1].state, STATE_CONFLICT, reporter.results)
+        self.assertEqual(self.command.read_bytes(), b"foreign shim")
         self.assertFalse(self.log.exists())
 
 

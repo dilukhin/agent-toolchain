@@ -23,7 +23,8 @@ from setup_managed_tools import reconcile_builtin_tool
 from setup_manifest import empty_manifest
 from setup_tools import parse_tool_specs
 from proxy_tools import _guarded_args
-from setup_inventory import executable_inventory, npm_opencode_version
+from setup_inventory import (command_paths, executable_inventory, guarded_opencode_origin,
+                             guarded_opencode_target, npm_opencode_version, raw_opencode_target)
 
 
 class SocksProbe(socketserver.BaseRequestHandler):
@@ -33,6 +34,114 @@ class SocksProbe(socketserver.BaseRequestHandler):
 
 
 class OpencodeGuardTests(unittest.TestCase):
+    def test_verified_npm_v1_is_metadata_only_and_explicit_launch_preserves_v1_args(self):
+        from unittest import mock
+        import proxy_tools
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            package = root / "npm/node_modules/opencode-ai"
+            target = package / "bin/opencode"
+            target.parent.mkdir(parents=True)
+            target.write_text("#!/usr/bin/env node\nprocess.exit(99)\n")
+            target.chmod(0o755)
+            (package / "package.json").write_text(json.dumps({
+                "name": "opencode-ai", "version": "1.18.34", "bin": {"opencode": "bin/opencode"},
+            }))
+            candidate, argv = target, [str(target)]
+            dirs = str(root / "npm")
+            if os.name == "nt":
+                node = Path(shutil.which("node.exe")).resolve()
+                candidate = root / "npm/opencode.cmd"
+                candidate.write_text('@node "%~dp0node_modules\\opencode-ai\\bin\\opencode" %*\n')
+                argv = [str(node), str(target)]
+                dirs += os.pathsep + str(node.parent)
+            else:
+                (root / "npm/opencode").symlink_to(target)
+            with patch.dict(os.environ, {"PATH": dirs}), \
+                 mock.patch("setup_inventory.run", side_effect=AssertionError("metadata executed")):
+                self.assertEqual(raw_opencode_target(), (candidate, argv))
+                self.assertEqual(executable_inventory("opencode")[0].version, "1.18.34")
+                with self.assertRaisesRegex(ValueError, "V2"):
+                    guarded_opencode_target()
+            child = mock.Mock()
+            child.wait.return_value = 37
+            with patch.dict(os.environ, {"PATH": dirs}), \
+                 mock.patch("proxy_tools.run", return_value=mock.Mock(returncode=0, stdout="1.18.34", stderr="")), \
+                 mock.patch("proxy_tools.load_cache", return_value={"tools": {}}), \
+                 mock.patch("proxy_tools._show_routerai_status"), \
+                 mock.patch("proxy_tools.subprocess.Popen", return_value=child) as popen:
+                self.assertEqual(proxy_tools._launch_with_proxy("opencode", ["run", "hello"], {}, False, None), 37)
+            self.assertEqual(popen.call_args.args[0], [*argv, "run", "hello"])
+
+    @unittest.skipIf(os.name == "nt", "POSIX npm symlink fixture")
+    def test_system_npm_v2_is_read_only_but_damaged_managed_record_blocks(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            package = root / "node_modules/@opencode/cli"
+            target = package / "bin/opencode"
+            target.parent.mkdir(parents=True)
+            target.write_text("#!/bin/sh\nexit 99\n")
+            target.chmod(0o755)
+            (package / "package.json").write_text(json.dumps({
+                "name": "@opencode/cli", "version": "2.4.2", "bin": {"opencode": "bin/opencode"},
+            }))
+            (root / "opencode").symlink_to(target)
+            with patch.dict(os.environ, {"PATH": str(root)}):
+                self.assertEqual(guarded_opencode_target(), (target, [str(target)]))
+                self.assertFalse((root / ".agent-toolchain-opencode").exists())
+                store = root / ".agent-toolchain-opencode"
+                store.mkdir()
+                (store / "install.json").write_text("{broken")
+                with self.assertRaises(ValueError):
+                    guarded_opencode_target()
+                with self.assertRaises(ValueError):
+                    guarded_opencode_origin(target)
+                self.assertEqual((store / "install.json").read_text(), "{broken")
+
+    @unittest.skipIf(os.name == "nt", "POSIX npm symlink fixture")
+    def test_cached_origin_survives_absent_path_but_rejects_competing_paths(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            package = root / "node_modules/@opencode/cli"
+            target = package / "bin/opencode.cjs"
+            target.parent.mkdir(parents=True)
+            target.write_text("#!/bin/sh\nexit 99\n")
+            target.chmod(0o755)
+            (package / "package.json").write_text(json.dumps({
+                "name": "@opencode/cli", "version": "2.4.2", "bin": {"opencode": "bin/opencode.cjs"},
+            }))
+            other = root / "other"
+            other.mkdir()
+            (other / "opencode").write_text("#!/bin/sh\nexit 42\n")
+            (other / "opencode").chmod(0o755)
+            with patch.dict(os.environ, {"PATH": "", "HOME": str(root)}):
+                from opencode_legacy import guarded_backend, reconcile_installation
+                reconcile_installation(target, check=False)
+                backend = guarded_backend(target)
+                self.assertEqual(guarded_opencode_origin(target), (target, [str(backend)]))
+                from unittest import mock
+                import proxy_tools
+                child = mock.Mock()
+                child.wait.return_value = 37
+                with mock.patch("proxy_tools.run", return_value=mock.Mock(
+                    returncode=0, stdout="opencode v2.4.2", stderr="",
+                )), mock.patch("proxy_tools.load_cache", return_value={"tools": {}}), \
+                     mock.patch("proxy_tools._show_routerai_status"), \
+                     mock.patch("proxy_tools.subprocess.Popen", return_value=child) as popen:
+                    self.assertEqual(proxy_tools._launch_with_proxy(
+                        "opencode", ["-s", "ses_cached"], {}, True, None, target,
+                    ), 37)
+                self.assertEqual(popen.call_args.args[0], [str(backend), "--standalone", "-s", "ses_cached"])
+            with patch.dict(os.environ, {"PATH": str(other)}), self.assertRaises(ValueError):
+                guarded_opencode_origin(target)
+            (root / "opencode").symlink_to(target)
+            with patch.dict(os.environ, {"PATH": os.pathsep.join((str(root), str(other)))}):
+                self.assertEqual(len(command_paths("opencode")), 2)
+                with self.assertRaises(ValueError):
+                    guarded_opencode_origin(target)
+                with self.assertRaises(ValueError):
+                    guarded_opencode_target()
+
     def test_inventory_never_executes_opencode_even_with_conflicting_npm_shim(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

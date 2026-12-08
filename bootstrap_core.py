@@ -70,6 +70,7 @@ REQUIRED_FILES = (
     "proxy_tools.py",
     "opencode_legacy.py",
     "opencode_winlock.py",
+    "setup_opencode_npm_fresh.py",
     "core_identity.py",
     "toolchain_state.py",
     "setup_workspace_trust.py",

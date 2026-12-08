@@ -20,32 +20,13 @@ def file_change_time(path: Path) -> int:
     return info.change if ok else 0
 
 
-def replace_open_file(stage: Path, path: Path) -> None:
-    """Rename a staged file over the old name without first removing that name."""
-    name = str(path.absolute()).encode("utf-16-le")
-
-    class Rename(c.Structure):
-        _fields_ = [("flags", w.DWORD), ("root", w.HANDLE), ("length", w.DWORD),
-                    ("filename", c.c_ubyte * (len(name) + 2))]
-
+def replace_open_file(stage: Path, path: Path, displaced: Path) -> None:
+    """Keep the actual file displaced by replacement, including an open image."""
     k = c.WinDLL("kernel32.dll", use_last_error=True, winmode=0x800)
-    k.CreateFileW.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, c.c_void_p, w.DWORD, w.DWORD, w.HANDLE]
-    k.CreateFileW.restype = w.HANDLE
-    k.SetFileInformationByHandle.argtypes = [w.HANDLE, c.c_int, c.c_void_p, w.DWORD]
-    k.SetFileInformationByHandle.restype = w.BOOL
-    k.CloseHandle.argtypes, k.CloseHandle.restype = [w.HANDLE], w.BOOL
-    # DELETE access, share read/write/delete, OPEN_EXISTING. Open only our staged file.
-    handle = k.CreateFileW(str(stage), 0x10000, 7, None, 3, 0, None)
-    if handle == c.c_void_p(-1).value:
+    k.ReplaceFileW.argtypes = [w.LPCWSTR, w.LPCWSTR, w.LPCWSTR, w.DWORD, c.c_void_p, c.c_void_p]
+    k.ReplaceFileW.restype = w.BOOL
+    if not k.ReplaceFileW(str(path), str(stage), str(displaced), 0, None, None):
         raise c.WinError(c.get_last_error())
-    try:
-        info = Rename()
-        info.flags, info.length = 3, len(name)  # REPLACE_IF_EXISTS | POSIX_SEMANTICS
-        info.filename[:len(name)] = name
-        if not k.SetFileInformationByHandle(handle, 22, c.byref(info), c.sizeof(info)):  # FileRenameInfoEx
-            raise c.WinError(c.get_last_error())
-    finally:
-        k.CloseHandle(handle)
 
 
 def file_users(path: Path) -> list[tuple[int, str]]:
@@ -97,7 +78,7 @@ def explain_guard_file_error(path: Path, exc: OSError) -> str:
     detail = f"guard не установлен по пути {path}: {exc}"
     if code in (740, 1314):  # ERROR_ELEVATION_REQUIRED, ERROR_PRIVILEGE_NOT_HELD
         return detail + ". Windows сообщает о нехватке привилегий. Проверьте права на этот путь в консоли администратора, затем повторите update от обычного пользователя."
-    if code not in (5, 32, 33, 1224):
+    if code not in (5, 32, 33, 1175, 1176, 1177, 1224):
         return detail
     try:
         users = file_users(path)
