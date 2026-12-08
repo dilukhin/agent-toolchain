@@ -68,6 +68,8 @@ REQUIRED_FILES = (
     "yc_transitional_entry.py",
     "bootstrap_core.py",
     "proxy_tools.py",
+    "opencode_legacy.py",
+    "opencode_winlock.py",
     "core_identity.py",
     "toolchain_state.py",
     "setup_workspace_trust.py",

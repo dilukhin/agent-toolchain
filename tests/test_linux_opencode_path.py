@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import shutil
 import sys
 import tempfile
 import unittest
@@ -62,7 +63,7 @@ class LinuxOpenCodePathTests(unittest.TestCase):
 
     def test_check_does_not_change_bashrc(self) -> None:
         before = self.bashrc.read_bytes()
-        with mock.patch("setup_inventory.guarded_opencode_target", return_value=(self.native, [])), \
+        with mock.patch("setup_inventory.raw_opencode_target", return_value=(self.native, [str(self.native)])), \
                 mock.patch.object(setup_managed_tools, "_public_entrypoint",
                                   return_value=self.bin / "opencode"):
             reporter = Reporter()
@@ -72,16 +73,20 @@ class LinuxOpenCodePathTests(unittest.TestCase):
         self.assertEqual(self.bashrc.read_bytes(), before)
         self.assertEqual(reporter.results[-1].state, STATE_CONFLICT)
 
-    def test_apply_reports_future_activation_without_claiming_current_shell(self) -> None:
-        with mock.patch("setup_inventory.guarded_opencode_target", return_value=(self.native, [])), \
+    def test_apply_protects_native_path_without_changing_inherited_shell(self) -> None:
+        shutil.copy2("/bin/true", self.native)  # inert native fixture, never launched during apply
+        before = self.bashrc.read_bytes()
+        with mock.patch("setup_inventory.raw_opencode_target", return_value=(self.native, [str(self.native)])), \
                 mock.patch.object(setup_managed_tools, "_public_entrypoint",
                                   return_value=self.bin / "opencode"):
             reporter = Reporter()
             setup_managed_tools._check_opencode_guard(
                 mock.Mock(), self.bin / "opencode", reporter, False, {},
             )
-        self.assertEqual(reporter.results[-1].state, STATE_CONFIGURED)
-        self.assertIn("нового терминала", reporter.results[-1].detail)
+        self.assertTrue(any(r.state == STATE_CONFIGURED for r in reporter.results))
+        self.assertFalse(reporter.has_conflict, reporter.results)
+        self.assertEqual(self.bashrc.read_bytes(), before)
+        self.assertIn(str(self.native), reporter.results[-1].detail)
         self.assertEqual(os.environ["PATH"].split(":")[0], str(self.native.parent))
 
     def test_refuses_unfamiliar_bashrc_and_preserves_it(self) -> None:

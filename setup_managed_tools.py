@@ -98,7 +98,7 @@ def _builtin_payload(spec: ToolSpec) -> dict[str, bytes]:
     source = source_dir / f"{spec.module}.py"
     payload = {f"{spec.module}.py": _canonical_text_payload(source)}
     if spec.name == "proxy-tools":
-        for dependency in ("setup_inventory.py", "setup_external_updates.py", "setup_lib.py", "core_identity.py"):
+        for dependency in ("setup_inventory.py", "setup_external_updates.py", "setup_lib.py", "core_identity.py", "opencode_legacy.py"):
             payload[dependency] = _canonical_text_payload(source_dir / dependency)
         payload[BUNDLED_IDENTITY] = (json.dumps(read_identity(source_dir), sort_keys=True) + "\n").encode("utf-8")
     for command in spec.entrypoints:
@@ -592,42 +592,37 @@ def _report_resolution(spec: ToolSpec, command: str, target: Path, reporter: Rep
 
 
 def _check_opencode_guard(spec: ToolSpec, target: Path, reporter: Reporter, check: bool, manifest: dict) -> None:
-    from setup_inventory import OpenCodeNotInstalled, guarded_opencode_target
-    from setup_path import (
-        PathOwnershipError, promote_linux_bash_opencode_path, promote_owned_public_bin_before,
-    )
+    from opencode_legacy import reconcile
+    from setup_inventory import OpenCodeNotInstalled, raw_opencode_target
+    from opencode_winlock import explain_guard_file_error
 
     public = _public_entrypoint(spec, "opencode")
+    # Report the inherited command resolution. A change to the registry,
+    # .bashrc, or this process's PATH cannot change the invoking shell.
     resolved = shutil.which("opencode")
+    vendor = public
     try:
-        candidate, _ = guarded_opencode_target()
-        if (os.name == "nt" and not check and resolved and Path(resolved).resolve() == candidate
-                and candidate.suffix.lower() == ".cmd"):
-            # Only move the proven-owned user bin before the verified npm shim.
-            # The helper checks persistent and process PATH before either write.
-            if promote_owned_public_bin_before(manifest, candidate.parent):
-                reporter.add("защита opencode", STATE_CONFIGURED,
-                             "обновлён пользовательский PATH; откройте новый терминал")
-            resolved = shutil.which("opencode")
-        if (os.name != "nt" and not check and resolved and Path(resolved).resolve() == candidate
-                and candidate == Path.home() / ".opencode/bin/opencode"):
-            if promote_linux_bash_opencode_path(candidate):
-                reporter.add("защита opencode", STATE_CONFIGURED,
-                             "исправлен ~/.bashrc; защита заработает после открытия нового терминала "
-                             "(текущий терминал всё ещё запускает OpenCode без обёртки)")
-                return
+        candidate, argv = raw_opencode_target()
+        vendor = Path(argv[-1])
+        if reconcile(vendor, check=check):
+            reporter.add("защита opencode", STATE_CONFIGURED, f"защищён прежний путь запуска: {vendor}")
     except OpenCodeNotInstalled as exc:
         reporter.add("защита opencode", STATE_MISSING, str(exc))
         return
-    except (ValueError, OSError, PathOwnershipError) as exc:
+    except OSError as exc:
+        # On a failed rename Windows supplies the (nonexistent) destination as
+        # filename2. Restart Manager must inspect the existing original image.
+        reporter.add("защита opencode", STATE_CONFLICT, explain_guard_file_error(vendor, exc))
+        return
+    except ValueError as exc:
         reporter.add("защита opencode", STATE_CONFLICT, f"защита не готова: {exc}; opencode -> {resolved}; ожидается {public}")
         return
-    if not resolved or Path(resolved).resolve() not in {public.resolve(), target.resolve()}:
+    if not resolved or Path(resolved).resolve() not in {public.resolve(), target.resolve(), candidate}:
         reporter.add("защита opencode", STATE_CONFLICT,
                      f"защита не активна: opencode -> {resolved}; ожидается {public}. "
-                     "Проверьте порядок PATH в новом терминале.")
+                     f"До проверки в новом терминале запускайте обёртку по полному пути: {public}.")
         return
-    reporter.add("защита opencode", STATE_OK, f"{public} -> {candidate} через прокси")
+    reporter.add("защита opencode", STATE_OK, f"{resolved} через прокси; защищён прежний путь: {vendor}")
 
 
 def _manifest_record(spec: ToolSpec, release: Path) -> dict[str, object]:

@@ -73,7 +73,8 @@ class OpencodeGuardTests(unittest.TestCase):
             system_dirs = [str(Path(sys.executable).parent), str(node.parent), os.defpath]
             if os.name == "nt":
                 system_dirs.append(str(Path(os.environ["SystemRoot"]) / "System32"))
-            env = {"PATH": os.pathsep.join([str(bindir), str(npm), *system_dirs]),
+            env = {"HOME": str(root), "USERPROFILE": str(root),
+                   "PATH": os.pathsep.join([str(bindir), str(npm), *system_dirs]),
                    "AGENT_TOOLCHAIN_BIN_DIR": str(bindir), "AGENT_TOOLCHAIN_DATA_DIR": str(root / "data"),
                    "AGENT_TOOLCHAIN_ROUTERAI_STATUS_CACHE": str(cache),
                    "AGENT_TOOLCHAIN_SOCKS_HOST": "127.0.0.1", "START_LOG": str(log),
@@ -93,7 +94,7 @@ class OpencodeGuardTests(unittest.TestCase):
                     blocked = Reporter()
                     before = json.dumps(manifest, sort_keys=True)
                     self.assertFalse(reconcile_builtin_tool(spec, blocked, check=True, manifest=manifest))
-                    self.assertTrue(blocked.has_conflict)
+                    self.assertFalse(blocked.has_conflict, blocked.results)
                     self.assertEqual(os.environ["PATH"], shadowed)
                     self.assertEqual(json.dumps(manifest, sort_keys=True), before)
                     self.assertFalse(log.exists())
@@ -106,6 +107,10 @@ class OpencodeGuardTests(unittest.TestCase):
                 with socket.socket() as closed:
                     closed.bind(("127.0.0.1", 0))
                     os.environ["AGENT_TOOLCHAIN_SOCKS_PORT"] = str(closed.getsockname()[1])
+                    with patch.dict(os.environ, {"PATH": shadowed}):
+                        old = invoke(["--version"])
+                        self.assertEqual(old.returncode, 78, old.stderr)
+                        self.assertFalse(log.exists())
                     for args in ([], ["-s", "ses_guard"], ["--version"], ["run", "hello world"]):
                         cp = invoke(args)
                         self.assertEqual(cp.returncode, 78, cp.stderr)
@@ -116,7 +121,8 @@ class OpencodeGuardTests(unittest.TestCase):
                         ps = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
                         cp = subprocess.run([str(ps), "-NoProfile", "-NonInteractive", "-Command",
                                              "opencode -s ses_guard; exit $LASTEXITCODE"],
-                                            cwd=cwd, capture_output=True, timeout=20)
+                                            env={**os.environ, "PATH": shadowed}, cwd=cwd,
+                                            capture_output=True, timeout=20)
                         self.assertEqual(cp.returncode, 78, cp.stderr)
                         self.assertIn(b"SOCKS5", cp.stderr)
                         self.assertFalse(log.exists())
@@ -134,13 +140,15 @@ class OpencodeGuardTests(unittest.TestCase):
                         self.assertEqual(starts[0]["proxy"], starts[1]["proxy"])
                         self.assertTrue(starts[1]["proxy"].startswith("http://127.0.0.1:"))
                         self.assertEqual(Path(starts[1]["cwd"]), cwd)
+                        with patch.dict(os.environ, {"PATH": shadowed}):
+                            self.assertEqual(invoke(args).returncode, 37)
                         extra = root / "foreign"
                         extra.mkdir()
                         shutil.copy2(npm / ("opencode.cmd" if os.name == "nt" else "opencode"),
                                      extra / ("opencode.cmd" if os.name == "nt" else "opencode"))
                         with patch.dict(os.environ, {"PATH": os.environ["PATH"] + os.pathsep + str(extra)}):
                             self.assertEqual(invoke(args).returncode, 78)
-                            self.assertEqual(len(log.read_text().splitlines()), 2)
+                            self.assertEqual(len(log.read_text().splitlines()), 4)
                     finally:
                         server.shutdown()
                         thread.join()

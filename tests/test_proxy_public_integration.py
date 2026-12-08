@@ -87,7 +87,8 @@ class PublicProxyIntegrationTests(unittest.TestCase):
     def test_builtin_payload_identity_ignores_checkout_line_endings(self) -> None:
         with tempfile.TemporaryDirectory(prefix="agent-toolchain-builtin-newlines-") as td:
             root = Path(td)
-            files = ("proxy_tools.py", "setup_inventory.py", "setup_external_updates.py", "setup_lib.py", "core_identity.py")
+            files = ("proxy_tools.py", "setup_inventory.py", "setup_external_updates.py", "setup_lib.py",
+                     "core_identity.py", "opencode_legacy.py")
             for name in files:
                 (root / name).write_bytes((f"# {name}\nprint('ok')\n").encode("utf-8"))
             spec = ToolSpec(

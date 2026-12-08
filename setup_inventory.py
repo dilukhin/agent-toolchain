@@ -106,7 +106,7 @@ class OpenCodeNotInstalled(FileNotFoundError):
     """No external OpenCode command was found on PATH."""
 
 
-def guarded_opencode_target() -> tuple[Path, list[str]]:
+def raw_opencode_target() -> tuple[Path, list[str]]:
     """Resolve the installed program without executing PATH launchers or probing versions."""
     candidates = command_paths("opencode")
     if not candidates:
@@ -152,6 +152,12 @@ def guarded_opencode_target() -> tuple[Path, list[str]]:
     if os.name == "nt" and target.suffix.lower() != ".exe":
         raise ValueError("неизвестный формат исполняемого файла OpenCode")
     return path, [str(target)]
+
+
+def guarded_opencode_target() -> tuple[Path, list[str]]:
+    from opencode_legacy import guarded_backend
+    candidate, argv = raw_opencode_target()
+    return candidate, [*argv[:-1], str(guarded_backend(Path(argv[-1])))]
 
 
 def _looks_like_node_installer_npm(path: Path) -> bool:

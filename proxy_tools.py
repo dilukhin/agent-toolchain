@@ -377,11 +377,25 @@ def _guarded_args(argv: list[str], version: str) -> tuple[list[str], bool]:
 
 
 def _launch_with_proxy(command: str, argv: list[str], env: dict[str, str], guarded: bool,
-                       inventory: ExternalCliInventory | None) -> int:
+                       inventory: ExternalCliInventory | None, legacy_origin: Path | None = None) -> int:
     spec = ExternalCliSpec(command, command.title())
     if guarded:
         try:
-            path, executable = guarded_opencode_target()
+            if legacy_origin is None:
+                path, executable = guarded_opencode_target()
+            else:
+                from opencode_legacy import guarded_backend
+                path = legacy_origin
+                backend = guarded_backend(path)
+                if backend == path:
+                    raise ValueError(f"нет подтверждённого backend для {path}")
+                executable = [str(backend)]
+                if os.name == "nt" and path.suffix.lower() in {".js", ".mjs", ".cjs"}:
+                    from setup_inventory import command_paths
+                    nodes = command_paths("node.exe")
+                    if not nodes:
+                        raise ValueError("не найден node.exe")
+                    executable.insert(0, str(nodes[0]))
             probe = run([*executable, "--version"], env=env, timeout=10)
             if probe.returncode:
                 raise ValueError("не удалось проверить версию OpenCode")
@@ -426,8 +440,8 @@ def _launch_with_proxy(command: str, argv: list[str], env: dict[str, str], guard
     return exit_code
 
 
-def launch(command: str, argv: list[str], *, guarded: bool = False) -> int:
-    emit_identity(command + "-proxied", read_identity(Path(__file__).resolve().parent, bundled=True))
+def launch(command: str, argv: list[str], *, guarded: bool = False, legacy_origin: Path | None = None) -> int:
+    emit_identity(command + "-proxied", read_identity(Path(__file__).resolve().parent, bundled=legacy_origin is None))
     inventory = None
     if command == "codex":
         inventory = external_cli_inventory(ExternalCliSpec(command, command.title()))
@@ -451,7 +465,7 @@ def launch(command: str, argv: list[str], *, guarded: bool = False) -> int:
     env.update({"HTTP_PROXY": proxy, "HTTPS_PROXY": proxy, "ALL_PROXY": f"socks5://{socks_host}:{socks_port}", "NO_PROXY": "localhost,127.0.0.1,::1"})
     env.update({"http_proxy": proxy, "https_proxy": proxy, "all_proxy": env["ALL_PROXY"], "no_proxy": env["NO_PROXY"]})
     try:
-        return _launch_with_proxy(command, argv, env, guarded, inventory)
+        return _launch_with_proxy(command, argv, env, guarded, inventory, legacy_origin)
     finally:
         bridge.close()
 
