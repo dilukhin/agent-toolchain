@@ -285,7 +285,7 @@ def _npm_public_bin_collision(npm: str) -> str | None:
         return f"не удалось проверить npm global prefix при существующем {public}; установка остановлена"
     prefix = Path(cp.stdout.strip()).expanduser().resolve()
     npm_bin = prefix if os.name == "nt" else prefix / "bin"
-    if npm_bin != public.parent:
+    if npm_bin.resolve() != public.parent.resolve():
         return None
     return (
         f"npm global prefix публикует opencode в {public}, где уже есть команда; "

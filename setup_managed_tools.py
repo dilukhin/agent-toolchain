@@ -644,7 +644,7 @@ def _npm_owns_public_slot(public: Path) -> bool:
             cp = run([npm, "prefix", "-g"], timeout=15)
             if cp.returncode == 0 and cp.stdout.strip():
                 prefix = Path(cp.stdout.strip())
-                return (prefix if os.name == "nt" else prefix / "bin").resolve() == public.parent
+                return (prefix if os.name == "nt" else prefix / "bin").resolve() == public.parent.resolve()
     except (ValueError, OSError):
         pass
     return False

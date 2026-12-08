@@ -537,6 +537,10 @@ class OpenCodeOwnershipTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             public = Path(td) if os.name == "nt" else Path(td) / "bin"
             public.mkdir(exist_ok=True)
+            if os.name != "nt":
+                alias = Path(td) / "bin-alias"
+                alias.symlink_to(public, target_is_directory=True)
+                public = alias
             shim = public / ("opencode.cmd" if os.name == "nt" else "opencode")
             shim.write_text("managed shim")
             commands = []
