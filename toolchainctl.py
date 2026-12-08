@@ -724,7 +724,7 @@ def _run_diff(args: argparse.Namespace) -> int:
 def _run_adopt(args: argparse.Namespace) -> int:
     if args.component == "opencode-backend":
         from setup_inventory import raw_opencode_target
-        from opencode_legacy import reconcile
+        from opencode_legacy import reconcile_installation
         from opencode_winlock import explain_guard_file_error
         if not re.fullmatch(r"[0-9a-f]{64}", args.expected_sha or ""):
             print("--expected-sha: нужен SHA-256 проверенного файла", file=sys.stderr)
@@ -733,7 +733,7 @@ def _run_adopt(args: argparse.Namespace) -> int:
             _, argv = raw_opencode_target()
             vendor = Path(argv[-1])
             try:
-                reconcile(vendor, check=False, expected_sha=args.expected_sha)
+                reconcile_installation(vendor, check=False, expected_sha=args.expected_sha)
             except OSError as exc:
                 raise ValueError(explain_guard_file_error(vendor, exc)) from exc
         except (ValueError, OSError) as exc:

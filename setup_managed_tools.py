@@ -591,8 +591,8 @@ def _report_resolution(spec: ToolSpec, command: str, target: Path, reporter: Rep
         )
 
 
-def _check_opencode_guard(spec: ToolSpec, target: Path, reporter: Reporter, check: bool, manifest: dict) -> None:
-    from opencode_legacy import reconcile
+def _check_opencode_guard(spec: ToolSpec, target: Path, reporter: Reporter, check: bool, manifest: dict) -> bool:
+    from opencode_legacy import reconcile_installation
     from setup_inventory import OpenCodeNotInstalled, raw_opencode_target
     from opencode_winlock import explain_guard_file_error
 
@@ -604,25 +604,50 @@ def _check_opencode_guard(spec: ToolSpec, target: Path, reporter: Reporter, chec
     try:
         candidate, argv = raw_opencode_target()
         vendor = Path(argv[-1])
-        if reconcile(vendor, check=check):
+        if reconcile_installation(vendor, check=check):
             reporter.add("защита opencode", STATE_CONFIGURED, f"защищён прежний путь запуска: {vendor}")
     except OpenCodeNotInstalled as exc:
         reporter.add("защита opencode", STATE_MISSING, str(exc))
-        return
+        return False
     except OSError as exc:
         # On a failed rename Windows supplies the (nonexistent) destination as
         # filename2. Restart Manager must inspect the existing original image.
         reporter.add("защита opencode", STATE_CONFLICT, explain_guard_file_error(vendor, exc))
-        return
+        return False
     except ValueError as exc:
         reporter.add("защита opencode", STATE_CONFLICT, f"защита не готова: {exc}; opencode -> {resolved}; ожидается {public}")
-        return
+        return False
     if not resolved or Path(resolved).resolve() not in {public.resolve(), target.resolve(), candidate}:
         reporter.add("защита opencode", STATE_CONFLICT,
                      f"защита не активна: opencode -> {resolved}; ожидается {public}. "
                      f"До проверки в новом терминале запускайте обёртку по полному пути: {public}.")
-        return
+        return False
     reporter.add("защита opencode", STATE_OK, f"{resolved} через прокси; защищён прежний путь: {vendor}")
+    return True
+
+
+def _npm_owns_public_slot(public: Path) -> bool:
+    """Keep a verified npm shim, or reserve npm's empty slot on fresh install."""
+    from setup_inventory import OpenCodeNotInstalled, raw_opencode_target
+    if os.path.lexists(public):
+        try:
+            candidate, argv = raw_opencode_target()
+        except (ValueError, OSError):
+            return False
+        return (public.resolve() == candidate and
+                any(p.parts[-3:] == ("node_modules", "@opencode", "cli") for p in Path(argv[-1]).parents))
+    try:
+        raw_opencode_target()
+    except OpenCodeNotInstalled:
+        npm = shutil.which("npm")
+        if npm:
+            cp = run([npm, "prefix", "-g"], timeout=15)
+            if cp.returncode == 0 and cp.stdout.strip():
+                prefix = Path(cp.stdout.strip())
+                return (prefix if os.name == "nt" else prefix / "bin").resolve() == public.parent
+    except (ValueError, OSError):
+        pass
+    return False
 
 
 def _manifest_record(spec: ToolSpec, release: Path) -> dict[str, object]:
@@ -723,6 +748,16 @@ def reconcile_builtin_tool(spec: ToolSpec, reporter: Reporter, *, check: bool, m
     desired = _manifest_record(spec, release)
     for command in spec.entrypoints:
         target = release / f"{command}.py"
+        if command == "opencode" and _npm_owns_public_slot(_public_entrypoint(spec, command)):
+            del desired["entrypoints"][command]
+            _check_opencode_guard(spec, target, reporter, check, manifest)
+            continue
+        # A newly published public shim must not shadow an unsupported installation.
+        guarded_first = (command == "opencode" and not os.path.lexists(_public_entrypoint(spec, command))
+                         and bool(shutil.which(command)))
+        if guarded_first and not _check_opencode_guard(spec, target, reporter, check, manifest):
+            del desired["entrypoints"][command]
+            continue
         ok, _ = _reconcile_entrypoint(spec, command, target, manifest.get("managed_tools", {}).get(spec.name), reporter, check)
         if not ok:
             if command != "opencode":
@@ -731,7 +766,7 @@ def reconcile_builtin_tool(spec: ToolSpec, reporter: Reporter, *, check: bool, m
                          f"защита не активна; проверьте {_public_entrypoint(spec, command)}")
             del desired["entrypoints"][command]
             continue
-        if command == "opencode":
+        if command == "opencode" and not guarded_first:
             _check_opencode_guard(spec, target, reporter, check, manifest)
         else:
             _report_resolution(spec, command, target, reporter)

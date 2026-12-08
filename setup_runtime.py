@@ -480,7 +480,7 @@ def _resolve_npm_target(npm: str, package: str, configured: object) -> str | Non
     if opencode_version is None:
         _plugin_target_error = (
             "для match-opencode не удалось определить версию активного OpenCode; "
-            "проверьте `opencode --version` и `toolchainctl check`; установка плагина остановлена"
+            "выполните `toolchainctl check`; не запускайте непроверенный `opencode --version`; установка плагина остановлена"
         )
         return None
 

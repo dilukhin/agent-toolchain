@@ -25,10 +25,28 @@ def _digest(path: Path) -> str:
         return h.hexdigest()
 
 
+def _package(path: Path) -> Path | None:
+    return next((p for p in path.parents if p.parts[-3:] == ("node_modules", "@opencode", "cli")), None)
+
+
+def _store(path: Path) -> Path | None:
+    package = _package(path)
+    if package is None:
+        return None
+    directory = package.parents[2] / ".agent-toolchain-opencode"
+    if directory.resolve() != directory or not directory.is_relative_to(Path.home().resolve()):
+        raise ValueError(f"небезопасный путь записи установки npm: {directory}")
+    if directory.exists() and (not directory.is_dir() or (os.name != "nt" and (
+            directory.stat().st_uid != os.getuid() or directory.stat().st_mode & 0o022))):
+        raise ValueError(f"небезопасные права каталога установки npm: {directory}")
+    return directory
+
+
 def _paths(path: Path) -> tuple[Path, Path]:
-    # Keep JS backends adjacent to their original relative imports and package.json.
-    return (path.with_name(".agent-toolchain-backend-" + path.name),
-            path.with_name(".agent-toolchain-" + path.name + ".json"))
+    # Keep only the execution copy adjacent to JS imports. npm owns that whole tree.
+    store = _store(path)
+    meta = store / "install.json" if store else path.with_name(".agent-toolchain-" + path.name + ".json")
+    return path.with_name(".agent-toolchain-backend-" + path.name), meta
 
 
 def _regular(path: Path) -> bool:
@@ -39,6 +57,12 @@ def _regular(path: Path) -> bool:
 def _record(path: Path) -> dict | None:
     backend, meta = _paths(path)
     if not os.path.lexists(meta):
+        adjacent = path.with_name(".agent-toolchain-" + path.name + ".json")
+        if meta != adjacent and os.path.lexists(adjacent):
+            meta = adjacent  # migrate a pre-release record only after full backend verification
+        elif _store(path) and meta.parent.exists() and any(meta.parent.glob("sha256-*")):
+            raise ValueError(f"утрачена запись установки: {meta}")
+    if not os.path.lexists(meta):
         if os.path.lexists(backend):
             raise ValueError(f"резервный файл без записи ownership: {backend}")
         return None
@@ -46,7 +70,8 @@ def _record(path: Path) -> dict | None:
         raise ValueError(f"не подтверждены файлы защиты для {path}")
     data = json.loads(meta.read_text(encoding="utf-8"))
     if (not isinstance(data, dict) or data.get("schema") not in (1, 2)
-            or not isinstance(data.get("path"), str) or Path(data["path"]) != path
+            or not isinstance(data.get("path"), str) or (Path(data["path"]) != path and
+                (not _package(path) or _package(Path(data["path"])) != _package(path)))
             or not all(isinstance(data.get(k), str) and re.fullmatch("[0-9a-f]{64}", data[k])
                        for k in ("backend", "guard"))):
         raise ValueError(f"не подтверждена запись {meta}")
@@ -92,7 +117,12 @@ def guarded_backend(path: Path) -> Path:
     path = path.parent.resolve() / path.name
     data = _record(path)
     if data is None:
+        native = Path.home() / ".opencode/bin" / ("opencode.exe" if os.name == "nt" else "opencode")
+        if path == native.parent.resolve() / native.name and native_version(path) is None:
+            raise ValueError(f"не подтверждён native release OpenCode V2: {path}")
         return path  # pre-migration; the public guard can already proxy this program
+    if Path(data["path"]) != path:
+        raise _vendor_drift(path, _digest(path))
     if "source" in data or not _regular(path) or not path.is_relative_to(Path.home().resolve()):
         raise ValueError(f"защита по пути {path} не подтверждена; выполните toolchainctl check")
     current = _digest(path)
@@ -100,6 +130,10 @@ def guarded_backend(path: Path) -> Path:
         if current == data["backend"]:
             raise ValueError(f"{path}: для восстановления guard выполните toolchainctl apply")
         raise _vendor_drift(path, current)
+    if data.get("package_version"):
+        from setup_inventory import npm_opencode_version
+        if npm_opencode_version(_package(path)) != data["package_version"]:
+            raise ValueError(f"метаданные npm изменены при установленном guard: {path}; восстановите пакет у производителя")
     _verify_backend(path, data, quick=True)
     return _backend(path, data)
 
@@ -165,10 +199,12 @@ def _validate_program(path: Path) -> None:
 @contextmanager
 def _writer_lock(path: Path):
     """Keep the inode stable across writers. OS releases the lock on process exit."""
-    lock = path.with_name(".agent-toolchain-" + path.name + ".lock")
+    lock = _paths(path)[1].with_suffix(".lock")
+    if _store(path):
+        lock.parent.mkdir(mode=0o700, exist_ok=True)
     marker = b"agent-toolchain:opencode-writer:v1\n"
     if not os.path.lexists(lock):
-        with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        with tempfile.TemporaryDirectory(dir=lock.parent) as tmp:
             src = Path(tmp) / "lock"
             src.write_bytes(marker)
             try:
@@ -203,7 +239,31 @@ def _write_record(path: Path, directory: Path, previous: dict | None, data: dict
         stage.replace(meta)
 
 
-def reconcile(path: Path, *, check: bool, expected_sha: str | None = None) -> bool:
+# SHA-256 of package/bin/opencode[.exe] from @opencode/cli-{linux,windows}-x64
+# registry tarballs, verified against each exact version's dist.integrity (SHA-512).
+_NATIVE_RELEASES = {
+    "1a8ef837bb8bdd06f2e16e0ed1a49b05aefb96b95102834dbb178cdd6223205d": "2.3.1",
+    "e6543f6e5c39c40971ba38afd1819ac852c29ac735b5a89065d3d148d47f27ad": "2.3.2",
+    "0ca5e1a52f4854d8c75b60bd10de1bcde087defbde90f1344e6d65dd0c242971": "2.4.6",
+    "2359c8c132539db61f2c33d3d72a0d9310f1e12b8e9d36afc8bb46a923a56f47": "2.4.6",
+    "523b1502d1d556998b0904235cef65eb1d8cf8362b4e2faa7ae7a170c9a44cd4": "2.4.2",
+    "e6c299e3276d7f693eebaf24447101fa61a987be160d2ab0d1edeb90a7452e51": "2.4.2",
+}
+
+
+def native_version(path: Path) -> str | None:
+    record = _record(path)
+    if record and _digest(path) == record["guard"]:
+        guarded_backend(path)
+        return _NATIVE_RELEASES.get(record["backend"])
+    return _NATIVE_RELEASES.get(_digest(path))
+
+
+def reconcile_installation(path: Path, *, check: bool, expected_sha: str | None = None) -> bool:
+    return reconcile(path, check=check, expected_sha=expected_sha, verify_release=True)
+
+
+def reconcile(path: Path, *, check: bool, expected_sha: str | None = None, verify_release: bool = False) -> bool:
     """Caller verified native location/npm metadata. Never execute the candidate to identify it."""
     if not _regular(path):
         raise ValueError(f"нужен обычный файл, а не ссылка: {path}")
@@ -216,10 +276,10 @@ def reconcile(path: Path, *, check: bool, expected_sha: str | None = None) -> bo
     if expected_sha is not None and (not _record(path) or _digest(path) != expected_sha):
         raise ValueError(f"нет записи установки или изменился проверенный SHA-256: {path}")
     with nullcontext() if check else _writer_lock(path):
-        return _reconcile_locked(path, check, expected_sha)
+        return _reconcile_locked(path, check, expected_sha, verify_release)
 
 
-def _reconcile_locked(path: Path, check: bool, expected_sha: str | None) -> bool:
+def _reconcile_locked(path: Path, check: bool, expected_sha: str | None, verify_release: bool) -> bool:
     record = _record(path)
     current = _digest(path)
     if expected_sha is not None and (not record or current != expected_sha):
@@ -228,21 +288,51 @@ def _reconcile_locked(path: Path, check: bool, expected_sha: str | None) -> bool
     guard = hashlib.sha256(wrapper).hexdigest()
     backend_sha = record["backend"] if record else current
     versioned = bool(record and record.get("versioned"))
+    package_version = None
+    if verify_release or (record and record.get("package_version")):
+        from setup_inventory import npm_opencode_version
+        package = _package(path)
+        if package is not None:
+            package_version = npm_opencode_version(package)
+            if not package_version:
+                raise ValueError(f"не подтверждена версия V2 пакета npm: {package}")
+        else:
+            digest = backend_sha if record and current in (record["guard"], record.get("source")) else current
+            native = Path.home() / ".opencode/bin" / ("opencode.exe" if os.name == "nt" else "opencode")
+            if path != native.parent.resolve() / native.name or digest not in _NATIVE_RELEASES:
+                raise ValueError(f"неизвестный native release OpenCode V2: {path}; SHA-256 {digest}. "
+                                 "Файл не изменён; используйте подтверждённый релиз или @opencode/cli@2.")
     if record:
+        store = _store(path)
+        archive = store / ("sha256-" + backend_sha) if store else None
+        moved = Path(record["path"]) != path
+        version_changed = record.get("package_version") not in (None, package_version)
+        # Never inspect paths supplied by an earlier record outside the active bin.
         backend = _backend(path, record)
         # Schema 1 also allowed the initial checkpoint to precede the backup.
-        if os.path.lexists(backend) or current != backend_sha:
+        if archive and os.path.lexists(archive) and (not _regular(archive) or _digest(archive) != backend_sha):
+            raise ValueError(f"повреждена сохранённая копия npm backend: {archive}")
+        if moved or (not os.path.lexists(backend) and archive and archive.exists()):
+            if not archive or not _regular(archive):
+                raise ValueError("не подтверждена предыдущая установка npm")
+            stamp = None
+        elif os.path.lexists(backend) or current != backend_sha:
             stamp = _verify_backend(path, record)
         else:
             stamp = None
         if expected_sha is not None:
-            if current in (backend_sha, guard, record["guard"], record.get("source")):
+            if current in (guard, record["guard"]) or (not moved and not version_changed
+                    and current in (backend_sha, record.get("source"))):
                 raise ValueError("явное принятие не требуется; используйте toolchainctl apply")
             _validate_program(path)
             backend_sha, versioned = current, True
+        elif moved or version_changed:
+            raise _vendor_drift(path, current)
         elif current == record["guard"] == guard and "source" not in record:
-            if check or (record["schema"] == 2 and record.get("stamp") == stamp):
+            if (not archive or archive.exists()) and os.path.lexists(backend) and (check or (record["schema"] == 2 and record.get("stamp") == stamp)):
                 return False
+            if check:
+                raise ValueError(f"нужно восстановить сохранённую копию: toolchainctl apply ({path})")
         elif current not in (record["guard"], backend_sha, record.get("source")):
             raise _vendor_drift(path, current)
     else:
@@ -251,8 +341,12 @@ def _reconcile_locked(path: Path, check: bool, expected_sha: str | None) -> bool
         raise ValueError(f"требуется завершить установку/обновление guard по пути {path}: toolchainctl apply")
 
     desired = {"schema": 2, "path": str(path), "backend": backend_sha, "guard": guard, "versioned": versioned}
+    if package_version:
+        desired["package_version"] = package_version
     pending = {**desired, "source": current}
     backend = _backend(path, desired)
+    store = _store(path)
+    archive = store / ("sha256-" + backend_sha) if store else None
     with tempfile.TemporaryDirectory(dir=path.parent, prefix=".agent-toolchain-stage-") as tmp:
         directory = Path(tmp)
         stage = directory / "launcher"
@@ -261,8 +355,8 @@ def _reconcile_locked(path: Path, check: bool, expected_sha: str | None) -> bool
         saved = directory / "original"
         if os.path.lexists(backend):
             _verify_backend(path, desired)
-        elif current == backend_sha:
-            shutil.copy2(path, saved)
+        elif current == backend_sha or (archive and _regular(archive)):
+            shutil.copy2(path if current == backend_sha else archive, saved)
             if _digest(saved) != backend_sha:
                 raise ValueError(f"оригинал изменился во время копирования: {path}")
         else:
@@ -275,6 +369,13 @@ def _reconcile_locked(path: Path, check: bool, expected_sha: str | None) -> bool
             os.link(saved, backend)
             saved.unlink()  # stabilize link count and ctime before recording the verified stamp
         stamp = _verify_backend(path, desired)
+        if archive and not os.path.lexists(archive):
+            shutil.copy2(backend, saved)
+            if _digest(saved) != backend_sha:
+                raise ValueError(f"не подтверждена резервная копия {backend}")
+            os.link(saved, archive)
+        if archive and (not _regular(archive) or _digest(archive) != backend_sha):
+            raise ValueError(f"не подтверждён архив {archive}")
         if _record(path) != pending or not _regular(path) or _digest(path) != current:
             raise ValueError(f"оригинал изменился перед публикацией: {path}")
         if current != guard:

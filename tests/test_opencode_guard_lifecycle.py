@@ -186,7 +186,7 @@ g.reconcile(target, check=False, expected_sha=sha)
         js = package / "cli.cjs"
         js.write_text("#!/usr/bin/env node\nprocess.exit(41)\n")
         js.chmod(0o755)
-        (package / "package.json").write_text(json.dumps({"name": "@opencode/cli", "bin": {"opencode": "cli.cjs"}}))
+        (package / "package.json").write_text(json.dumps({"name": "@opencode/cli", "version": "2.4.2", "bin": {"opencode": "cli.cjs"}}))
         if os.name == "nt":
             (npm / "opencode.cmd").write_text('@node "%~dp0node_modules\\@opencode\\cli\\cli.cjs" %*\r\n')
         else:
@@ -200,9 +200,12 @@ g.reconcile(target, check=False, expected_sha=sha)
                 original = path.read_bytes()
                 legacy.reconcile(path, check=False)
                 path.write_bytes(original + b"\n")
-                cp = subprocess.run([sys.executable, "-B", str(core / "toolchainctl.py"), "adopt",
+                entry = [str(core / "toolchainctl.py")] if path == js else [
+                    "-c", "import sys,toolchainctl,opencode_legacy as g;"
+                    "g._NATIVE_RELEASES[sys.argv[-1]]='2.4.2';sys.exit(toolchainctl.main())"]
+                cp = subprocess.run([sys.executable, "-B", *entry, "adopt",
                                      "opencode-backend", "--expected-sha", legacy._digest(path)],
-                                    env=env, capture_output=True, timeout=30)
+                                    cwd=core, env=env, capture_output=True, timeout=30)
                 self.assertEqual(cp.returncode, 0, cp.stderr)
                 cp = subprocess.run([str(path)] if path == native else [shutil.which("node"), str(js)],
                                     env=env, capture_output=True, timeout=30)

@@ -23,6 +23,7 @@ from setup_managed_tools import reconcile_builtin_tool
 from setup_manifest import empty_manifest
 from setup_tools import parse_tool_specs
 from proxy_tools import _guarded_args
+from setup_inventory import executable_inventory, npm_opencode_version
 
 
 class SocksProbe(socketserver.BaseRequestHandler):
@@ -32,6 +33,43 @@ class SocksProbe(socketserver.BaseRequestHandler):
 
 
 class OpencodeGuardTests(unittest.TestCase):
+    def test_inventory_never_executes_opencode_even_with_conflicting_npm_shim(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            npm = root / "npm"
+            vendor = npm / "node_modules/@opencode/cli"
+            backend = vendor / "bin/opencode.cjs"
+            backend.parent.mkdir(parents=True)
+            backend.write_text("#!/bin/sh\nexit 99\n")
+            backend.chmod(0o755)
+            (vendor / "package.json").write_text(json.dumps({
+                "name": "@opencode/cli", "version": "2.4.2",
+                "bin": {"opencode": "bin/opencode.cjs"},
+            }))
+            self.assertEqual(npm_opencode_version(vendor), "2.4.2")
+            other = root / "other"
+            other.mkdir()
+            foreign = other / ("opencode.exe" if os.name == "nt" else "opencode")
+            foreign.write_text("#!/bin/sh\nexit 99\n")
+            foreign.chmod(0o755)
+            if os.name == "nt":
+                (npm / "opencode.cmd").write_text(
+                    '@node "%~dp0node_modules\\@opencode\\cli\\bin\\opencode.cjs" %*\n'
+                )
+            else:
+                (npm / "opencode").symlink_to(backend)
+            with patch.dict(os.environ, {"PATH": os.pathsep.join((str(npm), str(other)))}), \
+                    patch("setup_inventory.run", side_effect=AssertionError("opencode executed")):
+                items = executable_inventory("opencode")
+            self.assertEqual(len(items), 2)
+            self.assertIn("2.4.2", [item.version for item in items])
+            self.assertIn(None, [item.version for item in items])
+            (vendor / "package.json").write_text(json.dumps({
+                "name": "@opencode/cli", "version": "2.4.2",
+                "bin": {"opencode": "../foreign"},
+            }))
+            self.assertIsNone(npm_opencode_version(vendor))
+
     def test_explicit_server_and_service_are_refused(self):
         for args in (["service", "start"], ["--no-standalone"], ["--standalone", "false"], ["--server=x"], ["run", "--attach", "x"]):
             with self.subTest(args=args), self.assertRaises(ValueError):
@@ -48,7 +86,7 @@ class OpencodeGuardTests(unittest.TestCase):
             target = package / "bin/opencode.cjs"
             target.parent.mkdir(parents=True)
             package.joinpath("package.json").write_text(json.dumps({
-                "name": "@opencode/cli", "bin": {"opencode": "bin/opencode.cjs"},
+                "name": "@opencode/cli", "version": "2.4.2", "bin": {"opencode": "bin/opencode.cjs"},
             }))
             log = root / "starts.jsonl"
             # Every backend entry, including --version, leaves evidence before it does anything else.
@@ -140,6 +178,17 @@ class OpencodeGuardTests(unittest.TestCase):
                         self.assertEqual(starts[0]["proxy"], starts[1]["proxy"])
                         self.assertTrue(starts[1]["proxy"].startswith("http://127.0.0.1:"))
                         self.assertEqual(Path(starts[1]["cwd"]), cwd)
+                        explicit = bindir / ("opencode-proxied.cmd" if os.name == "nt" else "opencode-proxied")
+                        proxied = subprocess.run([str(explicit), *args], cwd=cwd, capture_output=True, timeout=15)
+                        self.assertEqual(proxied.returncode, 37, proxied.stderr)
+                        starts = [json.loads(line) for line in log.read_text().splitlines()]
+                        self.assertEqual([x["args"] for x in starts[-2:]], [["--version"], ["--standalone", *args]])
+                        self.assertEqual(starts[-1]["proxy"], starts[-2]["proxy"])
+                        debug = subprocess.run([str(explicit), "debug", "--help"], cwd=cwd,
+                                               capture_output=True, timeout=15)
+                        self.assertEqual(debug.returncode, 37, debug.stderr)
+                        self.assertEqual(debug.stderr.count(b"opencode-proxied 0."), 1)
+                        self.assertEqual(json.loads(log.read_text().splitlines()[-1])["args"], ["debug", "--help"])
                         with patch.dict(os.environ, {"PATH": shadowed}):
                             self.assertEqual(invoke(args).returncode, 37)
                         extra = root / "foreign"
@@ -148,7 +197,11 @@ class OpencodeGuardTests(unittest.TestCase):
                                      extra / ("opencode.cmd" if os.name == "nt" else "opencode"))
                         with patch.dict(os.environ, {"PATH": os.environ["PATH"] + os.pathsep + str(extra)}):
                             self.assertEqual(invoke(args).returncode, 78)
-                            self.assertEqual(len(log.read_text().splitlines()), 4)
+                            self.assertEqual(len(log.read_text().splitlines()), 8)
+                            before = log.read_text()
+                            denied = subprocess.run([str(explicit), *args], cwd=cwd, capture_output=True, timeout=15)
+                            self.assertEqual(denied.returncode, 78, denied.stderr)
+                            self.assertEqual(log.read_text(), before)
                     finally:
                         server.shutdown()
                         thread.join()

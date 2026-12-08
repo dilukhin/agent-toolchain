@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -161,6 +162,68 @@ def opencode_backend_argv(target: Path) -> list[str]:
     return [str(target)]
 
 
+def _npm_bin_version(vendor: Path) -> tuple[Path, str] | None:
+    """Resolve the installed V2 package and version from a single metadata snapshot."""
+    try:
+        if vendor.name != "cli" or vendor.parent.name != "@opencode" or vendor.is_symlink():
+            return None
+        metadata = vendor / "package.json"
+        if not stat.S_ISREG(metadata.lstat().st_mode) or metadata.stat().st_size > 65536:
+            return None
+        data = json.loads(metadata.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or data.get("name") != "@opencode/cli":
+            return None
+        bins = data.get("bin")
+        relative = bins.get("opencode") if isinstance(bins, dict) else None
+        if not isinstance(relative, str) or not relative or Path(relative).is_absolute():
+            return None
+        binary = vendor / relative
+        if not stat.S_ISREG(binary.lstat().st_mode) or not binary.resolve(strict=True).is_relative_to(vendor.resolve()):
+            return None
+        version = data.get("version")
+        if not isinstance(version, str) or not re.fullmatch(
+            r"2\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", version
+        ):
+            return None
+        return binary.resolve(), version
+    except (OSError, ValueError):
+        return None
+
+
+def npm_opencode_version(package: Path) -> str | None:
+    result = _npm_bin_version(package)
+    return result[1] if result else None
+
+
+def _opencode_metadata_version(path: Path) -> str | None:
+    from opencode_legacy import native_version
+    native = Path.home() / ".opencode/bin" / ("opencode.exe" if os.name == "nt" else "opencode")
+    if path == native.parent.resolve() / native.name:
+        try:
+            return native_version(path)
+        except (OSError, ValueError):
+            return None
+    if os.name == "nt" and path.suffix.lower() == ".cmd":
+        vendor = path.parent / "node_modules/@opencode/cli"
+        result = _npm_bin_version(vendor)
+        if result:
+            target, version = result
+            # A package next to an unrelated shim is not evidence of its version.
+            try:
+                with path.open("rb") as stream:
+                    shim = stream.read(16384).decode("utf-8-sig").replace("\\", "/").lower()
+                if target.relative_to(path.parent.resolve()).as_posix().lower() in shim:
+                    return version
+            except (OSError, ValueError):
+                pass
+        return None
+    vendor = next((p for p in path.parents if p.parts[-3:] == ("node_modules", "@opencode", "cli")), None)
+    if vendor is None:
+        return None
+    result = _npm_bin_version(vendor)
+    return result[1] if result and result[0] == path else None
+
+
 def guarded_opencode_target() -> tuple[Path, list[str]]:
     from opencode_legacy import guarded_backend
     candidate, argv = raw_opencode_target()
@@ -225,7 +288,7 @@ def executable_inventory(command: str, *, version_args: tuple[str, ...] = ("--ve
         result.append(
             ExecutableInstance(
                 path=path,
-                version=_version_for(path, version_args, env),
+                version=_opencode_metadata_version(path) if command == "opencode" else _version_for(path, version_args, env),
                 manager=infer_manager(path, command=command),
                 active=is_active,
             )

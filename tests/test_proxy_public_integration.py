@@ -185,7 +185,7 @@ class PublicProxyIntegrationTests(unittest.TestCase):
                     "AGENT_TOOLCHAIN_SOCKS_HOST": "127.0.0.1",
                     "AGENT_TOOLCHAIN_SOCKS_PORT": str(socks.server_address[1]),
                     "FAKE_RESULT": str(result),
-                    "PATH": str(bindir) + os.pathsep + str(fakebin) + os.pathsep + old_env.get("PATH", ""),
+                    "PATH": os.pathsep.join((str(bindir), str(fakebin), str(Path(sys.executable).parent), os.defpath)),
                 })
                 spec = ToolSpec(
                     name="proxy-tools", source="builtin", runtime="python-builtin",

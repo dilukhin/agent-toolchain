@@ -59,7 +59,16 @@ class LinuxOpenCodePathTests(unittest.TestCase):
     def test_apply_protects_native_path_without_changing_inherited_shell(self) -> None:
         shutil.copy2("/bin/true", self.native)  # inert native fixture, never launched during apply
         before = self.bashrc.read_bytes()
+        import opencode_legacy as legacy
+        sha = legacy._digest(self.native)
+        refused = Reporter()
+        with mock.patch("setup_inventory.raw_opencode_target", return_value=(self.native, [str(self.native)])):
+            setup_managed_tools._check_opencode_guard(mock.Mock(), self.bin / "opencode", refused, False, {})
+        self.assertTrue(refused.has_conflict)
+        self.assertIn(sha, refused.results[-1].detail)
+        self.assertEqual(legacy._digest(self.native), sha)
         with mock.patch("setup_inventory.raw_opencode_target", return_value=(self.native, [str(self.native)])), \
+                mock.patch.dict(legacy._NATIVE_RELEASES, {sha: "2.4.2"}), \
                 mock.patch.object(setup_managed_tools, "_public_entrypoint",
                                   return_value=self.bin / "opencode"):
             reporter = Reporter()

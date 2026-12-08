@@ -128,6 +128,8 @@ class ProxyLaunchTests(unittest.TestCase):
                 child.wait.return_value = 37
                 bridge = mock.Mock(address=("127.0.0.1", 12345))
                 with mock.patch("proxy_tools.external_cli_inventory", return_value=mock.Mock(active=instance)), \
+                     mock.patch("proxy_tools.guarded_opencode_target", return_value=(instance.canonical_path, [str(instance.canonical_path)])), \
+                     mock.patch("proxy_tools.run", return_value=mock.Mock(returncode=0, stdout=version or "", stderr="")), \
                      mock.patch("proxy_tools.load_cache", return_value={"tools": {}}), \
                      mock.patch("proxy_tools._show_routerai_status"), \
                      mock.patch("proxy_tools.socks5_preflight"), \
