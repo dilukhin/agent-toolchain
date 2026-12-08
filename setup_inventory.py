@@ -115,7 +115,7 @@ def raw_opencode_target() -> tuple[Path, list[str]]:
         raise ValueError(f"ожидалась одна внешняя установка OpenCode, найдено {len(candidates)}")
     path = candidates[0]
     native = Path.home() / ".opencode/bin" / ("opencode.exe" if os.name == "nt" else "opencode")
-    if path == native:
+    if path == native.parent.resolve() / native.name and not native.is_symlink():
         return path, [str(path)]
 
     # npm's Windows shim and POSIX symlink must refer to the bin declared by
@@ -133,7 +133,10 @@ def raw_opencode_target() -> tuple[Path, list[str]]:
     relative = bins.get("opencode") if isinstance(bins, dict) else None
     if not isinstance(relative, str) or not relative:
         raise ValueError("пакет OpenCode не объявляет команду opencode")
-    target = (package / relative).resolve(strict=True)
+    declared = package / relative
+    if declared.is_symlink() or getattr(declared.lstat(), "st_file_attributes", 0) & 0x400:
+        raise ValueError(f"bin.opencode указывает на ссылку: {declared}")
+    target = declared.resolve(strict=True)
     if not target.is_file() or not target.is_relative_to(package.resolve()):
         raise ValueError("исполняемый файл находится вне пакета OpenCode")
     if os.name == "nt" and path.suffix.lower() == ".cmd":
@@ -144,14 +147,18 @@ def raw_opencode_target() -> tuple[Path, list[str]]:
             raise ValueError("команда npm не соответствует установленному пакету OpenCode")
     elif path != target:
         raise ValueError("ссылка npm не соответствует установленному пакету OpenCode")
+    return path, opencode_backend_argv(target)
+
+
+def opencode_backend_argv(target: Path) -> list[str]:
     if os.name == "nt" and target.suffix.lower() in {".js", ".cjs", ".mjs"}:
         nodes = command_paths("node.exe")
         if not nodes:
             raise ValueError("не найден node.exe для запуска OpenCode")
-        return path, [str(nodes[0]), str(target)]
+        return [str(nodes[0]), str(target)]
     if os.name == "nt" and target.suffix.lower() != ".exe":
         raise ValueError("неизвестный формат исполняемого файла OpenCode")
-    return path, [str(target)]
+    return [str(target)]
 
 
 def guarded_opencode_target() -> tuple[Path, list[str]]:

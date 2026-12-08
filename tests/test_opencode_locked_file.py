@@ -119,7 +119,14 @@ class GuardMigrationTests(unittest.TestCase):
             if handle == c.c_void_p(-1).value:
                 raise c.WinError(c.get_last_error())
             with os.fdopen(msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY), "rb") as existing:
-                locks.replace_open_file(stage, old)
+                # Enter the retry branch regardless of whether this Windows build
+                # already permits replacing this handle with the default API.
+                error = PermissionError("sharing violation")
+                error.winerror = 32
+                with patch.object(Path, "replace", side_effect=error), \
+                        patch.object(locks, "replace_open_file", wraps=locks.replace_open_file) as retry:
+                    legacy._publish(stage, old, legacy._digest(old))
+                retry.assert_called_once_with(stage, old)
                 self.assertEqual(existing.read(), b"old")
                 self.assertEqual(old.read_bytes(), b"guard")
 

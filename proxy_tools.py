@@ -389,13 +389,8 @@ def _launch_with_proxy(command: str, argv: list[str], env: dict[str, str], guard
                 backend = guarded_backend(path)
                 if backend == path:
                     raise ValueError(f"нет подтверждённого backend для {path}")
-                executable = [str(backend)]
-                if os.name == "nt" and path.suffix.lower() in {".js", ".mjs", ".cjs"}:
-                    from setup_inventory import command_paths
-                    nodes = command_paths("node.exe")
-                    if not nodes:
-                        raise ValueError("не найден node.exe")
-                    executable.insert(0, str(nodes[0]))
+                from setup_inventory import opencode_backend_argv
+                executable = opencode_backend_argv(backend)
             probe = run([*executable, "--version"], env=env, timeout=10)
             if probe.returncode:
                 raise ValueError("не удалось проверить версию OpenCode")
@@ -441,7 +436,9 @@ def _launch_with_proxy(command: str, argv: list[str], env: dict[str, str], guard
 
 
 def launch(command: str, argv: list[str], *, guarded: bool = False, legacy_origin: Path | None = None) -> int:
-    emit_identity(command + "-proxied", read_identity(Path(__file__).resolve().parent, bundled=legacy_origin is None))
+    root = Path(__file__).resolve().parent
+    from core_identity import BUNDLED_IDENTITY
+    emit_identity(command + "-proxied", read_identity(root, bundled=(root / BUNDLED_IDENTITY).is_file()))
     inventory = None
     if command == "codex":
         inventory = external_cli_inventory(ExternalCliSpec(command, command.title()))

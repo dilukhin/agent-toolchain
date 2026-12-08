@@ -4,6 +4,22 @@ from ctypes import wintypes as w
 from pathlib import Path
 
 
+def file_change_time(path: Path) -> int:
+    """NT ChangeTime (not CreationTime); zero means use full SHA-256."""
+    import msvcrt
+
+    class Basic(c.Structure):
+        _fields_ = [(name, c.c_longlong) for name in ("created", "access", "write", "change")] + [
+            ("attributes", w.DWORD)]
+    kernel = c.WinDLL("kernel32.dll", use_last_error=True)
+    query = kernel.GetFileInformationByHandleEx
+    query.argtypes, query.restype = [w.HANDLE, c.c_int, c.c_void_p, w.DWORD], w.BOOL
+    info = Basic()
+    with path.open("rb") as stream:
+        ok = query(msvcrt.get_osfhandle(stream.fileno()), 0, c.byref(info), c.sizeof(info))
+    return info.change if ok else 0
+
+
 def replace_open_file(stage: Path, path: Path) -> None:
     """Rename a staged file over the old name without first removing that name."""
     name = str(path.absolute()).encode("utf-16-le")
