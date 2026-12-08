@@ -43,7 +43,7 @@ class PublicSlotTests(unittest.TestCase):
             self.addCleanup(item.stop)
 
     def test_guarded_first_does_not_run_generic_resolution_with_npm_first(self):
-        old = self.root / "old" / "opencode"
+        old = self.root / "old" / ("opencode.exe" if os.name == "nt" else "opencode")
         old.parent.mkdir()
         old.write_text("guarded previous entrypoint")
         old.chmod(0o755)
@@ -56,7 +56,7 @@ class PublicSlotTests(unittest.TestCase):
         report = Reporter()
         with patch.dict(os.environ, {"PATH": os.pathsep.join((str(self.public.parent), str(old.parent)))}), \
              patch.object(managed.shutil, "which", side_effect=which), \
-             patch.object(setup_inventory, "raw_opencode_target", return_value=(old, [str(old)])), \
+             patch.object(setup_inventory, "raw_opencode_target", return_value=(old.resolve(), [str(old.resolve())])), \
              patch("opencode_legacy.reconcile_installation", return_value=False), \
              patch.object(managed, "run", return_value=subprocess.CompletedProcess([], 0, str(self.root / "other"), "")), \
              patch.object(managed, "_report_resolution", side_effect=AssertionError("generic resolution must not run")):
