@@ -457,7 +457,12 @@ def _reconcile_locked(path: Path, check: bool, expected_sha: str | None,
     backend = _backend(path, desired)
     store = _store(path)
     archive = store / ("sha256-" + backend_sha) if store else None
-    with tempfile.TemporaryDirectory(dir=path.parent, prefix=".agent-toolchain-stage-") as tmp:
+    # A killed writer can leave this directory behind before the first receipt.
+    # Keep npm scratch outside the release tree that the next apply must verify.
+    stage_parent = store or path.parent
+    if store is not None and store.stat().st_dev != path.parent.stat().st_dev:
+        raise ValueError(f"для атомарной замены каталоги {store} и {path.parent} должны быть на одном томе")
+    with tempfile.TemporaryDirectory(dir=stage_parent, prefix=".agent-toolchain-stage-") as tmp:
         directory = Path(tmp)
         stage = directory / "launcher"
         stage.write_bytes(wrapper)

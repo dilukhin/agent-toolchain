@@ -11,6 +11,7 @@ from pathlib import Path
 import platform
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tarfile
@@ -367,11 +368,12 @@ class NpmFreshE2E(unittest.TestCase):
         manifest = layout.package / "package.json"
         stamp = manifest.stat().st_mtime_ns
         self.optional_available = True
-        foreign = layout.package / "unrelated.txt"
-        foreign.write_text("user file")
+        foreign = layout.vendor.parent / ".agent-toolchain-stage-foreign"
+        foreign.mkdir()
+        (foreign / "original").write_text("user file")
         refused = self._apply()
         self.assertTrue(refused.has_conflict, refused.results)
-        self.assertEqual(foreign.read_text(), "user file")
+        self.assertEqual((foreign / "original").read_text(), "user file")
         self.assertFalse(layout.vendor.exists())
         self.assertFalse(layout.command.exists())
         foreign.rename(self.root / foreign.name)
@@ -399,6 +401,60 @@ class NpmFreshE2E(unittest.TestCase):
         self.assertFalse(any(layout.store.glob("sha256-*")))
         self.assertFalse(any(os.path.lexists(shim) for shim in npm_fresh._slots(self.prefix)))
         self.assertFalse(self.log.exists())
+
+    def test_apply_recovers_after_process_exit_before_first_guard_record(self):
+        layout = npm_fresh.Layout(self.prefix)
+        code = """
+import os, sys
+import opencode_legacy
+from setup_runtime import _reconcile_opencode_cli
+from setup_lib import Reporter
+
+def crash_before_record(path, directory, previous, data):
+    assert previous is None
+    assert (directory / "launcher").is_file() and (directory / "original").is_file()
+    os._exit(51)
+
+opencode_legacy._write_record = crash_before_record
+report = Reporter()
+_reconcile_opencode_cli({"dependencies": {"opencode-cli-package": "@opencode/cli"}}, report, False, sys.argv[1])
+report.render()
+"""
+        child = subprocess.run([sys.executable, "-B", "-c", code, self.npm], cwd=ROOT, env=self.env,
+                               capture_output=True, timeout=90)
+        self.assertEqual(child.returncode, 51, child.stdout + child.stderr)
+        self._assert_unpublished(layout)
+        self.assertEqual(layout.vendor.read_bytes(), PLACEHOLDER)
+
+        resumed = self._apply()
+        self.assertEqual(resumed.results[-1].state, STATE_CONFIGURED, resumed.results)
+        self.assertEqual(opencode_legacy.guarded_backend(layout.vendor).read_bytes(), self.native)
+        self.assertFalse(layout.intent.exists())
+        self.assertEqual(npm_fresh.reconcile_recorded(layout, check=True), (VERSION, False))
+        receipt = layout.receipt.stat().st_mtime_ns
+        repeated = self._apply()
+        self.assertEqual(repeated.results[-1].state, STATE_OK, repeated.results)
+        self.assertEqual(layout.receipt.stat().st_mtime_ns, receipt)
+        self.assertFalse(self.log.exists())
+
+    def test_npm_guard_refuses_separate_volume_before_first_record(self):
+        layout, _ = self._stop_after_unpack()
+        real_stat = Path.stat
+
+        def split_volume(path, *args, **kwargs):
+            info = real_stat(path, *args, **kwargs)
+            if path != layout.store or not kwargs.get("follow_symlinks", True):
+                return info
+            fields = list(info)
+            fields[stat.ST_DEV] = info.st_dev + 1
+            return os.stat_result(fields)
+
+        with patch.object(Path, "stat", split_volume):
+            refused = self._apply()
+        self.assertTrue(refused.has_conflict, refused.results)
+        self.assertIn("на одном томе", refused.results[-1].detail)
+        self.assertEqual(layout.vendor.read_bytes(), PLACEHOLDER)
+        self._assert_unpublished(layout)
 
     def test_retry_after_unpack_preserves_edited_placeholder(self):
         layout, _ = self._stop_after_unpack()
