@@ -109,14 +109,17 @@ class OpenCodeNotInstalled(FileNotFoundError):
 
 def raw_opencode_target() -> tuple[Path, list[str]]:
     """Resolve the installed program without executing PATH launchers or probing versions."""
+    from opencode_legacy import native_entrypoint
     candidates = command_paths("opencode")
     if not candidates:
         raise OpenCodeNotInstalled("внешняя программа OpenCode не найдена в PATH")
     if len(candidates) != 1:
         raise ValueError(f"ожидалась одна внешняя установка OpenCode, найдено {len(candidates)}")
     path = candidates[0]
-    native = Path.home() / ".opencode/bin" / ("opencode.exe" if os.name == "nt" else "opencode")
-    if path == native.parent.resolve() / native.name and not native.is_symlink():
+    native = native_entrypoint()
+    if path == native.resolve():
+        if native.is_symlink():
+            raise ValueError(f"не подтверждена ссылка вместо native executable: {native}")
         return path, [str(path)]
 
     # npm's Windows shim and POSIX symlink must refer to the bin declared by
@@ -198,19 +201,18 @@ def _npm_package_bin(vendor: Path) -> tuple[Path, str] | None:
     except (OSError, ValueError):
         return None
 
-def _npm_bin_version(vendor: Path) -> tuple[Path, str] | None:
+def npm_opencode_bin(vendor: Path) -> tuple[Path, str] | None:
     return _npm_package_bin(vendor) if vendor.parts[-2:] == ("@opencode", "cli") else None
 
 
 def npm_opencode_version(package: Path) -> str | None:
-    result = _npm_bin_version(package)
+    result = npm_opencode_bin(package)
     return result[1] if result else None
 
 
 def _opencode_metadata_version(path: Path) -> str | None:
-    from opencode_legacy import native_version
-    native = Path.home() / ".opencode/bin" / ("opencode.exe" if os.name == "nt" else "opencode")
-    if path == native.parent.resolve() / native.name:
+    from opencode_legacy import native_entrypoint, native_version
+    if path == native_entrypoint():
         try:
             return native_version(path)
         except (OSError, ValueError):
@@ -250,17 +252,20 @@ def _npm_version_for_path(path: Path) -> str:
 
 
 def _guarded_backend_for(target: Path) -> Path:
-    from opencode_legacy import guarded_backend
-    if target.is_relative_to(Path.home().resolve()):
+    from opencode_legacy import guarded_backend, native_entrypoint
+    if target == native_entrypoint() or target.is_relative_to(Path.home().resolve()):
         return guarded_backend(target)
     # A shared/system npm installation is read-only. Do not let the HOME-only
     # ownership store reject a clean external bin, or bypass a damaged record.
-    store = next((p.parents[2] / ".agent-toolchain-opencode" for p in target.parents
-                  if p.parts[-3:] == ("node_modules", "@opencode", "cli")), None)
+    package = next((p for p in target.parents if p.parts[-3:] == ("node_modules", "@opencode", "cli")
+                    or p.parts[-2:] == ("node_modules", "opencode-ai")), None)
+    declared = _npm_package_bin(package) if package else None
+    if not declared or declared[0] != target:
+        raise ValueError(f"не подтверждён npm bin вне HOME: {target}")
     artifacts = [target.with_name(".agent-toolchain-" + target.name + ".json"),
                  target.with_name(".agent-toolchain-backend-" + target.name)]
-    if store is not None:
-        artifacts.extend((store, store / "install.json"))
+    if package.name == "cli":
+        artifacts.append(package.parents[2] / ".agent-toolchain-opencode")
     if any(os.path.lexists(p) for p in artifacts) or any(target.parent.glob(".agent-toolchain-*" + target.name)):
         raise ValueError(f"не подтверждена managed-запись OpenCode вне HOME: {target}")
     return target
@@ -275,6 +280,7 @@ def guarded_opencode_target(*, allow_v1: bool = False) -> tuple[Path, list[str]]
 
 def guarded_opencode_origin(origin: Path) -> tuple[Path, list[str]]:
     """Verify a cached direct bin without requiring it to occur in PATH."""
+    from opencode_legacy import native_entrypoint
     origin = origin.parent.resolve() / origin.name
     paths = command_paths("opencode")
     if len(paths) > 1:
@@ -284,8 +290,7 @@ def guarded_opencode_origin(origin: Path) -> tuple[Path, list[str]]:
         if Path(argv[-1]) != origin:
             raise ValueError(f"закэшированный путь не соответствует установке в PATH: {origin}")
     else:
-        native = Path.home() / ".opencode/bin" / ("opencode.exe" if os.name == "nt" else "opencode")
-        if origin == native.parent.resolve() / native.name:
+        if origin == native_entrypoint():
             argv = [str(origin)]
         else:
             vendor = next((p for p in origin.parents if p.parts[-3:] == ("node_modules", "@opencode", "cli")

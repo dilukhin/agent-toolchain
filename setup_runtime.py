@@ -452,7 +452,7 @@ def _standalone_opencode_version() -> str | None:
     return _legacy._version_number(active.version)
 
 
-def _resolve_npm_target(npm: str, package: str, configured: object) -> str | None:
+def _resolve_npm_target(npm: str, package: str, configured: object, *, installed_version: str | None = None) -> str | None:
     global _plugin_target_error
     policy = str(configured or "latest").strip()
     if package not in {"@opencode-ai/plugin", "@opencode/plugin"}:
@@ -476,7 +476,7 @@ def _resolve_npm_target(npm: str, package: str, configured: object) -> str | Non
         return target
 
     active = active_instance(items)
-    opencode_version = _legacy._version_number(active.version) if active else None
+    opencode_version = _legacy._version_number(active.version) if active else installed_version
     if opencode_version is None:
         _plugin_target_error = (
             "для match-opencode не удалось определить версию активного OpenCode; "

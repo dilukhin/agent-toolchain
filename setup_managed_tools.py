@@ -17,6 +17,7 @@ from setup_lib import (
     STATE_CONFIGURED,
     STATE_CONFLICT,
     STATE_FAILED,
+    STATE_INFO,
     STATE_MISSING,
     STATE_OK,
     STATE_OUTDATED,
@@ -607,6 +608,23 @@ def _check_opencode_guard(spec: ToolSpec, target: Path, reporter: Reporter, chec
         if reconcile_installation(vendor, check=check):
             reporter.add("защита opencode", STATE_CONFIGURED, f"защищён прежний путь запуска: {vendor}")
     except OpenCodeNotInstalled as exc:
+        from setup_opencode_npm_fresh import locate, reconcile_recorded
+        npm = shutil.which("npm")
+        if npm:
+            try:
+                layout = locate(npm, runner=run)
+            except (OSError, ValueError):
+                layout = None  # The core phase handles eligibility for a fresh install.
+            if layout and os.path.lexists(layout.receipt) and not os.path.lexists(layout.intent):
+                try:
+                    version, changed = reconcile_recorded(layout, check=check)
+                except (OSError, ValueError) as error:
+                    reporter.add("защита opencode", STATE_CONFLICT, str(error))
+                    return False
+                reporter.add("защита opencode", STATE_CONFIGURED if changed else STATE_OK,
+                             f"проверен guard @opencode/cli@{version}: {layout.vendor}")
+                reporter.add("OpenCode PATH", STATE_INFO, f"каталог {layout.command.parent} отсутствует в PATH этой оболочки")
+                return True
         reporter.add("защита opencode", STATE_MISSING, str(exc))
         return False
     except OSError as exc:
@@ -632,15 +650,10 @@ def _npm_owns_public_slot(public: Path) -> bool | str:
     An uncertain npm prefix is a conflict, not permission to publish into its slot.
     """
     from setup_inventory import OpenCodeNotInstalled, raw_opencode_target
-    if os.path.lexists(public):
-        try:
-            candidate, argv = raw_opencode_target()
-        except (ValueError, OSError):
-            return False
-        return (public.resolve() == candidate and
-                any(p.parts[-3:] == ("node_modules", "@opencode", "cli") for p in Path(argv[-1]).parents))
     try:
-        raw_opencode_target()
+        candidate, argv = raw_opencode_target()
+        return (os.path.lexists(public) and public.resolve() == candidate and
+                any(p.parts[-3:] == ("node_modules", "@opencode", "cli") for p in Path(argv[-1]).parents))
     except OpenCodeNotInstalled:
         npm = shutil.which("npm")
         if npm:
@@ -655,7 +668,15 @@ def _npm_owns_public_slot(public: Path) -> bool | str:
                 return f"cannot verify npm global prefix for {public}: npm prefix -g returned an invalid absolute path"
             try:
                 prefix = Path(raw_prefix)
-                return (prefix if os.name == "nt" else prefix / "bin").resolve() == public.parent.resolve()
+                if (prefix if os.name == "nt" else prefix / "bin").resolve() != public.parent.resolve():
+                    return False
+                if os.path.lexists(public):
+                    from setup_opencode_npm_fresh import Layout
+                    layout = Layout(prefix)
+                    layout.validate()
+                    if not any(os.path.lexists(p) for p in (layout.receipt, layout.intent)):
+                        return f"не подтверждено владение npm shim вне PATH: {public}"
+                return True
             except (OSError, ValueError) as exc:
                 return f"cannot verify npm global prefix for {public}: {exc}"
     except (ValueError, OSError):

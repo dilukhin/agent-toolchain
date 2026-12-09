@@ -119,12 +119,17 @@ def _vendor_drift(path: Path, current: str) -> ValueError:
                       f"toolchainctl adopt opencode-backend --expected-sha {current}")
 
 
+def native_entrypoint() -> Path:
+    # The installation directory can be a link to another volume. Keep the
+    # final component separate: a link in place of the executable is not proof.
+    return (Path.home() / ".opencode/bin").resolve() / ("opencode.exe" if os.name == "nt" else "opencode")
+
+
 def guarded_backend(path: Path) -> Path:
     path = path.parent.resolve() / path.name
     data = _record(path)
     if data is None:
-        native = Path.home() / ".opencode/bin" / ("opencode.exe" if os.name == "nt" else "opencode")
-        if path == native.parent.resolve() / native.name and native_version(path) is None:
+        if path == native_entrypoint() and native_version(path) is None:
             raise ValueError(f"не подтверждён native release OpenCode V2: {path}")
         return path  # pre-migration; the public guard can already proxy this program
     if Path(data["path"]) != path:
@@ -258,10 +263,16 @@ def _validate_program(path: Path) -> None:
 
 @contextmanager
 def _writer_lock(path: Path):
-    """Keep the inode stable across writers. OS releases the lock on process exit."""
     lock = _paths(path)[1].with_suffix(".lock")
     if _store(path):
         lock.parent.mkdir(mode=0o700, exist_ok=True)
+    with writer_lock_file(lock):
+        yield
+
+
+@contextmanager
+def writer_lock_file(lock: Path):
+    """Keep the inode stable across writers. OS releases the lock on process exit."""
     marker = b"agent-toolchain:opencode-writer:v1\n"
     if not os.path.lexists(lock):
         with tempfile.TemporaryDirectory(dir=lock.parent) as tmp:
@@ -382,8 +393,7 @@ def _reconcile_locked(path: Path, check: bool, expected_sha: str | None,
                 raise ValueError(f"не подтверждена версия V2 пакета npm: {package}")
         else:
             digest = backend_sha if record and current in (record["guard"], record.get("source")) else current
-            native = Path.home() / ".opencode/bin" / ("opencode.exe" if os.name == "nt" else "opencode")
-            if path != native.parent.resolve() / native.name or digest not in _NATIVE_RELEASES:
+            if path != native_entrypoint() or digest not in _NATIVE_RELEASES:
                 raise ValueError(f"неизвестный native release OpenCode V2: {path}; SHA-256 {digest}. "
                                  "Файл не изменён; используйте подтверждённый релиз или @opencode/cli@2.")
     if record:

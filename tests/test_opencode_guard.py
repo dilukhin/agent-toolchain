@@ -34,6 +34,41 @@ class SocksProbe(socketserver.BaseRequestHandler):
 
 
 class OpencodeGuardTests(unittest.TestCase):
+    def test_relocated_native_requires_release_hash_before_either_version_probe(self):
+        import hashlib
+        import opencode_legacy
+        import proxy_tools
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            home, volume = root / "home", root / "volume"
+            home.mkdir()
+            (volume / "bin").mkdir(parents=True)
+            link = home / ".opencode"
+            if os.name == "nt":
+                subprocess.run(["cmd", "/d", "/c", "mklink", "/J", str(link), str(volume)],
+                               check=True, capture_output=True)
+            else:
+                link.symlink_to(volume, target_is_directory=True)
+            target = volume / "bin" / ("opencode.exe" if os.name == "nt" else "opencode")
+            target.write_bytes(b"unregistered native fixture")
+            target.chmod(0o755)
+            with patch.object(Path, "home", return_value=home), \
+                 patch.dict(os.environ, {"PATH": str(link / "bin")}), \
+                 patch("proxy_tools.run", side_effect=AssertionError("unexpected version probe")), \
+                 patch("proxy_tools.subprocess.Popen", side_effect=AssertionError("unexpected launch")):
+                self.assertEqual(raw_opencode_target()[0], target)
+                for guarded in (True, False):
+                    self.assertEqual(proxy_tools._launch_with_proxy("opencode", ["--version"], {}, guarded, None), 78)
+                digest = hashlib.sha256(target.read_bytes()).hexdigest()
+                with patch.dict(opencode_legacy._NATIVE_RELEASES, {digest: "2.4.6"}):
+                    self.assertEqual(guarded_opencode_target(), (target, [str(target)]))
+                if os.name != "nt":
+                    other = volume / "another-file"
+                    target.rename(other)
+                    target.symlink_to(other)
+                    self.assertEqual(proxy_tools._launch_with_proxy("opencode", [], {}, False, None), 78)
+
     def test_verified_npm_v1_is_metadata_only_and_explicit_launch_preserves_v1_args(self):
         from unittest import mock
         import proxy_tools

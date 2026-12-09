@@ -408,7 +408,7 @@ def _launch_with_proxy(command: str, argv: list[str], env: dict[str, str], guard
                 if not paths:
                     print("opencode: no executable found", file=sys.stderr)
                     return 127
-                from opencode_legacy import _paths
+                from opencode_legacy import _paths, native_entrypoint
                 # Compatibility for a single ordinary unmanaged executable.
                 # Never downgrade a conflicting or managed/npm installation
                 # to a PATH launch after verification has failed.
@@ -417,7 +417,7 @@ def _launch_with_proxy(command: str, argv: list[str], env: dict[str, str], guard
                 if (len(paths) != 1 or "node_modules" in normalized or
                         (path.parent / "node_modules/@opencode/cli").exists() or
                         (path.parent / "node_modules/opencode-ai").exists() or
-                        path == Path.home() / ".opencode/bin" / ("opencode.exe" if os.name == "nt" else "opencode") or
+                        path == native_entrypoint().resolve() or
                         any(os.path.lexists(p) for p in _paths(path))):
                     print(f"Защита opencode остановила запуск: {exc}", file=sys.stderr)
                     return 78

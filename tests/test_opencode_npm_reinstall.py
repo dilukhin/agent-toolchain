@@ -26,7 +26,7 @@ import opencode_legacy
 import setup_inventory
 import setup_opencode_npm_fresh as npm_fresh
 import setup_runtime
-from setup_lib import Reporter, STATE_CONFIGURED, STATE_CONFLICT, STATE_FAILED
+from setup_lib import Reporter, STATE_CONFIGURED, STATE_CONFLICT, STATE_FAILED, STATE_INFO, STATE_MISSING, STATE_OK
 
 VERSION = "2.4.1"
 PLACEHOLDER = (
@@ -120,6 +120,7 @@ class NpmFreshE2E(unittest.TestCase):
             _archive(archive, data, entries)
             archives["/tar/" + archive.name] = archive.read_bytes()
         self.optional_available = True
+        self.latest = VERSION
         owner = self
 
         class Registry(BaseHTTPRequestHandler):
@@ -149,7 +150,7 @@ class NpmFreshE2E(unittest.TestCase):
                     if name == "@opencode/cli":
                         updated["optionalDependencies"] = {owner.optional_name: second}
                     payload = json.dumps({
-                        "name": name, "dist-tags": {"latest": VERSION},
+                        "name": name, "dist-tags": {"latest": owner.latest},
                         "versions": {VERSION: metadata, second: updated},
                     }).encode()
                     content_type = "application/json"
@@ -203,18 +204,18 @@ class NpmFreshE2E(unittest.TestCase):
         home.start()
         self.addCleanup(home.stop)
 
-    def _apply(self) -> Reporter:
+    def _apply(self, *, check: bool = False) -> Reporter:
         reporter = Reporter()
         setup_runtime._reconcile_opencode_cli(
             {"dependencies": {"opencode-cli-package": "@opencode/cli"}},
-            reporter, check=False, npm=self.npm,
+            reporter, check=check, npm=self.npm,
         )
         return reporter
 
     def _vendor(self) -> Path:
-        package, command = npm_fresh.preflight(self.npm)  # only before installation
-        self.assertEqual(command, self.command)
-        return package / "bin/opencode.exe"
+        layout = npm_fresh.locate(self.npm)
+        self.assertEqual(layout.command, self.command)
+        return layout.vendor
 
     def test_postinstall_active_without_ignore_scripts(self) -> None:
         probe = self.root / "probe"
@@ -229,7 +230,8 @@ class NpmFreshE2E(unittest.TestCase):
         self.assertTrue((optional / "package.json").is_file())
 
     def test_platform_source_for_explicit_adopt_uses_installed_optional_package(self) -> None:
-        package, command = npm_fresh.preflight(self.npm)
+        layout = npm_fresh.locate(self.npm)
+        package, command = layout.package, layout.command
         result = subprocess.run(
             [self.npm, "install", "-g", "--prefix", str(self.prefix), "--ignore-scripts",
              "--bin-links=false", "@opencode/cli@" + VERSION],
@@ -261,6 +263,14 @@ class NpmFreshE2E(unittest.TestCase):
         with patch.dict(os.environ, {"PATH": os.pathsep.join(path[1:])}):
             self.assertEqual(setup_inventory.command_paths("opencode"), [])
             reporter = self._apply()
+            receipt = npm_fresh.Layout(self.prefix).store / "install.json"
+            timestamp = receipt.stat().st_mtime_ns
+            for check in (True, False):
+                result = self._apply(check=check)
+                self.assertEqual(result.results[-1].state, STATE_OK, result.results)
+                self.assertTrue(any(row.component == "OpenCode PATH" and row.state == STATE_INFO
+                                    for row in result.results))
+                self.assertEqual(receipt.stat().st_mtime_ns, timestamp)
         self.assertEqual(reporter.results[-1].state, STATE_CONFIGURED,
                          (reporter.results, [str(p.relative_to(self.prefix)) for p in self.prefix.rglob("*")]))
         self.assertTrue(self.command.exists())
@@ -278,13 +288,109 @@ class NpmFreshE2E(unittest.TestCase):
         self.assertEqual(result.returncode, 78, result.stderr)
         self.assertFalse(self.log.exists())
 
-    def test_optional_missing_fail_closed_without_published_command(self) -> None:
+    def test_missing_optional_recovers_pinned_version_after_registry_restored(self) -> None:
         self.optional_available = False
         reporter = self._apply()
         self.assertEqual(reporter.results[-1].state, STATE_FAILED, reporter.results)
         self.assertIn("optionalDependency", reporter.results[-1].detail)
         self.assertFalse(self.command.exists())
         self.assertFalse(self.log.exists())
+        layout = npm_fresh.Layout(self.prefix)
+        before = layout.intent.read_bytes()
+        self.assertEqual(json.loads(before)["version"], VERSION)
+        self.assertEqual(layout.vendor.read_bytes(), PLACEHOLDER)
+        self.optional_available, self.latest = True, "2.4.2"
+        self.assertEqual(self._apply(check=True).results[-1].state, STATE_MISSING)
+        self.assertFalse(self.command.exists())
+        self.assertEqual(before, layout.intent.read_bytes())
+        resumed = self._apply()
+        self.assertEqual(resumed.results[-1].state, STATE_CONFIGURED, resumed.results)
+        self.assertEqual(npm_fresh.reconcile_recorded(layout, check=True), (VERSION, False))
+        self.assertEqual(opencode_legacy.guarded_backend(layout.vendor).read_bytes(), self.native)
+        self.assertFalse(layout.intent.exists())
+        self.assertFalse(self.log.exists())
+
+    def test_untracked_scriptless_global_package_is_not_resumed(self):
+        layout = npm_fresh.Layout(self.prefix)
+        subprocess.run([self.npm, "install", "-g", "--prefix", str(self.prefix), "--ignore-scripts",
+                        "--bin-links=false", "@opencode/cli@" + VERSION], check=True, env=self.env, cwd=self.root, timeout=60)
+        result = self._apply()
+        self.assertEqual(result.results[-1].state, STATE_CONFLICT, result.results)
+        self.assertEqual(layout.vendor.read_bytes(), PLACEHOLDER)
+        self.assertFalse(self.command.exists())
+        self.assertFalse(layout.store.exists())
+
+    def test_install_intent_is_bound_to_physical_prefix(self):
+        layout = npm_fresh.Layout(self.prefix)
+        self.optional_available = False
+        self.assertEqual(self._apply().results[-1].state, STATE_FAILED)
+        other = npm_fresh.Layout(self.home / "other-npm")
+        other.prefix.mkdir(mode=0o700)
+        other.store.mkdir(parents=True, mode=0o700)
+        shutil.copyfile(layout.intent, other.intent)
+        self.optional_available = True
+        with patch.dict(os.environ, {"npm_config_prefix": str(other.prefix)}):
+            for check in (True, False):
+                result = self._apply(check=check)
+                self.assertEqual(result.results[-1].state, STATE_CONFLICT, result.results)
+                self.assertIn("не соответствует npm prefix", result.results[-1].detail)
+        self.assertEqual(layout.vendor.read_bytes(), PLACEHOLDER)
+        self.assertFalse(other.package.exists())
+        self.assertFalse(self.log.exists())
+
+    def test_guard_published_but_shims_interrupted(self):
+        layout = npm_fresh.Layout(self.prefix)
+        with patch.object(npm_fresh, "_publish_shims", side_effect=InterruptedError("stop before shims")):
+            result = self._apply()
+        self.assertEqual(result.results[-1].state, STATE_FAILED, result.results)
+        self.assertFalse(self.command.exists())
+        backend = opencode_legacy.guarded_backend(layout.vendor)
+        stamp = backend.stat().st_mtime_ns
+        resumed = self._apply()
+        self.assertEqual(resumed.results[-1].state, STATE_CONFIGURED, resumed.results)
+        self.assertEqual(backend.stat().st_mtime_ns, stamp)
+        self.assertFalse(layout.intent.exists())
+        self.assertFalse(self.log.exists())
+
+    def test_partial_main_package_fills_only_missing_release_files(self):
+        layout = npm_fresh.Layout(self.prefix)
+        self.optional_available = False
+        self.assertEqual(self._apply().results[-1].state, STATE_FAILED)
+        # Snapshot of an interrupted extraction: manifest exists, declared bin doesn't.
+        layout.vendor.rename(self.root / "absent-bin")
+        manifest = layout.package / "package.json"
+        stamp = manifest.stat().st_mtime_ns
+        self.optional_available = True
+        foreign = layout.package / "unrelated.txt"
+        foreign.write_text("user file")
+        refused = self._apply()
+        self.assertTrue(refused.has_conflict, refused.results)
+        self.assertEqual(foreign.read_text(), "user file")
+        self.assertFalse(layout.vendor.exists())
+        self.assertFalse(layout.command.exists())
+        foreign.rename(self.root / foreign.name)
+        resumed = self._apply()
+        self.assertEqual(resumed.results[-1].state, STATE_CONFIGURED, resumed.results)
+        self.assertEqual(manifest.stat().st_mtime_ns, stamp)
+        self.assertEqual(npm_fresh.reconcile_recorded(layout, check=True), (VERSION, False))
+        self.assertFalse(self.log.exists())
+
+    def test_visible_primary_shim_does_not_hide_unfinished_publication(self):
+        layout = npm_fresh.Layout(self.prefix)
+        publish = npm_fresh._publish_shims
+        def partial(*args):
+            publish(*args)
+            (self.bin / ("opencode2.cmd" if os.name == "nt" else "opencode2")).unlink()
+            raise InterruptedError("interrupted publication")
+        with patch.object(npm_fresh, "_publish_shims", side_effect=partial):
+            self.assertEqual(self._apply().results[-1].state, STATE_FAILED)
+        self.assertTrue(layout.command.exists())
+        stamp = layout.command.lstat().st_mtime_ns
+        resumed = self._apply()
+        self.assertEqual(resumed.results[-1].state, STATE_CONFIGURED, resumed.results)
+        self.assertEqual(layout.command.lstat().st_mtime_ns, stamp)
+        self.assertEqual(npm_fresh.reconcile_recorded(layout, check=True), (VERSION, False))
+        self.assertFalse(layout.intent.exists())
 
     def test_external_npm_reinstall_accepts_platform_sha_not_stub(self):
         vendor = self._vendor()

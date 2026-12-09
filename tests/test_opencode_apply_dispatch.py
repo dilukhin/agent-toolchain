@@ -27,23 +27,15 @@ class ApplyDispatchNpmE2E(unittest.TestCase):
         # Reuse only the disposable HOME, tarballs and loopback registry, not its tests.
         fixture.NpmFreshE2E.setUp(self)
 
-    def test_apply_runs_managed_and_core_with_guarded_npm_bin(self) -> None:
+    def run_dispatch(self, steps) -> list[str]:
         # Both publishers would normally target this exact command directory.
         self.env["AGENT_TOOLCHAIN_BIN_DIR"] = str(self.bin)
         config_dir = self.home / ".config" / "opencode"
         plugin = config_dir / "node_modules" / "@opencode" / "plugin" / "package.json"
         plugin.parent.mkdir(parents=True)
         plugin.write_text(json.dumps({"name": "@opencode/plugin", "version": fixture.VERSION}))
-        original_target = setup_runtime._resolve_npm_target
-
-        def local_plugin_target(npm: str, package: str, configured: object) -> str | None:
-            if package == "@opencode/plugin":
-                return fixture.VERSION
-            return original_target(npm, package, configured)
-
-        output = io.StringIO()
-        # Only unrelated network/install/registry-label work is stubbed: the CLI
-        # registry lookup, real npm install/rebuild and core reconcile_npm stay live.
+        reports = []
+        # Both CLI and match-opencode metadata come from the disposable registry.
         with patch.dict(os.environ, self.env, clear=True), \
              patch.object(toolchainctl, "resolve_tool_specs", side_effect=lambda specs: ({"proxy-tools": specs["proxy-tools"]}, None)), \
              patch.object(toolchainctl, "reconcile_public_bin_path", return_value=False), \
@@ -56,20 +48,27 @@ class ApplyDispatchNpmE2E(unittest.TestCase):
              patch.object(setup_runtime._legacy, "_resolve_npm_target",
                           setup_runtime._legacy._resolve_npm_target), \
              patch.object(setup_runtime, "report_common_tool_inventory"), \
-             patch.object(setup_runtime, "_resolve_npm_target", side_effect=local_plugin_target), \
              patch.object(toolchainctl, "_reconcile_routerai_model_labels", return_value=0), \
              patch.object(toolchainctl, "_managed_phase", wraps=toolchainctl._managed_phase) as managed, \
-             patch.object(toolchainctl.setup_core, "main", wraps=setup_core.main) as core, \
-             redirect_stdout(output), redirect_stderr(output):
-            rc = toolchainctl.main(["apply", "--skip-dependency-install"])
+             patch.object(toolchainctl.setup_core, "main", wraps=setup_core.main) as core:
+            for action, available, expected in steps:
+                self.optional_available = available
+                output = io.StringIO()
+                with redirect_stdout(output), redirect_stderr(output):
+                    rc = toolchainctl.main([action, "--skip-dependency-install"])
+                reports.append(output.getvalue())
+                self.assertEqual(rc, expected, reports[-1])
+                self.assertFalse(self.log.exists(), "npm postinstall/--version must not run")
+                if not available:
+                    self.assertFalse(self.command.exists(), reports[-1])
+        self.assertEqual((managed.call_count, managed_tools.call_count, core.call_count), (len(steps),) * 3)
+        return reports
 
-        self.assertEqual(rc, 0, output.getvalue())
-        managed.assert_called_once()
-        managed_tools.assert_called_once()
-        core.assert_called_once()
-        self.assertIn("configured", output.getvalue())
-        self.assertIn("OpenCode CLI", output.getvalue())
-        self.assertTrue(self.command.exists(), output.getvalue())
+    def test_apply_runs_managed_and_core_with_guarded_npm_bin(self) -> None:
+        report, = self.run_dispatch([("apply", True, 0)])
+        self.assertIn("configured", report)
+        self.assertIn("OpenCode CLI", report)
+        self.assertTrue(self.command.exists(), report)
         package = (self.prefix / "node_modules/@opencode/cli" if os.name == "nt" else
                    self.prefix / "lib/node_modules/@opencode/cli")
         vendor = package / "bin/opencode.exe"
@@ -80,6 +79,18 @@ class ApplyDispatchNpmE2E(unittest.TestCase):
         if os.name != "nt":
             self.assertTrue(self.command.is_symlink())
             self.assertEqual(self.command.resolve(), vendor.resolve())
+
+    def test_off_path_full_apply_recovers_then_check_and_apply_agree(self):
+        self.env["PATH"] = os.pathsep.join(self.env["PATH"].split(os.pathsep)[1:])
+        failed, recovered, checked, repeated = self.run_dispatch([
+            ("apply", False, 2), ("apply", True, 0), ("check", True, 0), ("apply", True, 0),
+        ])
+        self.assertIn("optionalDependency", failed)
+        self.assertRegex(recovered, r"configured\s+OpenCode CLI")
+        for report in (checked, repeated):
+            self.assertRegex(report, r"up-to-date\s+OpenCode CLI")
+            self.assertRegex(report, r"up-to-date\s+защита opencode")
+            self.assertRegex(report, r"info\s+OpenCode PATH")
 
 
 if __name__ == "__main__":
