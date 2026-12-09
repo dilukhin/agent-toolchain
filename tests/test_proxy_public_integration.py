@@ -87,7 +87,8 @@ class PublicProxyIntegrationTests(unittest.TestCase):
     def test_builtin_payload_identity_ignores_checkout_line_endings(self) -> None:
         with tempfile.TemporaryDirectory(prefix="agent-toolchain-builtin-newlines-") as td:
             root = Path(td)
-            files = ("proxy_tools.py", "setup_inventory.py", "setup_external_updates.py", "setup_lib.py", "core_identity.py")
+            files = ("proxy_tools.py", "setup_inventory.py", "setup_external_updates.py", "setup_lib.py",
+                     "core_identity.py", "opencode_legacy.py", "opencode_winlock.py")
             for name in files:
                 (root / name).write_bytes((f"# {name}\nprint('ok')\n").encode("utf-8"))
             spec = ToolSpec(
@@ -184,7 +185,7 @@ class PublicProxyIntegrationTests(unittest.TestCase):
                     "AGENT_TOOLCHAIN_SOCKS_HOST": "127.0.0.1",
                     "AGENT_TOOLCHAIN_SOCKS_PORT": str(socks.server_address[1]),
                     "FAKE_RESULT": str(result),
-                    "PATH": str(bindir) + os.pathsep + str(fakebin) + os.pathsep + old_env.get("PATH", ""),
+                    "PATH": os.pathsep.join((str(bindir), str(fakebin), str(Path(sys.executable).parent), os.defpath)),
                 })
                 spec = ToolSpec(
                     name="proxy-tools", source="builtin", runtime="python-builtin",

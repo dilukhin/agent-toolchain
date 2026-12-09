@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import sys
@@ -17,6 +18,7 @@ from setup_inventory import (
     render_instances,
     report_common_tool_inventory,
 )
+import setup_inventory
 from setup_lib import (
     Reporter,
     STATE_CONFIGURED,
@@ -27,6 +29,7 @@ from setup_lib import (
     STATE_OK,
     STATE_OUTDATED,
     STATE_SKIPPED,
+    public_bin_dir,
     run,
 )
 
@@ -171,8 +174,10 @@ def _npm_latest_version(npm: str, package: str) -> str | None:
         return None
 
 
-def _resolve_npm_target(npm: str, package: str, configured: object) -> str | None:
+def _resolve_npm_target(npm: str, package: str, configured: object, *, installed_version: str | None = None) -> str | None:
     policy = str(configured or "latest").strip()
+    if policy == "match-opencode" and installed_version:
+        return installed_version if _npm_latest_version(npm, f"{package}@{installed_version}") == installed_version else None
     if policy.lower() == "latest":
         return _npm_latest_version(npm, package)
     return policy
@@ -243,6 +248,11 @@ def _known_opencode_managers(npm: str | None) -> dict[str, str]:
 
 
 def _update_command(manager: str, cli_package: str = "opencode-ai") -> str | None:
+    if cli_package == "@opencode/cli":
+        if manager == "curl":
+            return "opencode-proxied upgrade <версия-из-поддерживаемого-релиза> --method curl; затем toolchainctl check"
+        if manager == "npm":
+            return setup_inventory.V2_NPM_UPDATE + "; затем toolchainctl check и adopt для проверенного SHA-256"
     return {
         "curl": "opencode upgrade --method curl",
         "npm": f"npm install -g {cli_package}@latest",
@@ -272,7 +282,27 @@ def _version_number(text: str | None) -> str | None:
     return match.group(1) if match else None
 
 
-def _reconcile_opencode_cli(config: dict[str, Any], reporter: Reporter, check: bool, npm: str | None) -> None:
+def _npm_public_bin_collision(npm: str) -> str | None:
+    """Do not let npm overwrite an already published public command."""
+    public = public_bin_dir() / ("opencode.cmd" if os.name == "nt" else "opencode")
+    if not (public.exists() or public.is_symlink()):
+        return None
+    cp = run([npm, "prefix", "-g"])
+    if cp.returncode != 0 or not cp.stdout.strip():
+        return f"не удалось проверить npm global prefix при существующем {public}; установка остановлена"
+    prefix = Path(cp.stdout.strip()).expanduser().resolve()
+    npm_bin = prefix if os.name == "nt" else prefix / "bin"
+    if npm_bin.resolve() != public.parent.resolve():
+        return None
+    return (
+        f"npm global prefix публикует opencode в {public}, где уже есть команда; "
+        "npm install может перезаписать управляемый shim. "
+        "Укажите отдельный npm global prefix и повторите apply; существующий файл не изменён"
+    )
+
+
+def _reconcile_opencode_cli(config: dict[str, Any], reporter: Reporter, check: bool, npm: str | None) -> str | None:
+    """Return a proven off-PATH version for the plugin's match-opencode policy."""
     cli_package = str(config["dependencies"].get("opencode-cli-package", "opencode-ai"))
     if cli_package not in {"opencode-ai", "@opencode/cli"}:
         reporter.add("OpenCode CLI", STATE_CONFLICT, f"unsupported OpenCode package: {cli_package}")
@@ -320,6 +350,12 @@ def _reconcile_opencode_cli(config: dict[str, Any], reporter: Reporter, check: b
                 )
                 return
 
+    if cli_package == "@opencode/cli" and npm and not (set(managers) - {"npm"}):
+        from setup_opencode_npm_fresh import pending_for_candidate, reconcile_cli
+        if active is None or pending_for_candidate(active.path):
+            return reconcile_cli(npm, reporter, check=check, registered=managers.get("npm"), runner=run,
+                                 active=active.path if active else None, latest=lambda: _npm_latest_version(npm, cli_package))
+
     if active is None:
         if managers:
             detail = "; ".join(f"{name}={version}" for name, version in sorted(managers.items()))
@@ -343,6 +379,10 @@ def _reconcile_opencode_cli(config: dict[str, Any], reporter: Reporter, check: b
         if latest_cli is None:
             reporter.add("OpenCode CLI", STATE_CONFLICT, f"не удалось получить актуальную версию npm-пакета {cli_package}")
             return
+        collision = _npm_public_bin_collision(npm)
+        if collision:
+            reporter.add("OpenCode CLI", STATE_CONFLICT, collision)
+            return
         if check:
             reporter.add(
                 "OpenCode CLI",
@@ -353,7 +393,7 @@ def _reconcile_opencode_cli(config: dict[str, Any], reporter: Reporter, check: b
         cp = run([npm, "install", "-g", f"{cli_package}@{latest_cli}"])
         if cp.returncode != 0:
             reporter.add("OpenCode CLI", STATE_FAILED,
-                         "npm install не выполнил установку OpenCode: " + cp.stderr.strip()[-400:])
+                          "npm install не выполнил установку OpenCode: " + cp.stderr.strip()[-400:])
             return
         after = active_instance(executable_inventory("opencode"))
         after_version = _version_number(after.version) if after else None
@@ -469,9 +509,10 @@ def reconcile_npm(config_dir: Path, config: dict[str, Any], reporter: Reporter,
         return
     npm = shutil.which("npm")
 
-    _reconcile_opencode_cli(config, reporter, check, npm)
+    off_path_version = _reconcile_opencode_cli(config, reporter, check, npm)
 
-    if any(item.component == "OpenCode CLI" and item.state == STATE_CONFLICT for item in reporter.results):
+    if any(item.component == "OpenCode CLI" and item.state in {STATE_CONFLICT, STATE_FAILED}
+           for item in reporter.results):
         reporter.add("OpenCode plugin", STATE_CONFLICT, "проверка CLI не пройдена; установка плагина остановлена")
         return
 
@@ -494,7 +535,13 @@ def reconcile_npm(config_dir: Path, config: dict[str, Any], reporter: Reporter,
 
     plugin_package = "@opencode/plugin" if config["dependencies"].get("opencode-cli-package") == "@opencode/cli" else "@opencode-ai/plugin"
     configured = config["dependencies"].get(plugin_package, "latest")
-    target = _resolve_npm_target(npm, plugin_package, configured)
+    if str(configured).lower() == "match-opencode" and any(
+            item.component == "OpenCode CLI" and item.state == STATE_MISSING for item in reporter.results):
+        reporter.add("OpenCode plugin", STATE_MISSING, "версия плагина будет определена после установки CLI")
+        return
+    target = (_resolve_npm_target(npm, plugin_package, configured, installed_version=off_path_version)
+              if off_path_version and str(configured).lower() == "match-opencode"
+              else _resolve_npm_target(npm, plugin_package, configured))
     if target is None:
         reporter.add("OpenCode plugin", STATE_CONFLICT,
                      f"не удалось определить целевую версию {plugin_package} для политики {configured!r}")

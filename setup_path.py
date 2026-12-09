@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import os
-import stat
 from pathlib import Path
 from typing import Any
 
@@ -168,67 +167,6 @@ def promote_owned_public_bin_before(manifest: dict[str, Any], reference: Path) -
         os.environ["PATH"] = ";".join(reordered_process)
 
     return user_changed or process_changed
-
-
-_BASH_PATH_MARKER = "# agent-toolchain:opencode-path:v1"
-_BASH_PATH_BLOCK = (
-    "\n" + _BASH_PATH_MARKER + "\n"
-    'case "$PATH" in\n'
-    '  "$HOME/.local/bin"|"$HOME/.local/bin:"*) ;;\n'
-    '  *) PATH="$HOME/.local/bin:$PATH"; export PATH ;;\n'
-    "esac\n"
-)
-
-
-def promote_linux_bash_opencode_path(reference: Path) -> bool:
-    """Append a narrowly scoped Bash fix for a verified native OpenCode shadow.
-
-    Never rewrite an existing startup file or claim an arbitrary PATH configuration.
-    The caller must first verify the managed entrypoint and the external binary.
-    """
-    import fcntl
-
-    home = Path.home()
-    desired = public_bin_dir()
-    native = home / ".opencode" / "bin" / "opencode"
-    if (platform_name() != "linux" or Path(os.environ.get("SHELL", "")).name != "bash"
-            or desired != home / ".local" / "bin" or reference != native):
-        raise PathOwnershipError("automatic PATH repair supports only the native OpenCode in the user's Bash")
-    startup = home / ".bashrc"
-    try:
-        fd = os.open(startup, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
-    except OSError as exc:
-        raise PathOwnershipError(f"cannot safely open {startup}: {exc}") from exc
-    try:
-        with os.fdopen(fd, "r+b", closefd=True) as stream:
-            fcntl.flock(stream, fcntl.LOCK_EX)
-            info = os.fstat(stream.fileno())
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                    or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH) or info.st_size > 1024 * 1024):
-                raise PathOwnershipError(f"unsafe or unowned Bash startup file: {startup}")
-            data = stream.read()
-            try:
-                text = data.decode("utf-8")
-            except UnicodeDecodeError as exc:
-                raise PathOwnershipError(f"non-UTF-8 Bash startup file: {startup}") from exc
-            if text.count(_BASH_PATH_MARKER):
-                if text.count(_BASH_PATH_MARKER) == 1 and text.endswith(_BASH_PATH_BLOCK):
-                    return False
-                raise PathOwnershipError(f"managed PATH block has been modified: {startup}")
-            # Only repair the exact known shadow; do not make assumptions about
-            # unrelated shell configuration or insert code into arbitrary files.
-            if f"export PATH={native.parent}:$PATH" not in text.splitlines():
-                raise PathOwnershipError(f"native OpenCode PATH line not found in {startup}")
-            block = (_BASH_PATH_BLOCK if not data or data.endswith(b"\n")
-                     else "\n" + _BASH_PATH_BLOCK).encode("utf-8")
-            stream.seek(0, os.SEEK_END)
-            if stream.write(block) != len(block):
-                raise PathOwnershipError(f"could not append managed PATH block to {startup}")
-            stream.flush()
-            os.fsync(stream.fileno())
-            return True
-    except OSError as exc:
-        raise PathOwnershipError(f"cannot update {startup}: {exc}") from exc
 
 
 def _stale_session_detail(desired: Path) -> str:
