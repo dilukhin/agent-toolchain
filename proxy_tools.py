@@ -29,7 +29,8 @@ from setup_external_updates import (
     routerai_status_advisory,
 )
 from setup_inventory import (
-    ExecutableInstance, ExternalCliInventory, ExternalCliSpec, external_cli_inventory, guarded_opencode_target,
+    ExecutableInstance, ExternalCliInventory, ExternalCliSpec, command_paths, external_cli_inventory,
+    guarded_opencode_origin, guarded_opencode_target,
 )
 from setup_lib import data_root, run
 
@@ -377,11 +378,14 @@ def _guarded_args(argv: list[str], version: str) -> tuple[list[str], bool]:
 
 
 def _launch_with_proxy(command: str, argv: list[str], env: dict[str, str], guarded: bool,
-                       inventory: ExternalCliInventory | None) -> int:
+                       inventory: ExternalCliInventory | None, legacy_origin: Path | None = None) -> int:
     spec = ExternalCliSpec(command, command.title())
     if guarded:
         try:
-            path, executable = guarded_opencode_target()
+            if legacy_origin is None:
+                path, executable = guarded_opencode_target()
+            else:
+                path, executable = guarded_opencode_origin(legacy_origin)
             probe = run([*executable, "--version"], env=env, timeout=10)
             if probe.returncode:
                 raise ValueError("не удалось проверить версию OpenCode")
@@ -392,15 +396,54 @@ def _launch_with_proxy(command: str, argv: list[str], env: dict[str, str], guard
             return 78
         inventory = external_cli_inventory(spec, instances=[ExecutableInstance(path, version, "unknown", True)])
     else:
-        if inventory is None:
+        if command == "opencode":
+            # The public entrypoint must not re-enter the installed guard (or
+            # execute an npm shim) to discover its version. Resolve the same
+            # verified original as the bare-command guard.
+            verified = True
+            try:
+                path, executable = guarded_opencode_target(allow_v1=True)
+            except (ValueError, OSError) as exc:
+                paths = command_paths("opencode")
+                if not paths:
+                    print("opencode: no executable found", file=sys.stderr)
+                    return 127
+                from opencode_legacy import _paths, native_entrypoint
+                # Compatibility for a single ordinary unmanaged executable.
+                # Never downgrade a conflicting or managed/npm installation
+                # to a PATH launch after verification has failed.
+                path = paths[0]
+                normalized = str(path).replace("\\", "/").lower()
+                if (len(paths) != 1 or "node_modules" in normalized or
+                        (path.parent / "node_modules/@opencode/cli").exists() or
+                        (path.parent / "node_modules/opencode-ai").exists() or
+                        path == native_entrypoint().resolve() or
+                        any(os.path.lexists(p) for p in _paths(path))):
+                    print(f"Защита opencode остановила запуск: {exc}", file=sys.stderr)
+                    return 78
+                executable = [str(path)]
+                verified = False
+            try:
+                probe = run([*executable, "--version"], env=env, timeout=10)
+                if verified and probe.returncode != 0:
+                    raise ValueError("не удалось проверить версию OpenCode")
+                version = (probe.stdout or probe.stderr).strip() if probe.returncode == 0 else None
+            except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+                print(f"Защита opencode остановила запуск: {exc}", file=sys.stderr)
+                return 78
+            inventory = external_cli_inventory(spec, instances=[
+                ExecutableInstance(path, version, "unknown", True)
+            ])
+        elif inventory is None:
             inventory = external_cli_inventory(spec, env=env)
         if not inventory.active:
             print(f"{command}: no executable found", file=sys.stderr)
             return 127
-        executable = [str(inventory.active.canonical_path)]
+        if command != "opencode":
+            executable = [str(inventory.active.canonical_path)]
         interactive = False
         if command == "opencode":
-            child_args, interactive = _opencode_launch_args(inventory.active.version, argv)
+            child_args, interactive = _opencode_launch_args(version, argv)
         else:
             child_args = _codex_launch_args(argv)
     record = load_cache().get("tools", {}).get(command)
@@ -426,8 +469,10 @@ def _launch_with_proxy(command: str, argv: list[str], env: dict[str, str], guard
     return exit_code
 
 
-def launch(command: str, argv: list[str], *, guarded: bool = False) -> int:
-    emit_identity(command + "-proxied", read_identity(Path(__file__).resolve().parent, bundled=True))
+def launch(command: str, argv: list[str], *, guarded: bool = False, legacy_origin: Path | None = None) -> int:
+    root = Path(__file__).resolve().parent
+    from core_identity import BUNDLED_IDENTITY
+    emit_identity(command + "-proxied", read_identity(root, bundled=(root / BUNDLED_IDENTITY).is_file()))
     inventory = None
     if command == "codex":
         inventory = external_cli_inventory(ExternalCliSpec(command, command.title()))
@@ -451,7 +496,7 @@ def launch(command: str, argv: list[str], *, guarded: bool = False) -> int:
     env.update({"HTTP_PROXY": proxy, "HTTPS_PROXY": proxy, "ALL_PROXY": f"socks5://{socks_host}:{socks_port}", "NO_PROXY": "localhost,127.0.0.1,::1"})
     env.update({"http_proxy": proxy, "https_proxy": proxy, "all_proxy": env["ALL_PROXY"], "no_proxy": env["NO_PROXY"]})
     try:
-        return _launch_with_proxy(command, argv, env, guarded, inventory)
+        return _launch_with_proxy(command, argv, env, guarded, inventory, legacy_origin)
     finally:
         bridge.close()
 

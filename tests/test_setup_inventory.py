@@ -78,7 +78,8 @@ class WindowsNpmLayeredInventoryTests(unittest.TestCase):
             ]):
                 result = external_cli_inventory(ExternalCliSpec("opencode", "OpenCode"))
             self.assertEqual(result.active.package, "@opencode/cli")
-            self.assertEqual(result.update_advice, "npm install -g @opencode/cli@latest")
+            self.assertIn("--ignore-scripts", result.update_advice)
+            self.assertIn("@opencode/cli@2", result.update_advice)
 
     def test_unknown_npm_opencode_version_has_no_update_advice(self) -> None:
         from unittest import mock

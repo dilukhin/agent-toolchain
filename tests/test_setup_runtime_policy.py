@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import setup_runtime as runtime  # noqa: E402
+from setup_opencode_npm_fresh import Layout
 from setup_inventory import ExecutableInstance  # noqa: E402
 
 
@@ -331,7 +333,8 @@ class OpenCodeOwnershipTests(unittest.TestCase):
                     self.assertEqual(matched.state, runtime.STATE_OK)
                     self.assertIn("2.3.2", matched.detail)
                     summary = runtime._format_tldr(reporter.results)
-                    self.assertIn("npm install -g @opencode/cli@latest", summary)
+                    self.assertIn("--ignore-scripts", summary)
+                    self.assertIn("@opencode/cli@2", summary)
                     self.assertNotIn("выполнить `toolchainctl apply`", summary)
             self.assertEqual(json.loads(plugin.read_text(encoding="utf-8"))["version"], "2.3.2")
             self.assertFalse(any(cmd[1] == "install" for cmd in commands))
@@ -458,38 +461,135 @@ class OpenCodeOwnershipTests(unittest.TestCase):
             self.assertEqual(len([cmd for cmd in commands if cmd[1] == "install"]), 1)
             self.assertFalse(any(cmd[1] == "install" and "-g" in cmd for cmd in commands))
 
-    def test_missing_cli_can_still_be_installed_on_fresh_setup(self) -> None:
-        installed = False
-
-        def inventory(command):
-            if command != "opencode" or not installed:
-                return []
-            return [ExecutableInstance(Path("/fake/npm/opencode"), "2.4.1", "npm", True)]
-
-        runtime.executable_inventory = inventory
+    def test_check_of_empty_prefix_names_target_without_creating_install_intent(self) -> None:
+        runtime.executable_inventory = lambda command: []
         runtime._known_opencode_managers = lambda npm: {}
         commands = []
+        with tempfile.TemporaryDirectory() as td:
+            prefix = Path(td).resolve() / "npm"
+
+            def fake_run(cmd, **kwargs):
+                commands.append(cmd)
+                if cmd[1] == "view":
+                    return subprocess.CompletedProcess(cmd, 0, '"2.4.1"', "")
+                if cmd[1:3] == ["prefix", "-g"]:
+                    return subprocess.CompletedProcess(cmd, 0, str(prefix), "")
+                raise AssertionError(cmd)
+
+            runtime.run = fake_run
+            config = {"dependencies": {"opencode-cli-package": "@opencode/cli"}}
+            with mock.patch.object(Path, "home", return_value=prefix.parent):
+                checked = runtime.Reporter()
+                runtime._reconcile_opencode_cli(config, checked, True, "npm")
+                self.assertEqual(checked.results[-1].state, runtime.STATE_MISSING)
+                self.assertIn("@opencode/cli@2.4.1", checked.results[-1].detail)
+                self.assertFalse(prefix.exists())
+
+    def test_fresh_v2_guard_failure_stops_before_any_version_probe(self) -> None:
+        runtime.executable_inventory = lambda command: []
+        runtime._known_opencode_managers = lambda npm: {}
+        commands = []
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        prefix = Path(tmp.name).resolve()
 
         def fake_run(cmd, **kwargs):
-            nonlocal installed
             commands.append(cmd)
+            if cmd[1] == "prefix":
+                return subprocess.CompletedProcess(cmd, 0, str(prefix), "")
             if cmd[1] == "view":
                 return subprocess.CompletedProcess(cmd, 0, '"2.4.1"', "")
-            if cmd[1] == "install" and cmd[-1] == "@opencode/cli@2.4.1":
-                installed = True
+            if cmd[1] == "install":
+                self.assertEqual(cmd[cmd.index("--prefix") + 1], str(prefix))
+                self.assertIn("--ignore-scripts", cmd)
+                self.assertIn("--bin-links=false", cmd)
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             raise AssertionError(cmd)
 
         runtime.run = fake_run
-        config = {"dependencies": {"opencode-cli-package": "@opencode/cli"}}
-        checked = runtime.Reporter()
-        runtime._reconcile_opencode_cli(config, checked, True, "npm")
-        self.assertEqual(checked.results[-1].state, runtime.STATE_MISSING)
-        self.assertFalse(installed)
-        applied = runtime.Reporter()
-        runtime._reconcile_opencode_cli(config, applied, False, "npm")
-        self.assertEqual(applied.results[-1].state, runtime.STATE_CONFIGURED)
+        with mock.patch.object(Path, "home", return_value=prefix):
+            reporter = runtime.Reporter()
+            runtime._reconcile_opencode_cli(
+                {"dependencies": {"opencode-cli-package": "@opencode/cli"}}, reporter, False, "npm",
+            )
+        self.assertEqual(reporter.results[-1].state, runtime.STATE_FAILED)
+        self.assertIn("bin", reporter.results[-1].detail)
+        self.assertTrue(Layout(prefix).intent.is_file())
         self.assertEqual(len([cmd for cmd in commands if cmd[1] == "install"]), 1)
+
+    def test_fresh_v2_refuses_prefix_collision_without_touching_public_shim(self) -> None:
+        runtime.executable_inventory = lambda command: []
+        runtime._known_opencode_managers = lambda npm: {}
+        with tempfile.TemporaryDirectory() as td:
+            public = Path(td) if os.name == "nt" else Path(td) / "bin"
+            public.mkdir(exist_ok=True)
+            if os.name != "nt":
+                alias = Path(td) / "bin-alias"
+                alias.symlink_to(public, target_is_directory=True)
+                public = alias
+            shim = public / ("opencode.cmd" if os.name == "nt" else "opencode")
+            shim.write_text("managed shim")
+            commands = []
+
+            def fake_run(cmd, **kwargs):
+                commands.append(cmd)
+                if cmd[1] == "view":
+                    return subprocess.CompletedProcess(cmd, 0, '"2.4.1"', "")
+                if cmd[1:3] == ["prefix", "-g"]:
+                    return subprocess.CompletedProcess(cmd, 0, str(Path(td).resolve()), "")
+                raise AssertionError(f"npm install must not overwrite the shim: {cmd}")
+
+            runtime.run = fake_run
+            with mock.patch.object(Path, "home", return_value=Path(td).resolve()), \
+                 mock.patch.object(runtime._legacy, "public_bin_dir", return_value=public):
+                for check in (True, False):
+                    reporter = runtime.Reporter()
+                    runtime._reconcile_opencode_cli(
+                        {"dependencies": {"opencode-cli-package": "@opencode/cli"}}, reporter, check, "npm",
+                    )
+                    self.assertEqual(reporter.results[-1].state, runtime.STATE_CONFLICT)
+                    self.assertIn("shim", reporter.results[-1].detail)
+            self.assertEqual(shim.read_text(), "managed shim")
+            self.assertEqual([cmd[1] for cmd in commands], ["prefix", "prefix"])
+
+    def test_fresh_v2_package_version_mismatch_blocks_plugin(self) -> None:
+        runtime.executable_inventory = lambda command: []
+        runtime._known_opencode_managers = lambda npm: {}
+        with tempfile.TemporaryDirectory() as td:
+            layout = Layout(Path(td).resolve() / "npm")
+            commands = []
+
+            def fake_run(cmd, **kwargs):
+                commands.append(cmd)
+                if cmd[1] == "view":
+                    return subprocess.CompletedProcess(cmd, 0, '"2.4.1"', "")
+                if cmd[1:3] == ["prefix", "-g"]:
+                    return subprocess.CompletedProcess(cmd, 0, str(layout.prefix), "")
+                if cmd[1] == "install" and "-g" in cmd:
+                    layout.vendor.parent.mkdir(parents=True)
+                    layout.vendor.write_bytes(b"unexpected bin")
+                    (layout.package / "package.json").write_text(
+                        '{"name":"@opencode/cli","version":"2.3.2","bin":{"opencode":"bin/opencode.exe"}}'
+                    )
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                raise AssertionError(f"plugin must not install after failed CLI verification: {cmd}")
+
+            runtime.run = fake_run
+            with mock.patch.object(runtime.shutil, "which", return_value="npm"), \
+                  mock.patch.object(runtime, "report_common_tool_inventory", return_value=None), \
+                  mock.patch.object(Path, "home", return_value=layout.prefix.parent), \
+                 mock.patch.object(runtime, "_external_opencode_inventory", return_value=None):
+                reporter = runtime.Reporter()
+                runtime.reconcile_npm(Path(td), {"dependencies": {
+                    "opencode-cli-package": "@opencode/cli", "@opencode/plugin": "latest",
+                }}, reporter, check=False, skip=False)
+            self.assertEqual(layout.vendor.read_bytes(), b"unexpected bin")
+            self.assertFalse(layout.command.exists())
+            self.assertEqual(next(r.state for r in reporter.results if r.component == "OpenCode CLI"),
+                             runtime.STATE_FAILED)
+            self.assertEqual(next(r.state for r in reporter.results if r.component == "OpenCode plugin"),
+                             runtime.STATE_CONFLICT)
+            self.assertEqual(len([cmd for cmd in commands if cmd[1] == "install"]), 1)
 
     def test_v2_policy_refuses_old_npm_package_even_when_v2_is_active(self) -> None:
         runtime.executable_inventory = lambda command: [
