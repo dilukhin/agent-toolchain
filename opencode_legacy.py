@@ -331,10 +331,16 @@ def native_version(path: Path) -> str | None:
 
 
 def reconcile_installation(path: Path, *, check: bool, expected_sha: str | None = None,
-                           packaged_source: Path | None = None, expected_placeholder: str | None = None) -> bool:
+                           packaged_source: Path | None = None, expected_placeholder: str | None = None,
+                           expected_payload_sha: str | None = None) -> bool:
     # Support npm installs with lifecycle scripts disabled. The reviewed hash is
     # the platform payload's, not the diagnostic stub's.
     package = _package(path)
+    if packaged_source is None and package:
+        store = package.parents[2] / ".agent-toolchain-opencode"
+        if os.path.lexists(store / "fresh-install.json") and not os.path.lexists(store / "install.json"):
+            raise ValueError(f"не завершена первая установка npm: {package}; "
+                             "для первой записи защиты нужен проверенный релиз из toolchainctl apply")
     if (packaged_source is None and package and path.name == "opencode.exe" and _regular(path)
             and path.stat().st_size <= 4096 and path.read_bytes().startswith(b'echo "Error: @opencode/cli')):
         from setup_inventory import npm_opencode_version
@@ -343,12 +349,13 @@ def reconcile_installation(path: Path, *, check: bool, expected_sha: str | None 
         if vendor != path:
             raise ValueError(f"не подтверждена заглушка npm: {path}")
     return reconcile(path, check=check, expected_sha=expected_sha, verify_release=True,
-                     packaged_source=packaged_source, expected_placeholder=expected_placeholder)
+                     packaged_source=packaged_source, expected_placeholder=expected_placeholder,
+                     expected_payload_sha=expected_payload_sha)
 
 
 def reconcile(path: Path, *, check: bool, expected_sha: str | None = None,
               verify_release: bool = False, packaged_source: Path | None = None,
-              expected_placeholder: str | None = None) -> bool:
+              expected_placeholder: str | None = None, expected_payload_sha: str | None = None) -> bool:
     """Caller verified native location/npm metadata. Never execute the candidate to identify it."""
     if not _regular(path):
         raise ValueError(f"нужен обычный файл, а не ссылка: {path}")
@@ -361,11 +368,13 @@ def reconcile(path: Path, *, check: bool, expected_sha: str | None = None,
     if expected_sha is not None and (not _record(path) or _digest(packaged_source or path) != expected_sha):
         raise ValueError(f"нет записи установки или изменился проверенный SHA-256: {path}")
     with nullcontext() if check else _writer_lock(path):
-        return _reconcile_locked(path, check, expected_sha, verify_release, packaged_source, expected_placeholder)
+        return _reconcile_locked(path, check, expected_sha, verify_release,
+                                 packaged_source, expected_placeholder, expected_payload_sha)
 
 
 def _reconcile_locked(path: Path, check: bool, expected_sha: str | None,
-                      verify_release: bool, packaged_source: Path | None, expected_placeholder: str | None) -> bool:
+                      verify_release: bool, packaged_source: Path | None,
+                      expected_placeholder: str | None, expected_payload_sha: str | None) -> bool:
     record = _record(path)
     if record and "swap" in record:
         saved = _displaced_path(path, record["swap"])
@@ -376,7 +385,11 @@ def _reconcile_locked(path: Path, check: bool, expected_sha: str | None,
     current = _digest(path)
     if packaged_source and (current != expected_placeholder or not _regular(packaged_source)):
         raise ValueError(f"заглушка или платформенный пакет изменились: {path}")
+    if packaged_source and record and "source" in record and current != record["source"]:
+        raise ValueError(f"заглушка изменилась после контрольной записи: {path}; файл сохранён")
     proposed = _digest(packaged_source) if packaged_source else current
+    if expected_payload_sha is not None and (not packaged_source or proposed != expected_payload_sha):
+        raise ValueError(f"платформенный файл не совпадает с закреплённым релизом: {packaged_source}")
     if expected_sha is not None and (not record or proposed != expected_sha):
         raise ValueError(f"нет записи установки или изменился проверенный SHA-256: {path}")
     wrapper = _wrapper(path)

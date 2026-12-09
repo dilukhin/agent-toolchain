@@ -316,60 +316,90 @@ def _install_unlinked(npm: str, layout: Layout, version: str, runner) -> None:
         raise ValueError(f"npm install @opencode/cli@{version}: код {cp.returncode}")
 
 
-def _restore_files(source: Path, dest: Path, *, private: bool, validate_only: bool) -> None:
-    """Fill holes, never replace a file. Dependencies are validated as separate packages."""
-    _safe_directory(dest, private_parent=private)
-    if dest.exists():
-        extra = {p.name for p in dest.iterdir()} - {p.name for p in source.iterdir()} - {"node_modules"}
-        if extra:
-            raise ValueError(f"посторонние файлы в прерванной установке {dest}; файлы сохранены")
-    elif not validate_only:
-        dest.mkdir(mode=0o755)
-    for src in source.iterdir():
-        if src.name == "node_modules":
+def _release_files(staged: Layout, live: Layout, version: str) -> tuple[set[Path], dict[Path, Path]]:
+    """Map the reference tree to its installed locations, including npm's hoisted optionals."""
+    roots = {staged.package: live.package}
+    dirs: set[Path] = set()
+    files: dict[Path, Path] = {}
+    for name, pin in _metadata(staged.package / "package.json")["optionalDependencies"].items():
+        if pin != version or not re.fullmatch(r"@opencode/cli-[a-z0-9-]+", name):
             continue
-        dst = dest / src.name
-        if src.resolve() != src:
-            raise ValueError(f"неожиданная ссылка в платформенном пакете: {src}")
-        if src.is_dir():
-            _restore_files(src, dst, private=private, validate_only=validate_only)
-            continue
-        if not _regular(src):
-            raise ValueError(f"неподдерживаемая запись npm: {src}")
-        if not validate_only:
-            try:
-                os.link(src, dst)
+        nested = Path("node_modules") / name
+        ref = staged.package / nested
+        if not _exists(ref):
+            ref = staged.package.parent.parent / name
+            if not _exists(ref):
                 continue
-            except FileExistsError:
-                pass
-        if _exists(dst) and (not _regular(dst) or src.stat().st_size != dst.stat().st_size
-                             or opencode_legacy._digest(src) != opencode_legacy._digest(dst)):
-            raise ValueError(f"файл не совпадает с закреплённым релизом: {dst}; файл сохранён")
+        dest, shared = live.package / nested, live.package.parent.parent / name
+        if not _exists(dest) and _exists(shared):
+            dest = shared
+        else:
+            dirs.update((dest.parent, dest.parent.parent))
+        roots[ref] = dest
+
+    def visit(src: Path, dst: Path) -> None:
+        dst = roots.get(src, dst)
+        if src.resolve() != src:
+            raise ValueError(f"неожиданная ссылка в закреплённом релизе: {src}")
+        if src.is_dir():
+            dirs.add(dst)
+            for entry in src.iterdir():
+                visit(entry, dst / entry.name)
+        elif _regular(src):
+            files[dst] = src
+        else:
+            raise ValueError(f"неподдерживаемая запись npm: {src}")
+
+    visit(staged.package, live.package)
+    for ref, dest in roots.items():
+        if not ref.is_relative_to(staged.package):
+            visit(ref, dest)
+    return dirs, files
 
 
-def _restore_incomplete(layout: Layout, npm: str, version: str, runner) -> None:
-    # npm may already have registered a half-written package. Let npm fetch and
-    # verify the exact release elsewhere; never run install over the live tree.
+def _verify_and_restore_unrecorded(layout: Layout, npm: str, version: str, runner) -> tuple[str, str]:
+    # An intent proves the prefix/version, not the contents left by the last
+    # process. Obtain an independent, scriptless npm extraction even if all the
+    # usual bin headers/metadata still look valid.
     with tempfile.TemporaryDirectory(dir=layout.store) as tmp:
         staged = Layout(Path(tmp))
         _install_unlinked(npm, staged, version, runner)
-        _, payload, _ = platform_source(staged.package, version)
-        dependency = payload.parent.parent
-        modules = layout.package / "node_modules"
-        scope = modules / "@opencode"
+        placeholder, payload, placeholder_sha = platform_source(staged.package, version)
+        if not _regular(staged.package / "postinstall.mjs"):
+            raise ValueError(f"неполная эталонная копия @opencode/cli@{version}: отсутствует postinstall.mjs")
+        payload_sha = opencode_legacy._digest(payload)  # pin before linking any missing file
+        pinned = {placeholder: placeholder_sha, payload: payload_sha}
         private = not layout.prefix.stat().st_mode & 0o077
         layout.validate()
-        for directory in (modules, scope):
+        dirs, files = _release_files(staged, layout, version)
+        missing_dirs, missing_files = [], []
+        for directory in sorted(dirs, key=lambda p: len(p.parts)):
             _safe_directory(directory, private_parent=private)
-        if _exists(layout.package.parent / dependency.name):
-            raise ValueError(f"общая платформенная зависимость не изменена: {layout.package.parent / dependency.name}")
-        packages = ((staged.package, layout.package), (dependency, scope / dependency.name))
-        for src, dst in packages:
-            _restore_files(src, dst, private=private, validate_only=True)
-        for directory in (modules, scope):
-            directory.mkdir(mode=0o755, exist_ok=True)
-        for src, dst in packages:
-            _restore_files(src, dst, private=private, validate_only=False)
+            if not directory.exists():
+                missing_dirs.append(directory)
+            elif any(p not in dirs and p not in files for p in directory.iterdir()):
+                raise ValueError(f"посторонние файлы в прерванной установке {directory}; файлы сохранены")
+        for dst, src in files.items():
+            if not _exists(dst):
+                missing_files.append(dst)
+            elif (not _regular(dst) or src.stat().st_size != dst.stat().st_size
+                  or (pinned.get(src) or opencode_legacy._digest(src)) != opencode_legacy._digest(dst)):
+                raise ValueError(f"файл не совпадает с закреплённым релизом: {dst}; файл сохранён")
+
+        # Validate everything before filling even one hole. Never repair shared
+        # package trees or replace a file which arrived since validation.
+        for dst in (*missing_dirs, *missing_files):
+            if not dst.is_relative_to(layout.package):
+                raise ValueError(f"неполная общая зависимость npm: {dst}; файлы сохранены")
+        _validate_snapshot(layout, version)
+        for dst in (*missing_dirs, *missing_files):
+            if dst.parent.resolve(strict=True) != dst.parent:
+                raise ValueError(f"каталог npm изменился во время проверки: {dst.parent}")
+            if dst in dirs:
+                dst.mkdir(mode=0o755)
+            else:
+                os.link(files[dst], dst)
+        return placeholder_sha, payload_sha
 
 
 def _validate_snapshot(layout: Layout, version: str) -> None:
@@ -386,13 +416,14 @@ def _validate_snapshot(layout: Layout, version: str) -> None:
 
 
 def _complete(layout: Layout, npm: str, version: str, retry: bool, runner) -> None:
-    if not _exists(layout.package):
+    if not retry or not _exists(layout.package):
         _require_empty(layout)
         # npm creates these with the process umask; keep newly created prefix
         # ancestors suitable for the same ownership checks on the next apply.
         for directory in (layout.command.parent, layout.package.parent.parent, layout.package.parent):
             directory.mkdir(mode=0o755, exist_ok=True)
-        _install_unlinked(npm, layout, version, runner)
+        if not retry:
+            _install_unlinked(npm, layout, version, runner)
     layout.validate()
     _validate_snapshot(layout, version)
     if _exists(layout.receipt):
@@ -402,17 +433,16 @@ def _complete(layout: Layout, npm: str, version: str, retry: bool, runner) -> No
             raise ValueError(f"версия npm не совпадает с записью начатой установки {version}")
         opencode_legacy.reconcile_installation(layout.vendor, check=False)
     else:
-        try:
-            if not _exists(layout.vendor) or not _exists(layout.package / "package.json"):
-                raise FileNotFoundError(f"npm не завершил запись package.json и bin: {layout.package}")
-            vendor, source, digest = platform_source(layout.package, version)
-        except (FileNotFoundError, MissingPlatformDependency):
-            if not retry or not layout.package.is_dir():
-                raise
-            _restore_incomplete(layout, npm, version, runner)
+        expected_placeholder = expected_payload_sha = None
+        if retry:
+            expected_placeholder, expected_payload_sha = _verify_and_restore_unrecorded(layout, npm, version, runner)
             _validate_snapshot(layout, version)
-            vendor, source, digest = platform_source(layout.package, version)
-        opencode_legacy.reconcile_installation(vendor, check=False, packaged_source=source, expected_placeholder=digest)
+        if not _exists(layout.vendor) or not _exists(layout.package / "package.json"):
+            raise FileNotFoundError(f"npm не завершил запись package.json и bin: {layout.package}")
+        vendor, source, digest = platform_source(layout.package, version)
+        opencode_legacy.reconcile_installation(vendor, check=False, packaged_source=source,
+                                               expected_placeholder=expected_placeholder or digest,
+                                               expected_payload_sha=expected_payload_sha)
     if opencode_legacy.guarded_backend(layout.vendor) == layout.vendor:
         raise ValueError("защита npm bin не подтверждена")
     _publish_shims(layout, npm, version, runner)

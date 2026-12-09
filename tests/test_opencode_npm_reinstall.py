@@ -1,6 +1,7 @@
 """Disposable cross-platform npm registry: real install, optional dependency and shims."""
 from __future__ import annotations
 
+import base64
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
@@ -135,9 +136,14 @@ class NpmFreshE2E(unittest.TestCase):
                 elif requested in ("/@opencode/cli", "/@opencode/plugin", "/" + owner.optional_name):
                     name = requested[1:]
                     filename = "cli.tgz" if name == "@opencode/cli" else "optional.tgz"
+                    def dist(tarball):
+                        url = "/tar/" + tarball
+                        sri = base64.b64encode(hashlib.sha512(archives[url]).digest()).decode("ascii")
+                        return {"tarball": owner.registry + url, "integrity": "sha512-" + sri}
+
                     metadata = {
                         "name": name, "version": VERSION,
-                        "dist": {"tarball": owner.registry + "/tar/" + filename},
+                        "dist": dist(filename),
                     }
                     if name == "@opencode/cli":
                         metadata.update({
@@ -146,7 +152,7 @@ class NpmFreshE2E(unittest.TestCase):
                             "optionalDependencies": {owner.optional_name: VERSION},
                         })
                     updated = {**metadata, "version": second,
-                               "dist": {"tarball": owner.registry + "/tar/" + filename.replace(".tgz", "-2.4.2.tgz")}}
+                               "dist": dist(filename.replace(".tgz", "-2.4.2.tgz"))}
                     if name == "@opencode/cli":
                         updated["optionalDependencies"] = {owner.optional_name: second}
                     payload = json.dumps({
@@ -373,6 +379,120 @@ class NpmFreshE2E(unittest.TestCase):
         self.assertEqual(resumed.results[-1].state, STATE_CONFIGURED, resumed.results)
         self.assertEqual(manifest.stat().st_mtime_ns, stamp)
         self.assertEqual(npm_fresh.reconcile_recorded(layout, check=True), (VERSION, False))
+        self.assertFalse(self.log.exists())
+
+    def _stop_after_unpack(self):
+        layout = npm_fresh.Layout(self.prefix)
+        with patch.object(opencode_legacy, "reconcile_installation", side_effect=InterruptedError("stop after unpack")):
+            self.assertEqual(self._apply().results[-1].state, STATE_FAILED)
+        self.assertTrue(layout.intent.is_file())
+        self.assertFalse(layout.receipt.exists())
+        self.assertEqual(layout.vendor.read_bytes(), PLACEHOLDER)
+        _, payload, _ = npm_fresh.platform_source(layout.package, VERSION)
+        self.assertEqual(payload.read_bytes(), self.native)
+        self.latest = "2.4.2"  # the reference must still be VERSION
+        return layout, payload
+
+    def _assert_unpublished(self, layout):
+        self.assertTrue(layout.intent.is_file())
+        self.assertFalse(layout.receipt.exists())
+        self.assertFalse(any(layout.store.glob("sha256-*")))
+        self.assertFalse(any(os.path.lexists(shim) for shim in npm_fresh._slots(self.prefix)))
+        self.assertFalse(self.log.exists())
+
+    def test_retry_after_unpack_preserves_edited_placeholder(self):
+        layout, _ = self._stop_after_unpack()
+        edited = PLACEHOLDER.replace(b"exit 1", b"# user's note\nexit 1")
+        layout.vendor.write_bytes(edited)
+        report = self._apply()
+        self.assertTrue(report.has_conflict, report.results)
+        self.assertIn(str(layout.vendor), report.results[-1].detail)
+        self.assertEqual(layout.vendor.read_bytes(), edited)
+        self._assert_unpublished(layout)
+
+    def test_retry_after_unpack_rejects_edited_platform_file(self):
+        layout, payload = self._stop_after_unpack()
+        edited = self.native[:-1] + b"!"  # valid header and same size
+        payload.write_bytes(edited)
+        # A shim discovered by the managed phase cannot make the first receipt either.
+        with self.assertRaisesRegex(ValueError, "первая установка"):
+            opencode_legacy.reconcile_installation(layout.vendor, check=False)
+        report = self._apply()
+        self.assertTrue(report.has_conflict, report.results)
+        self.assertIn(str(payload), report.results[-1].detail)
+        self.assertEqual(payload.read_bytes(), edited)
+        self.assertEqual(layout.vendor.read_bytes(), PLACEHOLDER)
+        self._assert_unpublished(layout)
+
+    def test_retry_after_unpack_restores_missing_script_without_running_it(self):
+        layout, _ = self._stop_after_unpack()
+        script = layout.package / "postinstall.mjs"
+        script.rename(self.root / "original.mjs")
+        report = self._apply()
+        self.assertEqual(report.results[-1].state, STATE_CONFIGURED, report.results)
+        self.assertTrue(script.is_file(), "missing release file was not restored")
+        self.assertEqual(script.read_bytes(), (self.root / "original.mjs").read_bytes())
+        self.assertEqual(npm_fresh.reconcile_recorded(layout, check=True), (VERSION, False))
+        self.assertEqual(opencode_legacy.guarded_backend(layout.vendor).read_bytes(), self.native)
+        self.assertFalse(layout.intent.exists())
+        self.assertFalse(self.log.exists())
+
+    def test_retry_uses_reference_sha_if_payload_changes_before_receipt(self):
+        layout, payload = self._stop_after_unpack()
+        payload.rename(self.root / "absent-payload")
+        verify = npm_fresh._verify_and_restore_unrecorded
+        edited = self.native[:-1] + b"!"
+
+        def change_after_comparison(*args):
+            proof = verify(*args)
+            self.assertEqual(payload.read_bytes(), self.native)
+            payload.write_bytes(edited)
+            return proof
+
+        with patch.object(npm_fresh, "_verify_and_restore_unrecorded", side_effect=change_after_comparison):
+            report = self._apply()
+        self.assertTrue(report.has_conflict, report.results)
+        self.assertIn(str(payload), report.results[-1].detail)
+        self.assertEqual(payload.read_bytes(), edited)
+        self._assert_unpublished(layout)
+
+    def test_retry_verifies_hoisted_platform_package_without_writing_it(self):
+        layout, payload = self._stop_after_unpack()
+        dep = payload.parent.parent
+        shared = layout.package.parent / dep.name
+        dep.rename(shared)
+        layout.package.rename(self.root / "previous-unpack")
+        source = shared / "bin" / payload.name
+        saved = self.root / payload.name
+        source.rename(saved)
+        refused = self._apply()
+        self.assertTrue(refused.has_conflict, refused.results)
+        self.assertFalse(source.exists())
+        self.assertFalse(layout.package.exists(), "must not run npm install over the live prefix on retry")
+        self._assert_unpublished(layout)
+        saved.rename(source)
+        stamp = source.stat().st_mtime_ns
+        resumed = self._apply()
+        self.assertEqual(resumed.results[-1].state, STATE_CONFIGURED, resumed.results)
+        self.assertEqual(source.stat().st_mtime_ns, stamp)
+        self.assertFalse(dep.exists())
+        self.assertEqual(opencode_legacy.guarded_backend(layout.vendor).read_bytes(), self.native)
+        self.latest = VERSION
+        checked = self._apply(check=True)
+        self.assertEqual(checked.results[-1].state, STATE_OK, checked.results)
+
+    def test_pending_guard_receipt_preserves_later_placeholder_edit(self):
+        layout = npm_fresh.Layout(self.prefix)
+        with patch.object(opencode_legacy, "_publish", side_effect=InterruptedError("stop after checkpoint")):
+            self.assertEqual(self._apply().results[-1].state, STATE_FAILED)
+        receipt = layout.receipt.read_bytes()
+        edited = PLACEHOLDER.replace(b"exit 1", b"# user's note\nexit 1")
+        layout.vendor.write_bytes(edited)
+        report = self._apply()
+        self.assertTrue(report.has_conflict, report.results)
+        self.assertEqual(layout.vendor.read_bytes(), edited)
+        self.assertEqual(layout.receipt.read_bytes(), receipt)
+        self.assertFalse(self.command.exists())
         self.assertFalse(self.log.exists())
 
     def test_visible_primary_shim_does_not_hide_unfinished_publication(self):
