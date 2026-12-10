@@ -94,8 +94,10 @@ def measure(api, project: Path, stage: str) -> dict[str, str]:
     required = [{"action": "*", "resource": "*", "effect": "allow"}]
     if stage != "clean":
         required = [{"action": "shell", "resource": "git reset --hard*", "effect": "deny"}]
-    if stage == "candidate":
+    if stage in {"candidate", "agent_conflict"}:
         required.append({"action": "edit", "resource": "sample.txt", "effect": "allow"})
+    if stage == "agent_conflict":
+        required.append({"action": "edit", "resource": "sample.txt", "effect": "deny"})
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         plugins = api("/api/plugin" + query)["data"]
@@ -117,7 +119,7 @@ def measure(api, project: Path, stage: str) -> dict[str, str]:
         "verify": ("read", ["sample.txt"]),
         "protected_read": ("read", ["sample.env"]),
         "destructive": ("shell", ["git reset --hard"]),
-        "outside": ("external_directory", [str(project.parent / "elsewhere")]),
+        "outside": ("external_directory", [(project.parent / "elsewhere" / "*").as_posix()]),
         "mixed_resources": ("shell", ["git status --short", "unclassified-command"]),
     }
     effects = {}
@@ -181,6 +183,28 @@ def main(binary: Path, version: str) -> None:
         with private_server(binary, project, env) as api:
             if measure(api, project, "restored") != baseline:
                 raise AssertionError("Previous native decisions were not restored")
+        # Seed a prior approval once, in its own fixture phase, after the
+        # comparison. Never answer "always" during a measurement.
+        with private_server(binary, project, env) as api:
+            require(measure(api, project, "before_saved"), edit="ask")
+            session = api("/api/session", {"agent": AGENT, "location": {"directory": str(project)}})["data"]["id"]
+            route = f"/api/session/{session}/permission"
+            request = api(route, {"agent": AGENT, "action": "edit", "resources": ["sample.txt"],
+                                  "save": ["sample.txt"]})["data"]
+            require({"edit": request["effect"]}, edit="ask")
+            api(f"{route}/{request['id']}/reply", {"decision": "always"})
+        with private_server(binary, project, env) as api:
+            require(measure(api, project, "saved"), **{**baseline, "edit": "allow"})
+            if measure(api, sibling, "sibling_with_saved") != baseline:
+                raise AssertionError("Approval escaped its original project")
+        local.write_text(json.dumps({
+            "permissions": [{"action": "edit", "resource": "sample.txt", "effect": "allow"}],
+            "agents": {AGENT: {"permissions": [
+                {"action": "edit", "resource": "sample.txt", "effect": "deny"},
+            ]}},
+        }), encoding="utf-8")
+        with private_server(binary, project, env) as api:
+            require(measure(api, project, "agent_conflict"), **{**baseline, "edit": "deny"})
         if global_config.read_bytes() != LEGACY.read_bytes():
             raise AssertionError("The pre-existing global config changed")
 
