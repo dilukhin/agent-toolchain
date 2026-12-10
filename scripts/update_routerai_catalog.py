@@ -439,6 +439,9 @@ def main(argv: list[str] | None = None) -> int:
         path.write_text(outputs[path], encoding="utf-8", newline="\n")
         _emit(f"updated: {_label(path)}")
     if prices_candidate is not None:
+        for model_id, price in prices_candidate["content"]["models"].items():
+            for provider, reason in sorted(price.get("excluded_routes", {}).items()):
+                _emit(f"RouterAI tariff warning: {model_id} / {provider}: {reason}", stream=sys.stderr)
         args.prices_output.write_text(_render(prices_candidate), encoding="utf-8", newline="\n")
     return 0
 

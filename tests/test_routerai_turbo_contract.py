@@ -20,6 +20,14 @@ def candidate(parts=None):
     return prices.build_candidate(*(parts or fixture()),checked_at='2026-11-02T10:00:00Z')
 
 
+def scoped_parts():
+    live, routes, policy = fixture()
+    policy["models"][billing.MODEL]["billing_contract"] = billing.SCOPED_CONTRACT
+    endpoints = routes[billing.MODEL]["data"]["endpoints"]
+    endpoints.append({**copy.deepcopy(endpoints[1]), "tag": "primeintellect"})
+    return live, routes, policy
+
+
 class TurboContractTests(unittest.TestCase):
     def test_documented_duration_does_not_relabel_raw_token_prices(self):
         v=candidate();m=v['content']['models'][billing.MODEL]
@@ -70,3 +78,54 @@ class TurboContractTests(unittest.TestCase):
         p=Path(__file__).parent/'fixtures/routerai_turbo_contract.json'
         expected=prices.approve(candidate(),None,candidate_sha='a'*40,run_id=1,at='2026-11-02T10:01:00Z')
         self.assertEqual(json.loads(p.read_text()),expected)
+
+    def test_new_provider_is_excluded_and_schema_one_migrates(self):
+        new = candidate(scoped_parts())
+        model = new["content"]["models"][billing.MODEL]
+        self.assertEqual(new["schema"], 2)
+        self.assertEqual(model["excluded_routes"], {"primeintellect": "unreviewed-provider"})
+        self.assertEqual([ep["provider"] for ep in model["endpoints"]], ["deepinfra", "groq"])
+        fixture_path = Path(__file__).parent / "fixtures/routerai_turbo_contract.json"
+        old = json.loads(fixture_path.read_text())
+        new["source_checked_at"] = "2026-11-02T11:00:00Z"
+        published = prices.approve(new, old, candidate_sha="b" * 40, run_id=2, at="2026-11-02T11:01:00Z")
+        self.assertEqual(json.loads(fixture_path.with_name("routerai_turbo_scoped.json").read_text()), published)
+        late_old = candidate()
+        late_old["source_checked_at"] = "2026-11-02T12:00:00Z"
+        with self.assertRaisesRegex(prices.PriceError, "schema rollback"):
+            prices.approve(late_old, published, candidate_sha="c" * 40, run_id=3, at="2026-11-02T12:01:00Z")
+
+    def test_missing_or_unsafe_routes_are_excluded_individually(self):
+        parts = scoped_parts()
+        endpoints = parts[1][billing.MODEL]["data"]["endpoints"]
+        endpoints[1]["pricing"].update(prompt="0.00131", seconds="0.00131")
+        model = candidate(parts)["content"]["models"][billing.MODEL]
+        self.assertEqual(model["excluded_routes"]["groq"], "price-over-ceiling")
+        self.assertEqual([route["provider"] for route in model["billing_contract"]["routes"]], ["deepinfra"])
+        endpoints.pop(0)
+        new = candidate(parts)
+        model = new["content"]["models"][billing.MODEL]
+        self.assertEqual(model["excluded_routes"]["deepinfra"], "provider-missing")
+        self.assertEqual(model["status"], "unpriced")
+        self.assertNotIn("billing_contract", model)
+        old = prices.approve(candidate(scoped_parts()), None, candidate_sha="a" * 40, run_id=1, at="2026-11-02T10:01:00Z")
+        new["source_checked_at"] = "2026-11-02T11:00:00Z"
+        self.assertEqual(prices.approve(new, old, candidate_sha="b" * 40, run_id=2,
+                                       at="2026-11-02T11:01:00Z")["schema"], 2)
+
+    def test_scoped_profile_cannot_be_forged_or_stripped(self):
+        for mutation in ("provider", "overlap", "profile", "missing-model"):
+            new = candidate(scoped_parts())
+            models = new["content"]["models"]
+            model = models[billing.MODEL]
+            if mutation == "provider":
+                model["endpoints"][0]["provider"] = "not-reviewed"
+            elif mutation == "overlap":
+                model["excluded_routes"]["groq"] = "unreviewed-provider"
+            elif mutation == "profile":
+                del model["billing_contract"]
+            else:
+                del models[billing.MODEL]
+            new["snapshot_id"] = prices.digest(new["content"])
+            with self.subTest(mutation=mutation), self.assertRaises(prices.PriceError):
+                prices.verify(new, published=False)
