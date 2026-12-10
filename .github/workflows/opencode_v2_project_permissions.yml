@@ -4,6 +4,7 @@ on:
     paths:
       - '.github/workflows/opencode_v2_project_permissions.yml'
       - 'tests/run_opencode_v2_permissions.py'
+      - 'tests/opencode_v2_fixture_task.py'
       - 'tests/fixtures/opencode_v2_legacy_bootstrap.json'
   workflow_dispatch:
 

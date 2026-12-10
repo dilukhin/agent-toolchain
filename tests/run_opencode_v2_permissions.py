@@ -1,7 +1,7 @@
 """Measure native permission decisions in disposable OpenCode V2 projects.
 
-This does not run shell commands submitted to OpenCode, call a model, count UI
-prompts, or install a profile. A permission request can itself be pending, so
+The tool workload uses a scripted local model. Negative cases are permission
+requests only. The test does not count UI prompts or install a profile. A permission request can itself be pending, so
 use a private server and a disposable database even for the baseline.
 """
 from __future__ import annotations
@@ -17,6 +17,8 @@ import secrets
 import subprocess
 import tempfile
 import time
+
+from opencode_v2_fixture_task import local_model, run_task
 from urllib.parse import urlencode
 from urllib.request import build_opener, ProxyHandler, Request
 
@@ -87,7 +89,7 @@ def private_server(binary: Path, cwd: Path, env: dict[str, str]):
                 proc.wait()
 
 
-def measure(api, project: Path, stage: str) -> dict[str, str]:
+def wait_for_agent(api, project: Path, stage: str) -> None:
     # The HTTP listener is ready before the built-in plugins publish the agent
     # and apply its configuration. The native CLI also waits for plugins.
     query = "?" + urlencode({"location[directory]": str(project)})
@@ -108,6 +110,10 @@ def measure(api, project: Path, stage: str) -> dict[str, str]:
         time.sleep(0.1)
     else:
         raise RuntimeError(f"{stage}: agent did not load expected rules (plugins={len(plugins)}, rules={len(rules)})")
+
+
+def measure(api, project: Path, stage: str) -> dict[str, str]:
+    wait_for_agent(api, project, stage)
     response = api("/api/session", {"agent": AGENT, "location": {"directory": str(project)}})
     session = response["data"]["id"]
     route = f"/api/session/{session}/permission"
@@ -170,10 +176,11 @@ def main(binary: Path, version: str) -> None:
         # Candidate only in this fixture. The policy owner decides which actual
         # tool inputs and platform/version pairs qualify for managed deployment.
         local = project / "opencode.json"
-        local.write_text(json.dumps({"permissions": [
+        candidate_text = json.dumps({"permissions": [
             {"action": "grep", "resource": "sample", "effect": "allow"},
             {"action": "edit", "resource": "sample.txt", "effect": "allow"},
-        ]}), encoding="utf-8")
+        ]})
+        local.write_text(candidate_text, encoding="utf-8")
         with private_server(binary, project, env) as api:
             candidate = measure(api, project, "candidate")
             require(candidate, **{**baseline, "search": "allow", "edit": "allow"})
@@ -183,6 +190,21 @@ def main(binary: Path, version: str) -> None:
         with private_server(binary, project, env) as api:
             if measure(api, project, "restored") != baseline:
                 raise AssertionError("Previous native decisions were not restored")
+        # Drive the actual tools with a local deterministic provider. The
+        # fixture creates no external model traffic and uses no user accounts.
+        with local_model() as provider:
+            config = json.loads(LEGACY.read_bytes())
+            config["provider"] = provider
+            global_config.write_text(json.dumps(config), encoding="utf-8")
+            for stage in ("legacy", "candidate"):
+                if stage == "candidate":
+                    local.write_text(candidate_text, encoding="utf-8")
+                    (project / "sample.txt").write_text("sample\n", encoding="utf-8")
+                with private_server(binary, project, env) as api:
+                    wait_for_agent(api, project, stage)
+                    run_task(api, project, stage)
+            local.unlink()
+            global_config.write_bytes(LEGACY.read_bytes())
         # Seed a prior approval once, in its own fixture phase, after the
         # comparison. Never answer "always" during a measurement.
         with private_server(binary, project, env) as api:
