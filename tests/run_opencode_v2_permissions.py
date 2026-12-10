@@ -17,6 +17,7 @@ import secrets
 import subprocess
 import tempfile
 import time
+from urllib.parse import urlencode
 from urllib.request import build_opener, ProxyHandler, Request
 
 LEGACY = Path(__file__).parent / "fixtures" / "opencode_v2_legacy_bootstrap.json"
@@ -87,6 +88,24 @@ def private_server(binary: Path, cwd: Path, env: dict[str, str]):
 
 
 def measure(api, project: Path, stage: str) -> dict[str, str]:
+    # The HTTP listener is ready before the built-in plugins publish the agent
+    # and apply its configuration. The native CLI also waits for plugins.
+    query = "?" + urlencode({"location[directory]": str(project)})
+    required = [{"action": "*", "resource": "*", "effect": "allow"}]
+    if stage != "clean":
+        required = [{"action": "shell", "resource": "git reset --hard*", "effect": "deny"}]
+    if stage == "candidate":
+        required.append({"action": "edit", "resource": "sample.txt", "effect": "allow"})
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        plugins = api("/api/plugin" + query)["data"]
+        agents = api("/api/agent" + query)["data"]
+        rules = next((agent["permissions"] for agent in agents if agent["id"] == AGENT), [])
+        if plugins and all(rule in rules for rule in required):
+            break
+        time.sleep(0.1)
+    else:
+        raise RuntimeError(f"{stage}: agent did not load expected rules (plugins={len(plugins)}, rules={len(rules)})")
     response = api("/api/session", {"agent": AGENT, "location": {"directory": str(project)}})
     session = response["data"]["id"]
     route = f"/api/session/{session}/permission"
