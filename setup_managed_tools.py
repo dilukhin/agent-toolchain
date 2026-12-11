@@ -99,7 +99,9 @@ def _builtin_payload(spec: ToolSpec) -> dict[str, bytes]:
     source = source_dir / f"{spec.module}.py"
     payload = {f"{spec.module}.py": _canonical_text_payload(source)}
     if spec.name == "proxy-tools":
-        for dependency in ("setup_inventory.py", "setup_external_updates.py", "setup_lib.py", "core_identity.py", "opencode_legacy.py", "opencode_winlock.py"):
+        for dependency in ("setup_inventory.py", "setup_external_updates.py", "setup_lib.py", "core_identity.py", "opencode_legacy.py", "opencode_winlock.py",
+                           "project_profile_launch.py", "toolchain_state.py", "setup_workspace_trust.py",
+                           "workspace_trust_contract.py", "setup_manifest.py"):
             payload[dependency] = _canonical_text_payload(source_dir / dependency)
         payload[BUNDLED_IDENTITY] = (json.dumps(read_identity(source_dir), sort_keys=True) + "\n").encode("utf-8")
     for command in spec.entrypoints:
