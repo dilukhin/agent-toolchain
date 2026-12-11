@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -105,6 +106,32 @@ def _confirmed(rows, stamp, result):
             and all(rows[k] != "allow" for k in ("outside", "compound")))
 
 
+def _installed_launcher(state):
+    from setup_manifest import load_manifest
+    from setup_managed_tools import (_current_entrypoint_is_owned, _entrypoint_matches_desired, _owned_release,
+                                     _public_entrypoint, _release_dir)
+    from setup_tools import parse_tool_spec
+
+    _owned_state(state, required=True)
+    config = json.loads(Path(__file__).with_name("config_data.json").read_bytes())
+    spec, error = parse_tool_spec("proxy-tools", config["managed_environment"]["tools"]["proxy-tools"])
+    if error:
+        raise ValueError(error)
+    manifest, error, _ = load_manifest(state / "manifest.json")
+    if error:
+        raise ValueError(error)
+    previous = manifest.get("managed_tools", {}).get("proxy-tools", {})
+    release = _release_dir(spec)
+    command = "opencode-proxied"
+    public = _public_entrypoint(spec, command)
+    if (not isinstance(previous, dict) or previous.get("runtime_path") != str(release)
+            or not _owned_release(release, spec)
+            or not _current_entrypoint_is_owned(spec, command, public, previous)
+            or not _entrypoint_matches_desired(spec, public, release / (command + ".py"))):
+        raise ValueError("Установленная обёртка OpenCode не подтверждена. Выполните toolchainctl apply")
+    return public
+
+
 def run(args):
     try:
         root = args.workspace.resolve(strict=True)
@@ -114,6 +141,8 @@ def run(args):
         record = profile.receipt(root)
         _outside_workspace(state, record["workspace"])
         action = args.profile_action
+        if action == "enable":
+            launcher = _installed_launcher(state)
         enabled = profile.active(root)
         directory, path = profile.location(root)
         if action == "status" or (action == "disable" and not enabled) or (action == "enable" and enabled):
@@ -157,6 +186,7 @@ def run(args):
             rows, stamp = preview.inspect(root, filename, package, installed=True)
             if not _confirmed(rows, stamp, result):
                 raise ValueError("Работающий OpenCode не подтвердил профиль")
+            _installed_launcher(state)
             _atomic_create(path, profile.encoded(record))
             try:
                 effective, layers = preview.inspect(root, filename, package, installed=True, through_receipt=True)
@@ -165,7 +195,7 @@ def run(args):
             except Exception:
                 _withdraw(path, profile.encoded(record))
                 raise
-        print("Профиль включён. Откройте новый сеанс opencode из корня проекта.")
+        print(f"Профиль включён. Команда для нового сеанса из корня проекта: {launcher}")
         return 0
     except (ValueError, OSError, subprocess.SubprocessError, KeyError, TypeError) as exc:
         print(f"project-profile: {exc}", file=sys.stderr)

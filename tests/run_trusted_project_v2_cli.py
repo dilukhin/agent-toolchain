@@ -20,12 +20,31 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import bootstrap_core
 from project_profile_launch import location
-from setup_lib import Reporter
-from setup_managed_tools import _install_builtin
-from setup_tools import parse_tool_spec
-from setup_manifest import empty_manifest, save_manifest
+from setup_lib import public_bin_dir
 from test_proxy_public_integration import _SocksProbe
+
+
+INSTALL_LAUNCHERS = """
+from pathlib import Path
+import json
+from setup_lib import Reporter
+from setup_managed_tools import _install_builtin, _manifest_record, _reconcile_entrypoint
+from setup_manifest import empty_manifest, save_manifest
+from setup_tools import parse_tool_spec
 from toolchain_state import canonical_state_dir
+
+raw = json.loads(Path("config_data.json").read_bytes())["managed_environment"]["tools"]["proxy-tools"]
+spec, error = parse_tool_spec("proxy-tools", raw)
+assert not error
+report = Reporter()
+release = _install_builtin(spec, report)
+assert release
+for command in spec.entrypoints:
+    assert _reconcile_entrypoint(spec, command, release / (command + ".py"), None, report, False)[0]
+manifest = empty_manifest()
+manifest["managed_tools"]["proxy-tools"] = _manifest_record(spec, release)
+save_manifest(canonical_state_dir() / "manifest.json", manifest)
+"""
 
 
 def cli(project, *args, expected=0):
@@ -57,14 +76,9 @@ def main(binary):
             core = root / "installed" / "core"
             bootstrap_core._copy_payload(ROOT, core, bootstrap_core.source_fingerprint(ROOT))
             bootstrap_core._publish_entrypoint(core)
-            raw = json.loads((ROOT / "config_data.json").read_bytes())["managed_environment"]["tools"]["proxy-tools"]
-            spec, error = parse_tool_spec("proxy-tools", raw)
-            assert not error
-            release = _install_builtin(spec, Reporter())
-            assert release
-            state = canonical_state_dir()
-            state.mkdir(parents=True)
-            save_manifest(state / "manifest.json", empty_manifest())
+            # Publish the bundled launchers using the installed core's identity.
+            subprocess.run([sys.executable, "-B", "-c", INSTALL_LAUNCHERS], cwd=core, check=True)
+            public = public_bin_dir()
             project, sibling = root / "project", root / "sibling"
             for d in (project, sibling):
                 d.mkdir()
@@ -88,13 +102,21 @@ def main(binary):
                 before = cli(project, "preview", *args)
                 token = re.search(r"--accept ([0-9a-f]{64})", before)[1]
                 assert not receipt.exists()
+                if stage == "clean":
+                    entry = public / ("opencode-proxied.cmd" if os.name == "nt" else "opencode-proxied")
+                    old = entry.with_name("old-launcher")
+                    entry.rename(old)
+                    cli(project, "enable", *args, "--accept", token, expected=2)
+                    assert not receipt.exists()
+                    old.rename(entry)
                 cli(project, "enable", *args, "--accept", token)
                 stamp = (receipt.read_bytes(), receipt.stat().st_mtime_ns)
                 assert "включён" in cli(project, "enable", *args, "--accept", token)
                 assert (receipt.read_bytes(), receipt.stat().st_mtime_ns) == stamp
                 assert "выключен" in cli(sibling, "status")
-                launcher = release / ("opencode.py" if stage == "clean" else "opencode-proxied.py")
-                proc = subprocess.run([sys.executable, str(launcher), "run",
+                name = "opencode" if stage == "clean" else "opencode-proxied"
+                launcher = public / (name + (".cmd" if os.name == "nt" else ""))
+                proc = subprocess.run([str(launcher), "run",
                                        "--model", "fixture/fixture", "Exercise the project fixture"],
                                       cwd=project, capture_output=True, encoding="utf-8", errors="replace",
                                       timeout=120, stdin=subprocess.DEVNULL)
