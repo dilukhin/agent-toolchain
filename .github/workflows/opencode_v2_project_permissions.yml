@@ -1,0 +1,64 @@
+name: OpenCode V2 project permissions
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/opencode_v2_project_permissions.yml'
+      - 'tests/run_opencode_v2_permissions.py'
+      - 'tests/opencode_v2_fixture_task.py'
+      - 'tests/fixtures/opencode_v2_legacy_bootstrap.json'
+      - 'tests/run_trusted_project_v2_cli.py'
+      - 'setup_project_*.py'
+      - 'project_profile_launch.py'
+      - 'templates/trusted-project-v2/**'
+      - 'proxy_tools.py'
+      - 'toolchainctl.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-decisions:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+        version: ['2.4.2', '2.4.6']
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify the release archive and exercise the private server
+        shell: bash
+        env:
+          PYTHONUTF8: "1"
+          VERSION: ${{ matrix.version }}
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP"
+          case "$RUNNER_OS/$VERSION" in
+            Linux/2.4.2)   digest=452912288f934d1771bd5bd0d8611ba3a6adc3db3ac3333c37facf373770ba66 ;;
+            Linux/2.4.6)   digest=fea03236fe825c9fcdebe879dc227d88031580656769fb38742ccdd7cce90fa9 ;;
+            Windows/2.4.2) digest=a8ab3034ca5b3ec8476e9ee73b1dc334b6d8e93edaaf224b3d2a5205e2cbfb99 ;;
+            Windows/2.4.6) digest=a7419f73dc9c4ec0f12ab13573d13d425346a9ea04dcb6abadda99d9eaf2bfad ;;
+            *) exit 2 ;;
+          esac
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            archive=opencode-windows-x64.zip
+            binary=opencode.exe
+          else
+            archive=opencode-linux-x64.tar.gz
+            binary=opencode
+          fi
+          mkdir v2-permissions
+          cd v2-permissions
+          curl --fail --location --retry 2 -o "$archive" "https://github.com/anomalyco/opencode/releases/download/v$VERSION/$archive"
+          echo "$digest  $archive" | sha256sum --check
+          if [[ "$RUNNER_OS" == Windows ]]; then python -m zipfile -e "$archive" .; else tar -xzf "$archive"; fi
+          python "$GITHUB_WORKSPACE/tests/run_opencode_v2_permissions.py" --binary "./$binary" --version "$VERSION"
+          python "$GITHUB_WORKSPACE/tests/run_trusted_project_v2_cli.py" --binary "./$binary"

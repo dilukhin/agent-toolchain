@@ -1,0 +1,169 @@
+"""Exercise the public project-profile command and guarded launcher in a disposable HOME."""
+import argparse
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+from unittest.mock import patch
+
+from run_opencode_v2_permissions import isolated_env, LEGACY, private_server, wait_for_agent
+from opencode_v2_fixture_task import local_model, run_task
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+import bootstrap_core
+from project_profile_launch import location
+from setup_lib import public_bin_dir
+from setup_project_profile import _publish_package
+from test_proxy_public_integration import _SocksProbe
+
+
+INSTALL_LAUNCHERS = """
+from pathlib import Path
+import json
+from setup_lib import Reporter
+from setup_managed_tools import _install_builtin, _manifest_record, _reconcile_entrypoint
+from setup_manifest import empty_manifest, save_manifest
+from setup_tools import parse_tool_spec
+from toolchain_state import canonical_state_dir
+
+raw = json.loads(Path("config_data.json").read_bytes())["managed_environment"]["tools"]["proxy-tools"]
+spec, error = parse_tool_spec("proxy-tools", raw)
+assert not error
+report = Reporter()
+release = _install_builtin(spec, report)
+assert release
+for command in spec.entrypoints:
+    assert _reconcile_entrypoint(spec, command, release / (command + ".py"), None, report, False)[0]
+manifest = empty_manifest()
+manifest["managed_tools"]["proxy-tools"] = _manifest_record(spec, release)
+save_manifest(canonical_state_dir() / "manifest.json", manifest)
+"""
+
+
+def cli(project, *args, expected=0):
+    result = subprocess.run([str(bootstrap_core._entrypoint_path()), "project-profile", *args],
+                            cwd=project, stdin=subprocess.DEVNULL, capture_output=True,
+                            encoding="utf-8", timeout=240)
+    print(result.stdout, flush=True)
+    if result.returncode != expected:
+        raise AssertionError((args, result.returncode, result.stderr))
+    return result.stdout
+
+
+def main(binary):
+    with tempfile.TemporaryDirectory() as temp, local_model() as provider, socketserver.ThreadingTCPServer(
+            ("127.0.0.1", 0), _SocksProbe) as socks, ExitStack() as cleanup:
+        threading.Thread(target=socks.serve_forever, daemon=True).start()
+        cleanup.callback(socks.shutdown)
+        root = Path(temp).resolve()
+        staged, occupied = root / "staging", root / "existing"
+        staged.mkdir()
+        occupied.mkdir()
+        identity = occupied.stat().st_ino
+        try:
+            _publish_package(staged, occupied)
+        except FileExistsError:
+            pass
+        else:
+            raise AssertionError("Package publication replaced an existing directory")
+        assert occupied.stat().st_ino == identity and staged.is_dir()
+        home = root / "home"
+        env = isolated_env(home)
+        exe = home / ".opencode" / "bin" / binary.name
+        exe.parent.mkdir(parents=True)
+        shutil.copy2(binary, exe)
+        env.update(PATH=str(exe.parent) + os.pathsep + env["PATH"], PYTHONUTF8="1",
+                   AGENT_TOOLCHAIN_SOCKS_HOST="127.0.0.1", AGENT_TOOLCHAIN_SOCKS_PORT=str(socks.server_address[1]))
+        with patch.dict(os.environ, env, clear=True):
+            # Exercise the installed payload and public command even when the
+            # hosted runner is elevated. Ordinary-user ACLs have a separate CI.
+            core = root / "installed" / "core"
+            bootstrap_core._copy_payload(ROOT, core, bootstrap_core.source_fingerprint(ROOT))
+            bootstrap_core._publish_entrypoint(core)
+            # Publish the bundled launchers using the installed core's identity.
+            subprocess.run([sys.executable, "-B", "-c", INSTALL_LAUNCHERS], cwd=core, check=True)
+            public = public_bin_dir()
+            project, sibling = root / "project", root / "sibling"
+            for d in (project, sibling):
+                d.mkdir()
+                subprocess.run(["git", "init", "-q"], cwd=d, check=True)
+                subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                                "commit", "-q", "--allow-empty", "-m", d.name], cwd=d, check=True)
+            (project / "AGENTS.md").write_bytes(b"User instructions\n")
+            config = Path(env["XDG_CONFIG_HOME"]) / "opencode" / "opencode.json"
+            config.parent.mkdir(parents=True)
+            _, receipt = location(project)
+            args = ["--file", "sample.txt"]
+            for stage, baseline in [("clean", {}), ("legacy", json.loads(LEGACY.read_bytes()))]:
+                contents = json.dumps({**baseline, "provider": provider}).encode()
+                config.write_bytes(contents)
+                sample = project / "sample.txt"
+                sample.write_bytes(b"sample\n")
+                with private_server(binary, project, env) as api:
+                    wait_for_agent(api, project, stage)
+                    run_task(api, project, stage)
+                sample.write_bytes(b"sample\n")
+                before = cli(project, "preview", *args)
+                token = re.search(r"--accept ([0-9a-f]{64})", before)[1]
+                assert not receipt.exists()
+                if stage == "clean":
+                    entry = public / ("opencode-proxied.cmd" if os.name == "nt" else "opencode-proxied")
+                    old = entry.with_name("old-launcher")
+                    entry.rename(old)
+                    cli(project, "enable", *args, "--accept", token, expected=2)
+                    assert not receipt.exists()
+                    old.rename(entry)
+                cli(project, "enable", *args, "--accept", token)
+                stamp = (receipt.read_bytes(), receipt.stat().st_mtime_ns)
+                assert "включён" in cli(project, "enable", *args, "--accept", token)
+                assert (receipt.read_bytes(), receipt.stat().st_mtime_ns) == stamp
+                assert "выключен" in cli(sibling, "status")
+                name = "opencode" if stage == "clean" else "opencode-proxied"
+                launcher = public / (name + (".cmd" if os.name == "nt" else ""))
+                proc = subprocess.run([str(launcher), "run",
+                                       "--model", "fixture/fixture", "Exercise the project fixture"],
+                                      cwd=project, capture_output=True, encoding="utf-8", errors="replace",
+                                      timeout=120, stdin=subprocess.DEVNULL)
+                if proc.returncode or sample.read_text() != "revised\n":
+                    raise AssertionError((stage, proc.returncode, proc.stderr[-2500:], proc.stdout[-2000:]))
+                receipt.write_bytes(b"concurrent user change")
+                cli(project, "disable", expected=2)
+                assert receipt.read_bytes() == b"concurrent user change"
+                receipt.write_bytes(stamp[0])
+                cli(project, "disable")
+                cli(project, "disable")
+                assert not receipt.exists() and config.read_bytes() == contents
+                assert (project / "AGENTS.md").read_bytes() == b"User instructions\n"
+                assert not (project / "opencode.json").exists()
+                assert cli(project, "preview", *args) == before
+            # Seed a prior approval separately from the workload measurement.
+            with private_server(binary, project, env) as api:
+                wait_for_agent(api, project, "legacy")
+                session = api("/api/session", {"agent": "build", "location": {"directory": str(project)}})["data"]["id"]
+                route = f"/api/session/{session}/permission"
+                req = api(route, {"agent": "build", "action": "edit", "resources": ["sample.txt"],
+                                  "save": ["sample.txt"]})["data"]
+                assert req["effect"] == "ask"
+                api(f"{route}/{req['id']}/reply", {"decision": "always"})
+            assert re.search(r"Изменить строку в файле\s+разрешено\s+разрешено", cli(project, "preview", *args))
+            cli(project, "enable", *args, "--accept", token, expected=2)
+            assert not receipt.exists()
+            local = project / "opencode.json"
+            local.write_text(json.dumps({"agents": {"build": {"permissions": [
+                {"action": "edit", "resource": "sample.txt", "effect": "deny"}]}}}), encoding="utf-8")
+            output = cli(project, "preview", *args)
+            assert re.search(r"Изменить строку в файле\s+запрещено\s+запрещено", output)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--binary", type=Path, required=True)
+    main(parser.parse_args().binary.resolve(strict=True))

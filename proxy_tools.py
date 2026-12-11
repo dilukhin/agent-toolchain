@@ -1,6 +1,7 @@
 "Managed, stdlib-only launchers and per-process HTTP-to-SOCKS5 bridge."
 from __future__ import annotations
 
+from contextlib import contextmanager
 import argparse
 import ipaddress
 import json
@@ -457,6 +458,16 @@ def _launch_with_proxy(command: str, argv: list[str], env: dict[str, str], guard
             file=sys.stderr,
         )
 
+    if command == "opencode" and argv not in (["--version"], ["-v"], ["--help"], ["-h"]):
+        from project_profile_launch import for_launch
+        try:
+            selected = for_launch(env, argv, version, verified=guarded or verified)
+            if selected is not env:
+                child_args, interactive = _guarded_args(argv, version)
+                env = selected
+        except (OSError, ValueError) as exc:
+            print(f"Профиль OpenCode: {exc}", file=sys.stderr)
+            return 78
     _show_routerai_status()
     child = subprocess.Popen([*executable, *child_args], cwd=os.getcwd(), env=env)
     exit_code = child.wait()
@@ -467,6 +478,26 @@ def _launch_with_proxy(command: str, argv: list[str], env: dict[str, str], guard
             file=sys.stderr,
         )
     return exit_code
+
+
+def _bridge_environment(bridge):
+    env = os.environ.copy()
+    proxy = f"http://{bridge.address[0]}:{bridge.address[1]}"
+    socks_host, socks_port = socks_address()
+    env.update({"HTTP_PROXY": proxy, "HTTPS_PROXY": proxy, "ALL_PROXY": f"socks5://{socks_host}:{socks_port}", "NO_PROXY": "localhost,127.0.0.1,::1"})
+    env.update({"http_proxy": proxy, "https_proxy": proxy, "all_proxy": env["ALL_PROXY"], "no_proxy": env["NO_PROXY"]})
+    return env
+
+
+@contextmanager
+def project_probe_environment():
+    socks5_preflight(*socks_address())
+    bridge = HttpSocksBridge()
+    bridge.start()
+    try:
+        yield _bridge_environment(bridge)
+    finally:
+        bridge.close()
 
 
 def launch(command: str, argv: list[str], *, guarded: bool = False, legacy_origin: Path | None = None) -> int:
@@ -490,11 +521,7 @@ def launch(command: str, argv: list[str], *, guarded: bool = False, legacy_origi
         print(f"proxy bridge could not start: {exc}", file=sys.stderr)
         return 78
     bridge.start()
-    env = os.environ.copy()
-    proxy = f"http://{bridge.address[0]}:{bridge.address[1]}"
-    socks_host, socks_port = socks_address()
-    env.update({"HTTP_PROXY": proxy, "HTTPS_PROXY": proxy, "ALL_PROXY": f"socks5://{socks_host}:{socks_port}", "NO_PROXY": "localhost,127.0.0.1,::1"})
-    env.update({"http_proxy": proxy, "https_proxy": proxy, "all_proxy": env["ALL_PROXY"], "no_proxy": env["NO_PROXY"]})
+    env = _bridge_environment(bridge)
     try:
         return _launch_with_proxy(command, argv, env, guarded, inventory, legacy_origin)
     finally:

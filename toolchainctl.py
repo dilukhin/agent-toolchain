@@ -22,6 +22,7 @@ from pathlib import Path, PurePosixPath
 
 import setup_core
 import setup_workspace_trust
+import setup_project_profile
 import setup_opencode_permissions_pilot_metrics as p0_metrics
 import setup_opencode_permissions_pilot_control as p0_control
 import setup_opencode_permissions_pilot_enable as p0_enable
@@ -101,6 +102,9 @@ _CORE_REQUIRED_FILES = (
     "core_identity.py",
     "toolchain_state.py",
     "setup_workspace_trust.py",
+    "project_profile_launch.py",
+    "setup_project_profile.py",
+    "setup_project_preview.py",
     "setup_opencode_permissions_pilot_metrics.py",
     "setup_opencode_permissions_pilot.py",
     "setup_opencode_permissions_pilot_impl.py",
@@ -501,6 +505,7 @@ def build_parser() -> argparse.ArgumentParser:
     setup_yc_owner_component.add_cli_parser(sub)
     setup_agent_inventory.add_cli_parser(sub)
     setup_workspace_trust.add_cli_parser(sub)
+    setup_project_profile.add_parser(sub)
     p0 = sub.add_parser("p0", help="explicit OpenCode Permissions P0 pilot controls")
     p0_sub = p0.add_subparsers(dest="p0_command", required=True)
     enabled = p0_sub.add_parser("enable", help="opt in to P0 for one Git workspace")
@@ -1401,6 +1406,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.agents_command == "adopt-model":
             return _run_agent_adopt_model(args)
         return setup_agent_inventory.run_cli(args, config_dir=_default_paths()["config"])
+    if args.command == "project-profile":
+        return setup_project_profile.run(args)
     if args.command == "workspace-trust":
         return setup_workspace_trust.run_cli(args)
     if args.command == "p0":
