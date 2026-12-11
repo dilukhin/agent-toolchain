@@ -52,7 +52,11 @@ def main(binary):
         env.update(PATH=str(exe.parent) + os.pathsep + env["PATH"], PYTHONUTF8="1",
                    AGENT_TOOLCHAIN_SOCKS_HOST="127.0.0.1", AGENT_TOOLCHAIN_SOCKS_PORT=str(socks.server_address[1]))
         with patch.dict(os.environ, env, clear=True):
-            assert bootstrap_core.main() == 0
+            # Exercise the installed payload and public command even when the
+            # hosted runner is elevated. Ordinary-user ACLs have a separate CI.
+            core = root / "installed" / "core"
+            bootstrap_core._copy_payload(ROOT, core, bootstrap_core.source_fingerprint(ROOT))
+            bootstrap_core._publish_entrypoint(core)
             raw = json.loads((ROOT / "config_data.json").read_bytes())["managed_environment"]["tools"]["proxy-tools"]
             spec, error = parse_tool_spec("proxy-tools", raw)
             assert not error
@@ -89,7 +93,8 @@ def main(binary):
                 assert "включён" in cli(project, "enable", *args, "--accept", token)
                 assert (receipt.read_bytes(), receipt.stat().st_mtime_ns) == stamp
                 assert "выключен" in cli(sibling, "status")
-                proc = subprocess.run([sys.executable, str(release / ("opencode.py" if stage == "clean" else "opencode-proxied.py")), "run",
+                launcher = release / ("opencode.py" if stage == "clean" else "opencode-proxied.py")
+                proc = subprocess.run([sys.executable, str(launcher), "run",
                                        "--model", "fixture/fixture", "Exercise the project fixture"],
                                       cwd=project, capture_output=True, encoding="utf-8", errors="replace",
                                       timeout=120, stdin=subprocess.DEVNULL)
