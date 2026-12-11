@@ -97,6 +97,14 @@ def _review(root, filename, record):
     return result, token
 
 
+def _confirmed(rows, stamp, result):
+    # A source-free status probe cannot use a real tool's grant. On both clean
+    # and old installations, this distinguishes a running hook from native allow.
+    return (stamp == result["layers"] and rows["protected"] == rows["destructive"] == "deny"
+            and rows["git_status"] in {"deny", "ask"}
+            and all(rows[k] != "allow" for k in ("outside", "compound")))
+
+
 def run(args):
     try:
         root = args.workspace.resolve(strict=True)
@@ -147,14 +155,12 @@ def run(args):
             # Publish only after a successful native trial, then read the
             # effective configuration through the same receipt as the launcher.
             rows, stamp = preview.inspect(root, filename, package, installed=True)
-            def confirmed(rows, stamp):
-                return (stamp == result["layers"] and rows["protected"] == rows["destructive"] == "deny"
-                        and all(rows[k] != "allow" for k in ("outside", "compound")))
-            if not confirmed(rows, stamp):
+            if not _confirmed(rows, stamp, result):
                 raise ValueError("Работающий OpenCode не подтвердил профиль")
             _atomic_create(path, profile.encoded(record))
             try:
-                if not confirmed(*preview.inspect(root, filename, package, installed=True, through_receipt=True)):
+                effective, layers = preview.inspect(root, filename, package, installed=True, through_receipt=True)
+                if not _confirmed(effective, layers, result):
                     raise ValueError("Проверка после включения не пройдена")
             except Exception:
                 _withdraw(path, profile.encoded(record))

@@ -1,5 +1,6 @@
 """Exercise the public project-profile command and guarded launcher in a disposable HOME."""
 import argparse
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -35,8 +36,9 @@ def cli(project, *args, expected=0):
 
 def main(binary):
     with tempfile.TemporaryDirectory() as temp, local_model() as provider, socketserver.ThreadingTCPServer(
-            ("127.0.0.1", 0), _SocksProbe) as socks:
+            ("127.0.0.1", 0), _SocksProbe) as socks, ExitStack() as cleanup:
         threading.Thread(target=socks.serve_forever, daemon=True).start()
+        cleanup.callback(socks.shutdown)
         root = Path(temp).resolve()
         home = root / "home"
         env = isolated_env(home)
@@ -94,7 +96,6 @@ def main(binary):
                 {"action": "edit", "resource": "sample.txt", "effect": "deny"}]}}}), encoding="utf-8")
             output = cli(project, "preview", *args)
             assert re.search(r"Изменить строку в файле\s+запрещено\s+запрещено", output)
-        socks.shutdown()
 
 
 if __name__ == "__main__":

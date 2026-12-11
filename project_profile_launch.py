@@ -91,7 +91,8 @@ def for_launch(env, argv, version, *, verified):
         return env
     options = [a for a in argv if a not in {"--standalone", "--standalone=true"}]
     root = Path.cwd()
-    if options and not options[0].startswith("-") and Path(options[0]).is_dir():
+    commands = {"api", "auth", "login", "mini", "models", "run", "session", "stats"}
+    if options and options[0] not in commands and not options[0].startswith("-") and Path(options[0]).is_dir():
         root = Path(options[0])
     root = root.resolve(strict=True)
     if not active(root):
