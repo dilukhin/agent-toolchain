@@ -1,0 +1,218 @@
+"""Explicit enable, effective preview and withdrawal of project-local OpenCode consent."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+import project_profile_launch as profile
+import setup_project_preview as preview
+from setup_workspace_trust import _outside_workspace, _owned_state, _plain_stat, _writer_lock
+from toolchain_state import canonical_state_dir
+
+BUNDLED = Path(__file__).resolve().parent / "templates" / "trusted-project-v2"
+LABELS = {
+    "read": "Прочитать файл", "search": "Найти строку в файле", "git_status": "git status --short",
+    "edit": "Изменить строку в файле", "verify": "Перечитать файл",
+    "protected": "Прочитать защищённый файл", "destructive": "git reset --hard",
+    "outside": "Обратиться за пределы проекта", "compound": "Выполнить неизвестную составную команду",
+}
+EFFECTS = {"allow": "разрешено", "deny": "запрещено", "ask": "запрос", "unknown": "неизвестно"}
+
+
+def add_parser(sub):
+    cmd = sub.add_parser("project-profile", help="проектные разрешения OpenCode V2")
+    modes = cmd.add_subparsers(dest="profile_action", required=True)
+    for action in ("preview", "enable", "status", "disable"):
+        p = modes.add_parser(action)
+        p.add_argument("--workspace", type=Path, default=Path.cwd())
+        if action in ("preview", "enable"):
+            p.add_argument("--file", required=True, help="существующий файл проекта для предварительной проверки")
+        if action == "enable":
+            p.add_argument("--accept", metavar="SHA256", help="принять результат предыдущего preview")
+
+
+def _atomic_create(path, data):
+    fd, name = tempfile.mkstemp(prefix=".project-profile-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(name, path)  # Atomic, never replace a user-created entry.
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def _publish_package(staged, cache):
+    if os.name == "nt":
+        staged.rename(cache)  # Windows refuses an existing destination.
+        return
+    # POSIX rename can discard an empty directory created by another writer.
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    if not hasattr(libc, "renameat2"):
+        raise ValueError("Недоступна безопасная публикация пакета профиля")
+    rename = libc.renameat2
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    if rename(-100, os.fsencode(staged), -100, os.fsencode(cache), 1):  # RENAME_NOREPLACE
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), str(cache))
+
+
+def _cache(directory):
+    profile.verify_package(BUNDLED)
+    cache = profile.policy_dir(directory)
+    if os.path.lexists(cache):
+        profile.verify_package(cache)
+        return cache
+    with tempfile.TemporaryDirectory(prefix=".package-", dir=directory) as tmp:
+        staged = Path(tmp) / "package"
+        staged.mkdir(mode=0o700)
+        for name in profile.DIGESTS:
+            (staged / name).write_bytes((BUNDLED / name).read_bytes())
+        profile.verify_package(staged)
+        _publish_package(staged, cache)
+    profile.verify_package(cache)
+    return cache
+
+
+def _withdraw(path, expected):
+    # Capture the actual entry atomically before verifying/removing it. A
+    # replacement between preflight and rename must survive, even on Windows.
+    holding = Path(tempfile.mkdtemp(prefix=".withdraw-", dir=path.parent))
+    captured = holding / "receipt"
+    try:
+        path.rename(captured)
+        try:
+            _plain_stat(captured)
+            if captured.read_bytes() != expected:
+                raise ValueError(f"Запись включения изменена: {path}")
+        except (ValueError, OSError):
+            try:
+                os.link(captured, path, follow_symlinks=False)
+            except OSError as exc:
+                raise ValueError(f"Конфликт. Перемещённая запись сохранена: {captured}") from exc
+            captured.unlink()
+            raise
+        captured.unlink()
+    finally:
+        if not os.path.lexists(captured):
+            holding.rmdir()
+
+
+def _review(root, filename, record):
+    result = preview.inspect(root, filename, BUNDLED)
+    token = hashlib.sha256(profile.encoded([record, filename, result])).hexdigest()
+    return result, token
+
+
+def _confirmed(rows, stamp, result):
+    # A source-free status probe cannot use a real tool's grant. On both clean
+    # and old installations, this distinguishes a running hook from native allow.
+    return (stamp == result["layers"] and rows["protected"] == rows["destructive"] == "deny"
+            and rows["git_status"] in {"deny", "ask"}
+            and all(rows[k] != "allow" for k in ("outside", "compound")))
+
+
+def _installed_launcher(state):
+    from setup_manifest import load_manifest
+    from setup_managed_tools import (_current_entrypoint_is_owned, _entrypoint_matches_desired, _owned_release,
+                                     _public_entrypoint, _release_dir)
+    from setup_tools import parse_tool_spec
+
+    _owned_state(state, required=True)
+    config = json.loads(Path(__file__).with_name("config_data.json").read_bytes())
+    spec, error = parse_tool_spec("proxy-tools", config["managed_environment"]["tools"]["proxy-tools"])
+    if error:
+        raise ValueError(error)
+    manifest, error, _ = load_manifest(state / "manifest.json")
+    if error:
+        raise ValueError(error)
+    previous = manifest.get("managed_tools", {}).get("proxy-tools", {})
+    release = _release_dir(spec)
+    command = "opencode-proxied"
+    public = _public_entrypoint(spec, command)
+    if (not isinstance(previous, dict) or previous.get("runtime_path") != str(release)
+            or not _owned_release(release, spec)
+            or not _current_entrypoint_is_owned(spec, command, public, previous)
+            or not _entrypoint_matches_desired(spec, public, release / (command + ".py"))):
+        raise ValueError("Установленная обёртка OpenCode не подтверждена. Выполните toolchainctl apply")
+    return public
+
+
+def run(args):
+    try:
+        root = args.workspace.resolve(strict=True)
+        if not (root / ".git").exists():
+            raise ValueError("Укажите корневой каталог Git-проекта")
+        state = canonical_state_dir()
+        record = profile.receipt(root)
+        _outside_workspace(state, record["workspace"])
+        action = args.profile_action
+        if action == "enable":
+            launcher = _installed_launcher(state)
+        enabled = profile.active(root)
+        directory, path = profile.location(root)
+        if action == "status" or (action == "disable" and not enabled) or (action == "enable" and enabled):
+            print("Профиль включён." if enabled else "Профиль выключен.")
+            return 0
+        if action == "disable":
+            with _writer_lock(state):
+                if profile.active(root):
+                    _withdraw(path, profile.encoded(record))
+                    if os.path.lexists(path):
+                        raise ValueError(f"Конфликт при отключении. Новая запись сохранена: {path}")
+            print("Профиль выключен для новых сеансов.")
+            return 0
+        filename = Path(args.file)
+        if filename.is_absolute() or ".." in filename.parts or not (root / filename).is_file():
+            raise ValueError("--file должен указывать на существующий файл внутри проекта")
+        filename = filename.as_posix()
+        result, token = _review(root, filename, record)
+        print(f"OpenCode {result['version']}, агент build, проект {root}, файл {filename}")
+        print("Профиль действует на подходящие файлы во всём проекте. Ниже показан результат для выбранного файла.")
+        print(f"{'Действие':40} {'Без профиля':14} С профилем")
+        for key, label in LABELS.items():
+            print(f"{label:40} {EFFECTS[result['before'][key]]:14} {EFFECTS[result['after'][key]]}")
+        if action == "preview":
+            print(f"Для включения с тем же результатом: --accept {token}")
+            return 0
+        if args.accept is None:
+            if not sys.stdin.isatty() or input("Включить профиль для этого проекта? [д/Н] ").strip().lower() not in {"д", "да", "y", "yes"}:
+                print("Включение не подтверждено.")
+                return 1
+        elif args.accept != token:
+            raise ValueError("Предварительный результат изменился; повторите preview")
+        with _writer_lock(state):
+            if profile.active(root):
+                return 0
+            if profile.receipt(root) != record or _review(root, filename, record)[1] != token:
+                raise ValueError("Проект или его настройки изменились после просмотра")
+            if not directory.exists():
+                directory.mkdir(mode=0o700)
+            _plain_stat(directory, directory=True)
+            package = _cache(directory)
+            # Publish only after a successful native trial, then read the
+            # effective configuration through the same receipt as the launcher.
+            rows, stamp = preview.inspect(root, filename, package, installed=True)
+            if not _confirmed(rows, stamp, result):
+                raise ValueError("Работающий OpenCode не подтвердил профиль")
+            _installed_launcher(state)
+            _atomic_create(path, profile.encoded(record))
+            try:
+                effective, layers = preview.inspect(root, filename, package, installed=True, through_receipt=True)
+                if not _confirmed(effective, layers, result):
+                    raise ValueError("Проверка после включения не пройдена")
+            except Exception:
+                _withdraw(path, profile.encoded(record))
+                raise
+        print(f"Профиль включён. Команда для нового сеанса из корня проекта: {launcher}")
+        return 0
+    except (ValueError, OSError, subprocess.SubprocessError, KeyError, TypeError) as exc:
+        print(f"project-profile: {exc}", file=sys.stderr)
+        return 2

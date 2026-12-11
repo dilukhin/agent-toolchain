@@ -1,0 +1,9 @@
+{
+  "name": "agent-toolchain-trusted-project-v2",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./profile.js",
+    "./server": "./profile.js"
+  }
+}

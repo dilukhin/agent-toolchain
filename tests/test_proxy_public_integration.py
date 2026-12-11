@@ -88,7 +88,8 @@ class PublicProxyIntegrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="agent-toolchain-builtin-newlines-") as td:
             root = Path(td)
             files = ("proxy_tools.py", "setup_inventory.py", "setup_external_updates.py", "setup_lib.py",
-                     "core_identity.py", "opencode_legacy.py", "opencode_winlock.py")
+                     "core_identity.py", "opencode_legacy.py", "opencode_winlock.py", "project_profile_launch.py",
+                     "toolchain_state.py", "setup_workspace_trust.py", "workspace_trust_contract.py", "setup_manifest.py")
             for name in files:
                 (root / name).write_bytes((f"# {name}\nprint('ok')\n").encode("utf-8"))
             spec = ToolSpec(
