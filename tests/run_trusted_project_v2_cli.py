@@ -21,6 +21,7 @@ sys.path.insert(0, str(ROOT))
 import bootstrap_core
 from project_profile_launch import location
 from setup_lib import public_bin_dir
+from setup_project_profile import _publish_package
 from test_proxy_public_integration import _SocksProbe
 
 
@@ -63,6 +64,17 @@ def main(binary):
         threading.Thread(target=socks.serve_forever, daemon=True).start()
         cleanup.callback(socks.shutdown)
         root = Path(temp).resolve()
+        staged, occupied = root / "staging", root / "existing"
+        staged.mkdir()
+        occupied.mkdir()
+        identity = occupied.stat().st_ino
+        try:
+            _publish_package(staged, occupied)
+        except FileExistsError:
+            pass
+        else:
+            raise AssertionError("Package publication replaced an existing directory")
+        assert occupied.stat().st_ino == identity and staged.is_dir()
         home = root / "home"
         env = isolated_env(home)
         exe = home / ".opencode" / "bin" / binary.name

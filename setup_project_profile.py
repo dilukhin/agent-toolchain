@@ -48,6 +48,22 @@ def _atomic_create(path, data):
         Path(name).unlink(missing_ok=True)
 
 
+def _publish_package(staged, cache):
+    if os.name == "nt":
+        staged.rename(cache)  # Windows refuses an existing destination.
+        return
+    # POSIX rename can discard an empty directory created by another writer.
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    if not hasattr(libc, "renameat2"):
+        raise ValueError("Недоступна безопасная публикация пакета профиля")
+    rename = libc.renameat2
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    if rename(-100, os.fsencode(staged), -100, os.fsencode(cache), 1):  # RENAME_NOREPLACE
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), str(cache))
+
+
 def _cache(directory):
     profile.verify_package(BUNDLED)
     cache = profile.policy_dir(directory)
@@ -60,10 +76,7 @@ def _cache(directory):
         for name in profile.DIGESTS:
             (staged / name).write_bytes((BUNDLED / name).read_bytes())
         profile.verify_package(staged)
-        if os.path.lexists(cache):
-            profile.verify_package(cache)
-        else:
-            staged.rename(cache)
+        _publish_package(staged, cache)
     profile.verify_package(cache)
     return cache
 
@@ -152,6 +165,8 @@ def run(args):
             with _writer_lock(state):
                 if profile.active(root):
                     _withdraw(path, profile.encoded(record))
+                    if os.path.lexists(path):
+                        raise ValueError(f"Конфликт при отключении. Новая запись сохранена: {path}")
             print("Профиль выключен для новых сеансов.")
             return 0
         filename = Path(args.file)
@@ -160,6 +175,7 @@ def run(args):
         filename = filename.as_posix()
         result, token = _review(root, filename, record)
         print(f"OpenCode {result['version']}, агент build, проект {root}, файл {filename}")
+        print("Профиль действует на подходящие файлы во всём проекте. Ниже показан результат для выбранного файла.")
         print(f"{'Действие':40} {'Без профиля':14} С профилем")
         for key, label in LABELS.items():
             print(f"{label:40} {EFFECTS[result['before'][key]]:14} {EFFECTS[result['after'][key]]}")
