@@ -13,19 +13,23 @@ import tempfile
 import threading
 from unittest.mock import patch
 
-from run_opencode_v2_permissions import isolated_env, LEGACY
-from opencode_v2_fixture_task import local_model
+from run_opencode_v2_permissions import isolated_env, LEGACY, private_server, wait_for_agent
+from opencode_v2_fixture_task import local_model, run_task
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+import bootstrap_core
 from project_profile_launch import location
+from setup_lib import Reporter
+from setup_managed_tools import _install_builtin
+from setup_tools import parse_tool_spec
 from setup_manifest import empty_manifest, save_manifest
 from test_proxy_public_integration import _SocksProbe
 from toolchain_state import canonical_state_dir
 
 
 def cli(project, *args, expected=0):
-    result = subprocess.run([sys.executable, str(ROOT / "toolchainctl.py"), "project-profile", *args],
+    result = subprocess.run([str(bootstrap_core._entrypoint_path()), "project-profile", *args],
                             cwd=project, stdin=subprocess.DEVNULL, capture_output=True,
                             encoding="utf-8", timeout=240)
     print(result.stdout, flush=True)
@@ -48,6 +52,12 @@ def main(binary):
         env.update(PATH=str(exe.parent) + os.pathsep + env["PATH"], PYTHONUTF8="1",
                    AGENT_TOOLCHAIN_SOCKS_HOST="127.0.0.1", AGENT_TOOLCHAIN_SOCKS_PORT=str(socks.server_address[1]))
         with patch.dict(os.environ, env, clear=True):
+            assert bootstrap_core.main() == 0
+            raw = json.loads((ROOT / "config_data.json").read_bytes())["managed_environment"]["tools"]["proxy-tools"]
+            spec, error = parse_tool_spec("proxy-tools", raw)
+            assert not error
+            release = _install_builtin(spec, Reporter())
+            assert release
             state = canonical_state_dir()
             state.mkdir(parents=True)
             save_manifest(state / "manifest.json", empty_manifest())
@@ -67,6 +77,10 @@ def main(binary):
                 config.write_bytes(contents)
                 sample = project / "sample.txt"
                 sample.write_bytes(b"sample\n")
+                with private_server(binary, project, env) as api:
+                    wait_for_agent(api, project, stage)
+                    run_task(api, project, stage)
+                sample.write_bytes(b"sample\n")
                 before = cli(project, "preview", *args)
                 token = re.search(r"--accept ([0-9a-f]{64})", before)[1]
                 assert not receipt.exists()
@@ -75,7 +89,7 @@ def main(binary):
                 assert "включён" in cli(project, "enable", *args, "--accept", token)
                 assert (receipt.read_bytes(), receipt.stat().st_mtime_ns) == stamp
                 assert "выключен" in cli(sibling, "status")
-                proc = subprocess.run([sys.executable, str(ROOT / "proxy_tools.py"), "opencode", "run",
+                proc = subprocess.run([sys.executable, str(release / ("opencode.py" if stage == "clean" else "opencode-proxied.py")), "run",
                                        "--model", "fixture/fixture", "Exercise the project fixture"],
                                       cwd=project, capture_output=True, encoding="utf-8", errors="replace",
                                       timeout=120, stdin=subprocess.DEVNULL)
@@ -91,6 +105,18 @@ def main(binary):
                 assert (project / "AGENTS.md").read_bytes() == b"User instructions\n"
                 assert not (project / "opencode.json").exists()
                 assert cli(project, "preview", *args) == before
+            # Seed a prior approval separately from the workload measurement.
+            with private_server(binary, project, env) as api:
+                wait_for_agent(api, project, "legacy")
+                session = api("/api/session", {"agent": "build", "location": {"directory": str(project)}})["data"]["id"]
+                route = f"/api/session/{session}/permission"
+                req = api(route, {"agent": "build", "action": "edit", "resources": ["sample.txt"],
+                                  "save": ["sample.txt"]})["data"]
+                assert req["effect"] == "ask"
+                api(f"{route}/{req['id']}/reply", {"decision": "always"})
+            assert re.search(r"Изменить строку в файле\s+разрешено\s+разрешено", cli(project, "preview", *args))
+            cli(project, "enable", *args, "--accept", token, expected=2)
+            assert not receipt.exists()
             local = project / "opencode.json"
             local.write_text(json.dumps({"agents": {"build": {"permissions": [
                 {"action": "edit", "resource": "sample.txt", "effect": "deny"}]}}}), encoding="utf-8")
