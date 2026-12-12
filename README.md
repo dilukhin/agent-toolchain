@@ -59,6 +59,7 @@ toolchainctl update --apply
 
 ```text
 toolchainctl --version       показать версию и build identity запущенного core
+toolchainctl profile check --profile generic  проверить состав профиля без применения
 toolchainctl check           read-only диагностика target state
 toolchainctl apply           привести управляемое состояние к target state
 toolchainctl diff opencode-config  показать read-only managed-target diff OpenCode config с редактированием чувствительных значений
@@ -72,7 +73,9 @@ toolchainctl update          обновить установленный упр�
 toolchainctl update --apply  обновить core и затем применить новый target state
 ```
 
-`--version` использует semantic version управляющего core `0.3.7` и идентичность именно запущенного установленного payload. Для production core с доказанным `source_ref` формат — `toolchainctl 0.3.7.<8hex>`, где `<8hex>` — первые восемь символов полного source SHA из managed-core marker. Локально опубликованный core без доказанного Git SHA явно помечается четвёртой частью `local-<fingerprint8>` (либо `dev` без marker), поэтому версия не подменяется текущим checkout или удалённым `main`.
+В 0.3.8 можно [проверить профиль установки](docs/configuration_profiles_ru.md) без записи и сети. Выбор в `profile check` действует только для просмотра. Обычные `check`, `apply` и `update --apply` пока используют прежний набор настроек.
+
+`--version` использует semantic version управляющего core `0.3.8` и идентичность именно запущенного установленного payload. Для production core с доказанным `source_ref` формат — `toolchainctl 0.3.8.<8hex>`, где `<8hex>` — первые восемь символов полного source SHA из managed-core marker. Локально опубликованный core без доказанного Git SHA явно помечается четвёртой частью `local-<fingerprint8>` (либо `dev` без marker), поэтому версия не подменяется текущим checkout или удалённым `main`.
 
 Обычные `check`/`apply`/`updates`/`update` и ранние ошибки оставляют identity один раз в stderr. Для `opencode-proxied` и `codex-proxied` собственная версия доступна через `--wrapper-version`, структурированные метаданные — через `--health-json`; `--version` по-прежнему передаётся дочернему CLI. [Контракт диагностической identity и provenance](docs/diagnostic_identity_ru.md).
 

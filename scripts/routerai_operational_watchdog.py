@@ -211,7 +211,7 @@ def issue_body(evaluation: dict[str, Any]) -> str:
     if latest:
         lines.append(
             f"- Последний запуск `{latest.get('id')}`, попытка `{latest.get('attempt')}`, "
-            f"result `{latest.get('conclusion')}`, SHA `{latest.get('head_sha')}`."
+            f"результат `{latest.get('conclusion')}`, SHA `{latest.get('head_sha')}`."
         )
     else:
         lines.append("- Завершённый цикл по текущему контракту не найден.")
@@ -250,7 +250,7 @@ def reconcile(evaluation: dict[str, Any], raw_issues: Any) -> dict[str, Any]:
     if evaluation.get("healthy") is True:
         if issue is not None and str(issue.get("state") or "").lower() == "open":
             return {"action": "close", "number": issue.get("number")}
-        return {"action": "noop"}
+        return {"action": "noop", "number": issue["number"]} if issue is not None else {"action": "noop"}
 
     desired_body = issue_body(evaluation)
     if issue is None:

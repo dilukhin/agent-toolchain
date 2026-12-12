@@ -39,6 +39,26 @@ class RouterAiWorkflowContractTests(unittest.TestCase):
         self.assertIn('cmp "$status_out" "$RUNNER_TEMP/routerai-status-readback.json"', text)
         self.assertLess(text.index("Publish managed status branch"), text.index("Update RouterAI PR summary"))
 
+    def test_delayed_pr_view_never_repeats_creation_or_accepts_another_sha(self) -> None:
+        text = CATALOG.read_text(encoding="utf-8")
+        step = text.split("        id: pr\n")[1].split("        id: validation")[0]
+        before, retry = step.split("for delay in 0 2 5 10 20")
+        self.assertIn("gh pr create", before)
+        self.assertNotIn("gh pr create", retry)
+        self.assertIn("gh pr view", retry)
+        self.assertIn('if [[ "$verified" != "$candidate_sha" ]]', retry)
+        self.assertLess(retry.index("exit 4"), retry.index("number=$number"))
+
+    def test_delayed_issue_visibility_retries_only_reads(self) -> None:
+        text = WATCHDOG.read_text(encoding="utf-8")
+        write, verify = text.split("      - name: Verify issue reconciliation by read-back")
+        self.assertEqual(write.count('gh api --method "$method"'), 1)
+        self.assertIn('for delay in 0 2 5 10 20', verify)
+        self.assertEqual(verify.count('gh api'), 1)
+        self.assertIn('gh api --method GET', verify)
+        self.assertIn('"$actual" == "$expected"', verify)
+        self.assertIn('exit 3', verify)
+
     def test_watchdog_is_independent_and_narrowly_privileged(self) -> None:
         text = WATCHDOG.read_text(encoding="utf-8")
         self.assertIn("workflow_run:", text)
