@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import shutil
@@ -247,6 +248,7 @@ def main(argv: list[str] | None = None) -> int:
         reporter.add("ownership manifest", STATE_CONFLICT, manifest_error)
         reporter.render()
         return 2
+    initial_manifest = copy.deepcopy(manifest)
     if manifest_migration_pending:
         if args.check:
             reporter.add(
@@ -535,6 +537,12 @@ def main(argv: list[str] | None = None) -> int:
         existed_before = manifest_path.exists()
         try:
             state_dir.mkdir(parents=True, exist_ok=True)
+            current, error, pending = load_manifest(manifest_path)
+            record = manifest["managed_files"].get("OpenCode config")
+            if error or current != initial_manifest or pending != manifest_migration_pending:
+                raise OSError("manifest changed during apply")
+            if record != previous_config and record["sha256"] != sha256_bytes(config_path.read_bytes()):
+                raise OSError("OpenCode config changed before manifest publication")
             save_manifest(manifest_path, manifest)
         except OSError as exc:
             reporter.add("ownership manifest", STATE_FAILED,

@@ -429,6 +429,13 @@ def _strip_jsonc_trailing_commas(text: str) -> tuple[str, bool]:
     return "".join(out), changed
 
 
+def unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return result
+
+
 def parse_jsonc_object(data: bytes) -> tuple[dict[str, Any] | None, str | None, bool]:
     try:
         text = data.decode("utf-8")
@@ -437,8 +444,8 @@ def parse_jsonc_object(data: bytes) -> tuple[dict[str, Any] | None, str | None, 
     without_comments, comments = _strip_jsonc_comments(text)
     normalized, trailing = _strip_jsonc_trailing_commas(without_comments)
     try:
-        value = json.loads(normalized)
-    except json.JSONDecodeError as exc:
+        value = json.loads(normalized, object_pairs_hook=unique_json_object)
+    except ValueError as exc:
         return None, f"JSONC parse failed: {exc}", comments or trailing
     if not isinstance(value, dict):
         return None, "top-level config is not an object", comments or trailing

@@ -60,12 +60,14 @@ toolchainctl --version       показать версию и build identity з�
 toolchainctl check           read-only диагностика target state
 toolchainctl apply           привести управляемое состояние к target state
 toolchainctl diff opencode-config  показать read-only managed-target diff OpenCode config с редактированием чувствительных значений
-toolchainctl agents inspect    показать read-only inventory источников определений OpenCode agents без вывода prompt/description/permission patterns\ntoolchainctl agents adopt-model <role> --expected-sha <sha256>  принять ownership только поля model существующего Markdown-agent\ntoolchainctl adopt opencode-config --expected-sha <sha256>  явно принять проверенный legacy-drift payload как базу semantic ownership
+toolchainctl agents inspect    показать read-only inventory источников определений OpenCode agents без вывода prompt/description/permission patterns
+toolchainctl agents adopt-model <role> --expected-sha <sha256>  принять ownership только поля model существующего Markdown-agent
+toolchainctl adopt opencode-config --expected-sha <sha256>  явно принять проверенный legacy-drift payload как базу semantic ownership
 toolchainctl update          обновить установленный управляющий core из актуального main
 toolchainctl update --apply  обновить core и затем применить новый target state
 ```
 
-`--version` использует semantic version управляющего core `0.2.0` и идентичность именно запущенного установленного payload. Для production core с доказанным `source_ref` формат — `toolchainctl 0.2.0.<8hex>`, где `<8hex>` — первые восемь символов полного source SHA из managed-core marker. Локально опубликованный core без доказанного Git SHA явно помечается четвёртой частью `local-<fingerprint8>` (либо `dev` без marker), поэтому версия не подменяется текущим checkout или удалённым `main`.
+`--version` использует semantic version управляющего core `0.3.1` и идентичность именно запущенного установленного payload. Для production core с доказанным `source_ref` формат — `toolchainctl 0.3.1.<8hex>`, где `<8hex>` — первые восемь символов полного source SHA из managed-core marker. Локально опубликованный core без доказанного Git SHA явно помечается четвёртой частью `local-<fingerprint8>` (либо `dev` без marker), поэтому версия не подменяется текущим checkout или удалённым `main`.
 
 Обычные `check`/`apply`/`updates`/`update` и ранние ошибки оставляют identity один раз в stderr. Для `opencode-proxied` и `codex-proxied` собственная версия доступна через `--wrapper-version`, структурированные метаданные — через `--health-json`; `--version` по-прежнему передаётся дочернему CLI. [Контракт диагностической identity и provenance](docs/diagnostic_identity_ru.md).
 
@@ -104,7 +106,11 @@ toolchainctl update --apply  обновить core и затем примени�
 
 `toolchainctl agents inspect [--project PATH] [--json]` также строго read-only и не обращается к сети: он перечисляет известные global/custom/project/inline/system-managed config layers и Markdown-agent sources, показывает только безопасные metadata (`model`, `mode`, наличие `description`/prompt/permission/tools`, path/hash) и отмечает коллизии имён. Содержимое prompt/description, permission patterns и inline config не выводятся; remote organizational config и фактический runtime merge остаются отдельными источниками evidence.
 
-При конфликте локально изменённого `OpenCode config` итоговая рекомендация указывает точный путь и предлагает `toolchainctl diff opencode-config`. Команда ничего не меняет: показывает записанный и текущий SHA-256, JSON-пути управляемых различий и unified diff текущего config с target, который был бы получен безопасным merge. Значения ключей, похожих на credentials/tokens/passwords/secrets, редактируются. Историческое содержимое предыдущего config намеренно не сохраняется, поэтому точный diff «с прошлого apply» по одному hash восстановить нельзя. Если managed-target semantic diff пуст, конфликт означает только drift ownership/hash; после проверки `toolchainctl apply --force` сначала создаст backup и примет совместимый config без изменения пользовательских полей.
+С версии 0.3.1 обычный `toolchainctl update --apply` сохраняет личный выбор основной модели и моделей `build` и `plan` в глобальном `opencode.jsonc`. Если удалить отдельное назначение `build` или `plan`, оно останется пустым. Фактический выбор зависит от OpenCode, проекта и сеанса. Для этих трёх полей совпадение с рекомендацией впоследствии не возвращает управление установщику. `--force` личный выбор не отменяет.
+
+При переходе с `semantic-paths-v1` установщик записывает исключения в `local_model_paths` формата `semantic-paths-v2` только при их наличии. Если других изменений нет, байты JSONC сохраняются. Для возврата к предыдущему ядру потребуется совместимая резервная копия состояния и конфигурации. Не удаляйте манифест.
+
+`toolchainctl diff opencode-config` показывает сохраняемые назначения и оставшиеся расхождения без записи. Удаление файла, всей секции `agent` или ранее управляемой основной модели, неверные типы, неоднозначный JSON и изменение управляемых разрешений требуют проверки. Для старого учёта целого файла по-прежнему требуется подтверждение расхождений по SHA-256.
 
 `toolchainctl workspace-trust add|update|remove|list` управляет явным постоянным доверием к точному рабочему каталогу для `build`, `test`, `static_check`, `git_read`. Например: `toolchainctl workspace-trust add /absolute/project --scope build --scope test`. `list` читает реестр без изменений; другие команды требуют уже подготовленное через `apply` состояние. Текущие разрешения OpenCode эта возможность не расширяет: подключение к политике проходит отдельную приёмку в `opencode_permissions`. [Команды, хранение и границы доверия](docs/workspace_trust_ru.md).
 

@@ -45,7 +45,8 @@ from setup_lib import (
 from setup_managed_tools import reconcile_tool_specs
 from setup_manifest import MANIFEST_SCHEMA, load_manifest, save_manifest
 from setup_migration import (
-    OPENCODE_SEMANTIC_MODE,
+    OPENCODE_SEMANTIC_MODES,
+    inspect_model_choices,
     adopt_legacy_opencode_config,
     inspect_managed_opencode_paths,
     preview_opencode_config_target,
@@ -645,7 +646,7 @@ def _run_diff(args: argparse.Namespace) -> int:
     record_mode = record.get("mode") if isinstance(record, dict) else None
     legacy_whole_file = (
         isinstance(record, dict)
-        and record_mode in {None, "merged-json", "merged-json-sibling-provider"}
+        and record_mode in (None, "merged-json", "merged-json-sibling-provider")
     )
     existing, parse_error, _features = parse_jsonc_object(current_data)
     if parse_error or existing is None:
@@ -659,8 +660,10 @@ def _run_diff(args: argparse.Namespace) -> int:
     print(f"current  sha256: {current_hash}")
     managed_drift: list[str] = []
     drift_error: str | None = None
-    if isinstance(record, dict) and record_mode == OPENCODE_SEMANTIC_MODE:
-        managed_drift, drift_error = inspect_managed_opencode_paths(existing, record)
+    if isinstance(record, dict) and record_mode in OPENCODE_SEMANTIC_MODES:
+        local, managed_drift, drift_error = inspect_model_choices(existing, record)
+        if local:
+            print("Личные настройки моделей сохраняются. " + ", ".join(sorted(local)))
         managed_paths = record.get("managed_paths")
         managed_count = len(managed_paths) if isinstance(managed_paths, dict) else 0
         print(f"ownership: semantic managed paths: {managed_count}")
@@ -670,6 +673,8 @@ def _run_diff(args: argparse.Namespace) -> int:
             print("ownership: изменены принадлежащие agent-toolchain JSON-пути:")
             for path in managed_drift:
                 print(f"  - {path}")
+        elif local and set(local).intersection(managed_paths):
+            print("Обычный toolchainctl apply сохранит личные настройки в учёте полей.")
         elif recorded_hash and recorded_hash != current_hash:
             print("ownership: whole-file hash differs, but managed semantic paths are intact; user fields outside ownership are allowed")
         else:
@@ -699,7 +704,7 @@ def _run_diff(args: argparse.Namespace) -> int:
         if legacy_whole_file and recorded_hash and recorded_hash != current_hash:
             print("вывод: legacy ownership drift блокирует автоматическую миграцию; --force не усыновляет неизвестные изменения")
             print(f"явное принятие проверенного текущего payload: toolchainctl adopt opencode-config --expected-sha {current_hash}")
-        elif record_mode == OPENCODE_SEMANTIC_MODE and managed_drift:
+        elif record_mode in OPENCODE_SEMANTIC_MODES and managed_drift:
             print("вывод: изменены уже принадлежащие semantic paths; требуется review перед явным repair")
         return 0
 
@@ -720,7 +725,7 @@ def _run_diff(args: argparse.Namespace) -> int:
     if legacy_whole_file and recorded_hash and recorded_hash != current_hash:
         print("после проверки: --force не усыновляет legacy drift")
         print(f"если текущий config проверен и должен стать базой semantic ownership: toolchainctl adopt opencode-config --expected-sha {current_hash}")
-    elif record_mode == OPENCODE_SEMANTIC_MODE and managed_drift:
+    elif record_mode in OPENCODE_SEMANTIC_MODES and managed_drift:
         print("после проверки: toolchainctl apply --force восстановит только уже доказанно принадлежащие semantic paths")
     else:
         print("после проверки: toolchainctl apply выполнит безопасный semantic merge управляемых полей")
@@ -1039,7 +1044,7 @@ def _reconcile_routerai_model_labels(state_dir: Path, *, check: bool) -> int:
         existing, parse_error, has_jsonc_features = parse_jsonc_object(current_data)
         if parse_error or existing is None:
             return 0
-        if previous.get("mode") == OPENCODE_SEMANTIC_MODE:
+        if previous.get("mode") in OPENCODE_SEMANTIC_MODES:
             managed_drift, drift_error = inspect_managed_opencode_paths(existing, previous)
             if drift_error:
                 reporter.add("RouterAI model labels", STATE_CONFLICT, f"cannot validate semantic ownership: {drift_error}")
@@ -1054,6 +1059,10 @@ def _reconcile_routerai_model_labels(state_dir: Path, *, check: bool) -> int:
                 )
                 reporter.render()
                 return 2
+        elif previous.get("mode") not in (None, "merged-json", "merged-json-sibling-provider"):
+            reporter.add("RouterAI model labels", STATE_CONFLICT, "unsupported OpenCode ownership mode")
+            reporter.render()
+            return 2
         elif previous.get("sha256") != sha256_bytes(current_data):
             return 0
         desired_config = json.loads((repo_root / "config_data.json").read_text(encoding="utf-8"))
@@ -1125,6 +1134,8 @@ def _reconcile_routerai_model_labels(state_dir: Path, *, check: bool) -> int:
     backup = backup_file(config_path, state_dir, "OpenCode config")
     updated = (json.dumps(existing, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     try:
+        if config_path.read_bytes() != current_data or load_manifest(manifest_path)[0] != manifest:
+            raise ValueError("config or manifest changed during label update")
         atomic_write(config_path, updated)
         previous = dict(previous)
         previous["sha256"] = sha256_bytes(updated)
