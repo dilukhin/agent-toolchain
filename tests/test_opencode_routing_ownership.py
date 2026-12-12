@@ -235,8 +235,8 @@ class OpenCodeRoutingOwnershipTests(unittest.TestCase):
             owner = manifest["managed_files"]["OpenCode config"]
             self.assertEqual(owner["mode"], OPENCODE_LOCAL_MODE)
             self.assertNotIn("/model", owner["managed_paths"])
-            self.assertIn("/small_model", owner["managed_paths"])
-            self.assertIn("/agent/general/model", owner["managed_paths"])
+            self.assertNotIn("/small_model", owner["managed_paths"])
+            self.assertNotIn("/agent/general/model", owner["managed_paths"])
             self.assertIn("/agent/explore/model", owner["managed_paths"])
             backups = list((state_dir / "backups").glob("*/OpenCode_config/opencode.jsonc"))
             self.assertEqual(len(backups), 1)
@@ -361,7 +361,7 @@ class OpenCodeRoutingOwnershipTests(unittest.TestCase):
             self.assertEqual(destination.read_bytes(), stable_config)
             self.assertEqual(manifest, stable_manifest)
 
-    def test_owned_small_model_drift_conflicts_without_force_and_force_repairs_only_owned_path(self) -> None:
+    def test_owned_autoupdate_drift_conflicts_without_force_and_force_repairs_only_owned_path(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             destination = root / "opencode.jsonc"
@@ -372,7 +372,7 @@ class OpenCodeRoutingOwnershipTests(unittest.TestCase):
             self._apply(destination, manifest, desired_config(), root / "state")
 
             user_edit = json.loads(destination.read_text(encoding="utf-8"))
-            user_edit["small_model"] = "routerai/qwen/qwen3.6-plus"
+            user_edit["autoupdate"] = False
             user_edit["user_note"] = "preserve"
             drifted = render(user_edit)
             destination.write_bytes(drifted)
@@ -387,7 +387,7 @@ class OpenCodeRoutingOwnershipTests(unittest.TestCase):
             changed, reporter = self._apply(destination, manifest, desired_config(), root / "state", force=True)
             self.assertTrue(changed, [row.detail for row in reporter.results])
             repaired = json.loads(destination.read_text(encoding="utf-8"))
-            self.assertEqual(repaired["small_model"], "openai/gpt-5.6-luna")
+            self.assertEqual(repaired["autoupdate"], "notify")
             self.assertEqual(repaired["user_note"], "preserve")
 
     def test_matching_preexisting_default_remains_personal(self) -> None:
@@ -421,8 +421,8 @@ class OpenCodeRoutingOwnershipTests(unittest.TestCase):
             owner = manifest["managed_files"]["OpenCode config"]
             self.assertEqual(owner["mode"], OPENCODE_LOCAL_MODE)
             self.assertNotIn("/model", owner["managed_paths"])
-            self.assertIn("/small_model", owner["managed_paths"])
-            self.assertIn("/agent/general/model", owner["managed_paths"])
+            self.assertNotIn("/small_model", owner["managed_paths"])
+            self.assertNotIn("/agent/general/model", owner["managed_paths"])
 
     def test_existing_unowned_nonrouting_fields_keep_preexisting_safe_merge_contract(self) -> None:
         with tempfile.TemporaryDirectory() as td:

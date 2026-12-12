@@ -25,7 +25,7 @@ AGENT_MODEL_MODE = "agent-frontmatter-model-v1"
 _MANAGED_FIELDS = "managed_fields"
 _MODEL_HASH_FIELD = "model"
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._:@/+\-]+$")
+_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._:@/+~-]+(?:#[A-Za-z0-9._-]+)?$")
 
 ADOPTABLE_MODEL_ROLES = (
     "luna",
@@ -82,7 +82,7 @@ def _parse_scalar(raw: str) -> str | None:
     value = raw.strip()
     if not value or value in {"|", ">"}:
         return None
-    if "#" in value:
+    if re.search(r"(?:^|\s)#", value):
         # Comments make exact preservation ambiguous; fail closed instead.
         return None
     if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
@@ -283,22 +283,21 @@ def reconcile_adopted_agent_models(
         if not isinstance(expected_hash, str) or _SHA256_RE.fullmatch(expected_hash) is None:
             reporter.add(str(component), STATE_CONFLICT, "managed model evidence is missing or invalid")
             continue
-        drift = _model_hash(current_model) != expected_hash
-        if drift and not force:
-            reporter.add(
-                str(component),
-                STATE_CONFLICT,
-                f"managed model was changed to {current_model}; review before explicit --force repair",
-            )
+        if record.get("local_model") is True:
+            reporter.add(str(component), STATE_OK, "Личная модель сохранена")
             continue
-        if current_model == desired_model and not drift:
+        if _model_hash(current_model) != expected_hash:
+            if not check:
+                record["local_model"] = True
+                changed = True
+            reporter.add(str(component), STATE_OUTDATED if check else STATE_CONFIGURED,
+                         "Сохранить личное назначение модели")
+            continue
+        if current_model == desired_model:
             reporter.add(str(component), STATE_OK, f"{destination}; model={desired_model}; other fields user-owned")
             continue
         if check:
-            if drift:
-                reporter.add(str(component), STATE_CONFLICT, f"--force would restore model={desired_model}; other fields preserved")
-            else:
-                reporter.add(str(component), STATE_OUTDATED, f"ordinary apply will update model {current_model} -> {desired_model}; other fields preserved")
+            reporter.add(str(component), STATE_OUTDATED, f"ordinary apply will update model {current_model} -> {desired_model}; other fields preserved")
             continue
         updated_data, patch_error = _replace_frontmatter_model(current_data, desired_model)
         if patch_error or updated_data is None:
@@ -324,6 +323,51 @@ def reconcile_adopted_agent_models(
     return changed
 
 
+def model_line(data: bytes) -> tuple[str | None, bytes]:
+    """Separate exactly one simple model line from a known managed template."""
+    lines = data.decode("utf-8").splitlines(keepends=True)
+    bounds = _frontmatter_bounds(lines)
+    if not bounds:
+        raise ValueError("Нет заголовка агента")
+    positions = [i for i in range(1, bounds[1]) if lines[i].startswith("model:")]
+    if not positions:
+        return None, data
+    value, error = inspect_frontmatter_model(data)
+    if error:
+        raise ValueError(error)
+    lines.pop(positions[0])
+    return value, "".join(lines).encode("utf-8")
+
+
+def template_model(source: bytes, choice: str | None) -> bytes:
+    if choice is None:
+        return model_line(source)[1]
+    result, error = _replace_frontmatter_model(source, choice)
+    if error or result is None:
+        raise ValueError(error or "Неверная модель")
+    return result
+
+
+def inspect_template_choice(source: bytes, current: bytes, record: dict) -> tuple[str | None, bool]:
+    """Prove that a local edit was limited to the model, including pre-upgrade files."""
+    if (not isinstance(record.get("sha256"), str) or not _SHA256_RE.fullmatch(record["sha256"])
+            or not isinstance(record.get("local_model", False), bool)):
+        raise ValueError("Повреждена запись о модели агента")
+    value, body = model_line(current)
+    if sha256_bytes(current) == record.get("sha256"):
+        return value, bool(record.get("local_model"))
+    if record.get("body_sha256") == sha256_bytes(body):
+        return value, True
+    if sha256_bytes(source) == record.get("sha256") and model_line(source)[1] == body:
+        return value, True
+    raise ValueError("Не удалось подтвердить, что изменена только модель агента")
+
+
+def template_record(path: Path, label: str, data: bytes, local: bool) -> dict:
+    return {"path": str(path), "sha256": sha256_bytes(data), "source": label,
+            "body_sha256": sha256_bytes(model_line(data)[1]), "local_model": local}
+
+
 def reconcile_managed_role_templates(
     *,
     repo_root: Path,
@@ -339,6 +383,8 @@ def reconcile_managed_role_templates(
     if agents_dir.exists() and agents_dir.is_symlink():
         reporter.add("OpenCode managed agents", STATE_CONFLICT, f"agents directory is a symlink: {agents_dir}")
         return False
+    policy = json.loads((repo_root / "config_data.json").read_text(
+        encoding="utf-8"))["config_defaults"]["markdown_models"]
     for role in MANAGED_ROLE_TEMPLATES:
         component = role_component(role)
         destination = agents_dir / f"{role}.md"
@@ -350,15 +396,38 @@ def reconcile_managed_role_templates(
         if destination.exists() and previous is None:
             reporter.add(component, STATE_CONFLICT, f"existing unowned agent definition is preserved: {destination}")
             continue
-        changed |= reconcile_file(
-            component=component,
-            destination=destination,
-            source_data=source.read_bytes(),
-            source_label=f"agent-toolchain:templates/agents/{role}.md",
-            manifest=manifest,
-            reporter=reporter,
-            check=check,
-            force=force,
-            state_dir=state_dir,
-        )
+        label = f"agent-toolchain:templates/agents/{role}.md"
+        try:
+            if destination.is_symlink() or (previous is not None and (
+                    not isinstance(previous, dict) or previous.get("path") != str(destination)
+                    or previous.get("source") != label or not destination.is_file())):
+                raise ValueError("Проверьте путь и запись о принадлежности агента")
+            template = source.read_bytes()
+            target = template_model(template, policy[role])
+            local = False
+            if previous is not None:
+                current = destination.read_bytes()
+                value, local = inspect_template_choice(template, current, previous)
+                if local:
+                    target = template_model(template, value)
+                if target == current:
+                    updated = template_record(destination, label, current, local)
+                    if updated != previous:
+                        if not check:
+                            manifest["managed_files"][component] = updated
+                            changed = True
+                        reporter.add(component, STATE_OUTDATED if check else STATE_CONFIGURED,
+                                     "Обновление учёта модели без изменения файла")
+                    else:
+                        reporter.add(component, STATE_OK, str(destination))
+                    continue
+                if sha256_bytes(current) != previous.get("sha256"):
+                    raise ValueError("Изменились и шаблон, и локальная модель. Сверьте файл агента")
+            if reconcile_file(component=component, destination=destination, source_data=target,
+                              source_label=label, manifest=manifest, reporter=reporter,
+                              check=check, force=False, state_dir=state_dir):
+                manifest["managed_files"][component] = template_record(destination, label, target, local)
+                changed = True
+        except (ValueError, OSError) as exc:
+            reporter.add(component, STATE_CONFLICT, str(exc))
     return changed

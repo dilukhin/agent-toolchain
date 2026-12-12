@@ -60,6 +60,8 @@ toolchainctl --version       показать версию и build identity з�
 toolchainctl check           read-only диагностика target state
 toolchainctl apply           привести управляемое состояние к target state
 toolchainctl diff opencode-config  показать read-only managed-target diff OpenCode config с редактированием чувствительных значений
+toolchainctl models            показать глобальные назначения и рекомендации без сети
+toolchainctl models set <роль> <выбор>  изменить одно назначение
 toolchainctl agents inspect    показать read-only inventory источников определений OpenCode agents без вывода prompt/description/permission patterns
 toolchainctl agents adopt-model <role> --expected-sha <sha256>  принять ownership только поля model существующего Markdown-agent
 toolchainctl adopt opencode-config --expected-sha <sha256>  явно принять проверенный legacy-drift payload как базу semantic ownership
@@ -67,7 +69,7 @@ toolchainctl update          обновить установленный упр�
 toolchainctl update --apply  обновить core и затем применить новый target state
 ```
 
-`--version` использует semantic version управляющего core `0.3.1` и идентичность именно запущенного установленного payload. Для production core с доказанным `source_ref` формат — `toolchainctl 0.3.1.<8hex>`, где `<8hex>` — первые восемь символов полного source SHA из managed-core marker. Локально опубликованный core без доказанного Git SHA явно помечается четвёртой частью `local-<fingerprint8>` (либо `dev` без marker), поэтому версия не подменяется текущим checkout или удалённым `main`.
+`--version` использует semantic version управляющего core `0.3.2` и идентичность именно запущенного установленного payload. Для production core с доказанным `source_ref` формат — `toolchainctl 0.3.2.<8hex>`, где `<8hex>` — первые восемь символов полного source SHA из managed-core marker. Локально опубликованный core без доказанного Git SHA явно помечается четвёртой частью `local-<fingerprint8>` (либо `dev` без marker), поэтому версия не подменяется текущим checkout или удалённым `main`.
 
 Обычные `check`/`apply`/`updates`/`update` и ранние ошибки оставляют identity один раз в stderr. Для `opencode-proxied` и `codex-proxied` собственная версия доступна через `--wrapper-version`, структурированные метаданные — через `--health-json`; `--version` по-прежнему передаётся дочернему CLI. [Контракт диагностической identity и provenance](docs/diagnostic_identity_ru.md).
 
@@ -106,9 +108,31 @@ toolchainctl update --apply  обновить core и затем примени�
 
 `toolchainctl agents inspect [--project PATH] [--json]` также строго read-only и не обращается к сети: он перечисляет известные global/custom/project/inline/system-managed config layers и Markdown-agent sources, показывает только безопасные metadata (`model`, `mode`, наличие `description`/prompt/permission/tools`, path/hash) и отмечает коллизии имён. Содержимое prompt/description, permission patterns и inline config не выводятся; remote organizational config и фактический runtime merge остаются отдельными источниками evidence.
 
-С версии 0.3.1 обычный `toolchainctl update --apply` сохраняет личный выбор основной модели и моделей `build` и `plan` в глобальном `opencode.jsonc`. Если удалить отдельное назначение `build` или `plan`, оно останется пустым. Фактический выбор зависит от OpenCode, проекта и сеанса. Для этих трёх полей совпадение с рекомендацией впоследствии не возвращает управление установщику. `--force` личный выбор не отменяет.
+### Выбор моделей OpenCode
 
-При переходе с `semantic-paths-v1` установщик записывает исключения в `local_model_paths` формата `semantic-paths-v2` только при их наличии. Если других изменений нет, байты JSONC сохраняются. Для возврата к предыдущему ядру потребуется совместимая резервная копия состояния и конфигурации. Не удаляйте манифест.
+В 0.3.2 `toolchainctl models` показывает модель, рекомендацию из установленного выпуска и способ выбора для каждой роли. Команда работает без сети. Значения относятся к глобальным файлам. Фактический выбор зависит также от проекта, внешних источников и сеанса.
+
+```text
+toolchainctl models
+toolchainctl models set default openai/gpt-6.2-sol
+toolchainctl models set plan openai/gpt-6.3-astra
+toolchainctl models set build inherit
+toolchainctl models set plan recommended
+```
+
+Идентификаторы в примере условны. Команда проверяет формат и не обращается к поставщику. Проверьте доступность и стоимость модели до назначения. Для ролей можно добавить вариант, например `#high`. Для `default` и `small_model` требуется явное значение без варианта либо `recommended`.
+
+- Конкретное значение закрепляет модель, даже если она сейчас совпадает с рекомендацией.
+- `inherit` снимает отдельное назначение роли. Выбор остаётся за OpenCode.
+- `recommended` сразу применяет рекомендацию установленного выпуска и разрешает дальнейшее обновление этой роли через `update --apply`.
+
+Выпуск 0.3.1 разрешил личные изменения основной модели, `build` и `plan`. В 0.3.2 это правило охватывает все поставляемые назначения. При прямой правке на диске установщик определяет изменение относительно предыдущей записи. Для закрепления уже совпадающей модели используйте `models set`. Смена модели не меняет права.
+
+Для глобальных настроек требуются проверенные записи об установке. При нескольких источниках одной роли, определении в `agents` V2 или необходимости переписать JSONC с комментариями команда сохраняет исходные данные и сообщает ограничение. Для диагностики есть `toolchainctl agents inspect`. В поставляемых файлах Markdown проверяется всё содержимое за исключением строки модели. Неоднозначные изменения требуют проверки. В пользовательских файлах с явно принятым полем `model` сохраняется ручная замена корректного значения. Эти файлы редактируются отдельно.
+
+Рекомендации разработчика задаются в `config_data.json` в разделе `config_defaults`. При подготовке глобального JSON и файлов Markdown установщик использует соответственно `agent_models` и `markdown_models`. Каталог RouterAI не задаёт назначения.
+
+Общий `--force` не отменяет личные настройки. При переходе с `semantic-paths-v1` установщик записывает исключения в `local_model_paths` формата `semantic-paths-v2` только при их наличии. Если других изменений нет, байты JSONC сохраняются. Для возврата к предыдущему ядру потребуется совместимая резервная копия состояния и конфигурации. Не удаляйте манифест.
 
 `toolchainctl diff opencode-config` показывает сохраняемые назначения и оставшиеся расхождения без записи. Удаление файла, всей секции `agent` или ранее управляемой основной модели, неверные типы, неоднозначный JSON и изменение управляемых разрешений требуют проверки. Для старого учёта целого файла по-прежнему требуется подтверждение расхождений по SHA-256.
 

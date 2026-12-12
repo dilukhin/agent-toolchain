@@ -7,6 +7,7 @@ import json
 import locale
 import os
 import re
+import tempfile
 import shutil
 import subprocess
 import sys
@@ -240,8 +241,14 @@ def save_manifest(path: Path, manifest: dict[str, Any]) -> None:
 def backup_file(path: Path, state_dir: Path, component: str) -> Path:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", component)
-    dest = state_dir / "backups" / stamp / safe / path.name
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    directory = state_dir / "backups" / stamp / safe
+    directory.mkdir(parents=True, exist_ok=True)
+    dest = directory / path.name
+    # Several model assignments may touch the same file within one second.
+    if dest.exists() or dest.is_symlink():
+        directory = Path(tempfile.mkdtemp(prefix=stamp + "-", dir=state_dir / "backups")) / safe
+        directory.mkdir()
+        dest = directory / path.name
     shutil.copy2(path, dest)
     return dest
 
