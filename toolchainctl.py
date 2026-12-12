@@ -61,6 +61,7 @@ import setup_yc_owner_component
 import setup_agent_inventory
 import setup_agent_roles
 import setup_models
+import setup_profiles
 import setup_model_catalog
 
 PRODUCT = "agent-toolchain"
@@ -90,6 +91,7 @@ _CORE_REQUIRED_FILES = (
     "setup_agent_inventory.py",
     "setup_agent_roles.py",
     "setup_models.py",
+    "setup_profiles.py",
     "setup_model_catalog.py",
     "setup_model_advice.py",
     "setup_external_updates.py",
@@ -496,6 +498,7 @@ def build_parser() -> argparse.ArgumentParser:
                 action="store_true",
                 help="install missing allowlisted Debian/Ubuntu prerequisites before apply",
             )
+    setup_profiles.add_parser(sub)
     updates = sub.add_parser("updates", help="read-only external CLI update advisories")
     update_sub = updates.add_subparsers(dest="updates_command", required=True)
     update_sub.add_parser("refresh", help="query providers and atomically refresh advisory cache")
@@ -1443,6 +1446,8 @@ def main(argv: list[str] | None = None) -> int:
     if arguments not in (["--version"], ["--help"], ["-h"]):
         print(_version_text(), file=sys.stderr)
     args = build_parser().parse_args(arguments)
+    if args.command == "profile":
+        return setup_profiles.run(args)
     if args.command == "models":
         try:
             state, status, _ = prepare_state(check=True)

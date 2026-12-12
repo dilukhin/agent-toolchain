@@ -58,6 +58,7 @@ REQUIRED_FILES = (
     "setup_agent_inventory.py",
     "setup_agent_roles.py",
     "setup_models.py",
+    "setup_profiles.py",
     "setup_model_catalog.py",
     "setup_model_advice.py",
     "setup_external_updates.py",
