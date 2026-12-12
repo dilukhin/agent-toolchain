@@ -90,6 +90,13 @@ class CatalogTests(unittest.TestCase):
                 mock.patch.object(subprocess, "run", side_effect=invoke):
             self.assertEqual(catalog._query(), {"openai/gpt-6.3-astra"})
 
+    def test_models_independent_of_cli_metadata(self):
+        with mock.patch.object(catalog, "refresh_models") as probe, \
+                mock.patch.object(toolchainctl, "refresh", side_effect=OSError), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(toolchainctl._updates_phase(mock.Mock(updates_command="refresh")), 0)
+        probe.assert_called_once_with(toolchainctl.setup_models.recommendations())
+
     def test_update_apply_requests_probe_only_after_bootstrap(self):
         with mock.patch.object(toolchainctl, "_owned_installed_core", return_value={"fingerprint": "a" * 64}), \
                 mock.patch.object(toolchainctl, "_resolve_update_sha", return_value="b" * 40), \

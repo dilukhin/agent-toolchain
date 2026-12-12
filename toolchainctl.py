@@ -527,6 +527,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _updates_phase(args: argparse.Namespace) -> int:
     if args.updates_command == "refresh":
+        setup_model_catalog.refresh_models(setup_models.recommendations())
         try:
             data = refresh()
         except Exception as exc:
@@ -534,8 +535,6 @@ def _updates_phase(args: argparse.Namespace) -> int:
             return 0
     else:
         data = load_cache()
-    if args.updates_command == "refresh":
-        setup_model_catalog.refresh_models(setup_models.recommendations())
     print(f"cache: {cache_path()}")
     inventories = common_external_cli_inventory()
     for name in ("opencode", "codex"):
