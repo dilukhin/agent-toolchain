@@ -175,7 +175,7 @@ update_policy=pinned-tested
 ref=<exact 40-hex commit>
 ```
 
-Parsing/validation ToolSpec не выполняет network I/O. Отдельная source-resolution phase ровно один раз за reconciliation-run разрешает каждый `follow-branch` в exact 40-hex SHA и передаёт downstream deployer immutable execution ToolSpec. Runtime и tool-owned skills используют один и тот же resolved SHA. Недоступный или неоднозначный branch resolution даёт conflict до mutation.
+Parsing/validation ToolSpec не выполняет network I/O. Отдельная source-resolution phase ровно один раз за reconciliation-run разрешает каждый `follow-branch` в exact 40-hex SHA и передаёт downstream deployer immutable execution ToolSpec. Runtime и tool-owned skills используют один и тот же resolved SHA. При недоступности источника запрос получает `failed`. Отсутствующая ветка, неоднозначный или некорректный ответ дают `modified/conflict`. Для `apply` оба случая блокируют изменение управляемых инструментов до записи. Для `check` проверки остальных инструментов, PATH и манифеста продолжаются, код возврата — 2. Инструмент без подтверждённого SHA и его навыки исключаются из этой проверки. Подменять SHA значением из кэша нельзя.
 
 Unsupported combinations fail closed.
 

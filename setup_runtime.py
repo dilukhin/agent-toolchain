@@ -329,10 +329,15 @@ def _tldr_actions(results) -> list[str]:
 
 
 def _format_tldr(results) -> str:
+    results = list(results)
     actions = _tldr_actions(results)
     if not actions:
         return "Итог: дополнительных действий не требуется."
-    lines = ["Итог: требуются действия:"]
+    incomplete = sys.argv[1:2] == ["check"] and any(
+        item.component.startswith("Источник ") and item.state in {STATE_FAILED, STATE_CONFLICT}
+        for item in results
+    )
+    lines = ["Итог: проверка неполная." if incomplete else "Итог: требуются действия:"]
     lines.extend(f"  - {action}" for action in actions)
     return "\n".join(lines)
 

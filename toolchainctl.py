@@ -52,8 +52,8 @@ from setup_migration import (
     preview_opencode_config_target,
 )
 from setup_path import reconcile_public_bin_path
-from setup_tool_skills import reconcile_pinned_tool_skills
-from setup_tools import parse_tool_specs, resolve_tool_specs
+from setup_tool_skills import reconcile_pinned_tool_skills, tool_skill_bindings
+from setup_tools import BranchUnavailable, parse_tool_specs, resolve_tool_sources
 from setup_external_updates import cache_path, last_success_note, load_cache, refresh
 from setup_inventory import common_external_cli_inventory
 import setup_yc_transitional_guard
@@ -950,11 +950,27 @@ def _managed_phase(state_dir: Path, *, check: bool, skip_install: bool, force: b
         reporter.add("ToolSpec registry", STATE_CONFLICT, "no managed production tools are declared")
         reporter.render()
         return 2
-    specs, error = resolve_tool_specs(specs)
-    if error:
-        reporter.add("ToolSpec source resolution", STATE_CONFLICT, error)
-        reporter.render()
-        return 2
+    declared = specs
+    specs, failures = resolve_tool_sources(declared, check=check)
+    for name, failure in failures.items():
+        branch = declared[name].tracking_branch
+        unavailable = isinstance(failure, BranchUnavailable)
+        consequence = ("Инструмент и связанные навыки не проверены." if check else
+                       "Установка управляемых инструментов остановлена.")
+        command = "check" if check else "apply"
+        retry = f" Повторите `toolchainctl {command}`." if unavailable else ""
+        reporter.add(f"Источник {name}", STATE_FAILED if unavailable else STATE_CONFLICT,
+                     f"Ветка {branch}. {failure} {consequence}{retry}")
+    if failures:
+        if not check:
+            reporter.render()
+            return 2
+        # Validate all declared owners before checking only the resolved subset.
+        _, binding_error = tool_skill_bindings(env_cfg, declared)
+        if binding_error:
+            reporter.add("tool skill registry", STATE_CONFLICT, binding_error)
+            reporter.render()
+            return 2
 
     manifest_path = state_dir / "manifest.json"
     manifest, error, migration_pending = load_manifest(manifest_path)
