@@ -20,7 +20,7 @@ CALLS = [
 
 
 @contextmanager
-def local_model():
+def local_model(*, advice_requests=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -33,7 +33,11 @@ def local_model():
             results = [m for m in request["messages"] if m["role"] == "tool"]
             index = len(results)
             names = {t["function"]["name"] for t in request.get("tools", [])}
-            if not names or index >= len(CALLS):
+            if advice_requests is not None:
+                advice_requests.append(request)
+                delta = {"content": '{"proposals":[]}'}
+                reason = "stop"
+            elif not names or index >= len(CALLS):
                 delta = {"content": "Fixture complete."}
                 reason = "stop"
             else:

@@ -18,7 +18,6 @@ from setup_inventory import (
     render_instances,
     report_common_tool_inventory,
 )
-import setup_inventory
 from setup_lib import (
     Reporter,
     STATE_CONFIGURED,
@@ -249,10 +248,7 @@ def _known_opencode_managers(npm: str | None) -> dict[str, str]:
 
 def _update_command(manager: str, cli_package: str = "opencode-ai") -> str | None:
     if cli_package == "@opencode/cli":
-        if manager == "curl":
-            return "opencode-proxied upgrade <версия-из-поддерживаемого-релиза> --method curl; затем toolchainctl check"
-        if manager == "npm":
-            return setup_inventory.V2_NPM_UPDATE + "; затем toolchainctl check и adopt для проверенного SHA-256"
+        return None
     return {
         "curl": "opencode upgrade --method curl",
         "npm": f"npm install -g {cli_package}@latest",
@@ -491,6 +487,12 @@ def _reconcile_opencode_cli(config: dict[str, Any], reporter: Reporter, check: b
         reporter.add("OpenCode CLI", STATE_OK,
                      f"активный npm-экземпляр {active.path}; {cli_package}@{current_cli}; "
                      "доступных обновлений через npm не найдено")
+    elif cli_package == "@opencode/cli":
+        reporter.add(
+            "OpenCode CLI", STATE_INFO,
+            f"активный npm-экземпляр {active.path}. Установлено {current_cli}, доступно {latest_cli}. "
+            "Обновление необязательно. Перед сменой версии проверьте совместимость с защитой запуска и профилем проекта.",
+        )
     else:
         reporter.add(
             "OpenCode CLI", STATE_OUTDATED,

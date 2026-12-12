@@ -58,6 +58,29 @@ def cli(project, *args, expected=0):
     return result.stdout
 
 
+def check_advice(config, project):
+    from setup_model_advice import _request, _prompt, _parse
+
+    requests = []
+    options = {"plan": {"current": "fixture/old", "candidate": "fixture/fixture"}}
+    with local_model(advice_requests=requests) as provider:
+        config.write_text(json.dumps({"provider": provider}), encoding="utf-8")
+        instructions = config.parent / "AGENTS.md"
+        instructions.write_text("Global instructions not intended for advice", encoding="utf-8")
+        previous = Path.cwd()
+        try:
+            os.chdir(project)
+            reply = _request(config.parent, "fixture/fixture", options, lambda: None)
+        finally:
+            os.chdir(previous)
+            instructions.unlink()
+    assert _parse(reply, options) == []
+    assert len(requests) == 1
+    assert not requests[0].get("tools")
+    assert requests[0]["messages"] == [{"role": "user", "content": _prompt(options)}]
+    print("Stateless advice verified without tool or project context", flush=True)
+
+
 def main(binary):
     with tempfile.TemporaryDirectory() as temp, local_model() as provider, socketserver.ThreadingTCPServer(
             ("127.0.0.1", 0), _SocksProbe) as socks, ExitStack() as cleanup:
@@ -100,11 +123,15 @@ def main(binary):
             (project / "AGENTS.md").write_bytes(b"User instructions\n")
             config = Path(env["XDG_CONFIG_HOME"]) / "opencode" / "opencode.json"
             config.parent.mkdir(parents=True)
+            check_advice(config, project)
             _, receipt = location(project)
             args = ["--file", "sample.txt"]
             for stage, baseline in [("clean", {}), ("legacy", json.loads(LEGACY.read_bytes()))]:
                 contents = json.dumps({**baseline, "provider": provider}).encode()
                 config.write_bytes(contents)
+                if stage == "clean":
+                    from setup_model_catalog import _query
+                    assert "fixture/fixture" in _query(), "verified model list missing fixture"
                 sample = project / "sample.txt"
                 sample.write_bytes(b"sample\n")
                 with private_server(binary, project, env) as api:

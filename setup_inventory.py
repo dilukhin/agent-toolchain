@@ -498,9 +498,6 @@ def _external_provider(path: Path, command: str, version: str | None = None) -> 
     return "unknown", f"path:{path}", "unknown", None
 
 
-V2_NPM_UPDATE = 'npm install -g --ignore-scripts --include=optional --prefix "<prefix>" @opencode/cli@2'
-
-
 def external_cli_inventory(spec: ExternalCliSpec, *, env: dict[str, str] | None = None,
                            instances: list[ExecutableInstance] | None = None) -> ExternalCliInventory:
     raw = instances if instances is not None else executable_inventory(spec.command, env=env)
@@ -517,7 +514,9 @@ def external_cli_inventory(spec: ExternalCliSpec, *, env: dict[str, str] | None 
         commands = {"chocolatey": f"choco upgrade {spec.command} -y",
                     "scoop": f"scoop update {spec.command}"}
         if active.provider == "npm" and active.package:
-            advice = V2_NPM_UPDATE if active.package == "@opencode/cli" else f"npm install -g {active.package}@latest"
+            # A floating V2 install can replace the guard and break project profiles.
+            if active.package != "@opencode/cli":
+                advice = f"npm install -g {active.package}@latest"
         elif active.provider in commands:
             advice = commands[active.provider]
     return ExternalCliInventory(spec, tuple(items), active, conflict, advice)
