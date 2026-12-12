@@ -12,6 +12,7 @@ on:
       - scripts/publish_routerai_prices.py
       - templates/routerai_prices_policy.json
       - scripts/update_routerai_refresh_status.py
+      - scripts/check_routerai_anomalies.py
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
@@ -94,6 +95,17 @@ jobs:
           )"
           echo "checked_at=$checked_at" >> "$GITHUB_OUTPUT"
           echo "catalog_changed=$changed" >> "$GITHUB_OUTPUT"
+
+      - name: Compare RouterAI data with the accepted main snapshot
+        id: anomalies
+        shell: bash
+        run: |
+          set -euo pipefail
+          git show origin/main:templates/routerai_catalog.generated.json > "$RUNNER_TEMP/routerai-main.json"
+          python3 scripts/check_routerai_anomalies.py \
+            "$RUNNER_TEMP/routerai-main.json" \
+            templates/routerai_catalog.generated.json \
+            templates/routerai_model_policy.json | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Validate generated data and regressions
         id: regressions
@@ -253,6 +265,7 @@ jobs:
         env:
           PREPARE_OUTCOME: ${{ steps.prepare.outcome }}
           REFRESH_OUTCOME: ${{ steps.refresh.outcome }}
+          ANOMALIES_OUTCOME: ${{ steps.anomalies.outcome }}
           REGRESSIONS_OUTCOME: ${{ steps.regressions.outcome }}
           COMMIT_OUTCOME: ${{ steps.commit.outcome }}
           PR_OUTCOME: ${{ steps.pr.outcome }}
@@ -279,6 +292,11 @@ jobs:
             phase="fetch-routerai"
             code="routerai-refresh"
             summary="Не удалось получить или обработать актуальный каталог RouterAI."
+          elif [[ "$ANOMALIES_OUTCOME" != "success" ]]; then
+            status="failed"
+            phase="catalog-anomalies"
+            code="catalog-anomalies"
+            summary="Проверка изменений каталога остановила публикацию. Подробности в сводке GitHub Actions."
           elif [[ "$REGRESSIONS_OUTCOME" != "success" ]]; then
             status="failed"
             phase="regressions"
