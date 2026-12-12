@@ -23,7 +23,8 @@ class PersonalModelTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        # Match the canonical config directory used by setup_core on Windows.
+        self.root = Path(tmp.name).resolve()
         self.config = self.root / "opencode.jsonc"
         self.state = self.root / "state"
         self.manifest = empty_manifest()
