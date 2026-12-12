@@ -7,6 +7,7 @@ import json
 import locale
 import os
 import re
+import secrets
 import tempfile
 import shutil
 import subprocess
@@ -215,9 +216,16 @@ def sha256_bytes(data: bytes) -> str:
 
 def atomic_write(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".opencode-setup.tmp")
-    tmp.write_bytes(data)
-    os.replace(tmp, path)
+    # Never open an existing sibling (or follow a link) as temporary storage.
+    tmp = path.with_name(".toolchain-" + secrets.token_hex(16) + ".tmp")
+    stream = tmp.open("xb")
+    try:
+        with stream:
+            stream.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def load_manifest(path: Path) -> tuple[dict[str, Any], str | None]:
@@ -290,6 +298,18 @@ def reconcile_file(*, component: str, destination: Path, source_data: bytes, sou
     desired_hash = sha256_bytes(source_data)
     legacy = set(legacy_hashes)
 
+    if destination.is_symlink() or destination.parent.is_symlink():
+        reporter.add(component, STATE_CONFLICT, f"обнаружена символическая ссылка: {destination}")
+        return False
+    if component in managed:
+        if (not isinstance(previous, dict) or not isinstance(previous.get("source"), str)
+                or not previous["source"] or not isinstance(previous.get("sha256"), str)
+                or not re.fullmatch(r"[a-f0-9]{64}", previous["sha256"])):
+            reporter.add(component, STATE_CONFLICT, f"некорректная запись о принадлежности файла: {destination}")
+            return False
+        if previous.get("path") != str(destination):
+            reporter.add(component, STATE_CONFLICT, f"manifest points to a different destination: recorded={previous.get('path')}; desired={destination}")
+            return False
     if not destination.exists():
         if check:
             reporter.add(component, STATE_MISSING,
@@ -305,17 +325,9 @@ def reconcile_file(*, component: str, destination: Path, source_data: bytes, sou
 
     current_hash = sha256_bytes(destination.read_bytes())
     legacy_owned = previous is None and current_hash in legacy
-    if previous and previous.get("path") != str(destination):
-        reporter.add(component, STATE_CONFLICT, f"manifest points to a different destination: recorded={previous.get('path')}; desired={destination}")
+    if previous is None and not legacy_owned and current_hash == desired_hash:
+        reporter.add(component, STATE_OK, f"содержимое совпадает, файл остаётся под управлением пользователя: {destination}")
         return False
-    if previous is None and current_hash == desired_hash:
-        if check:
-            reporter.add(component, STATE_OUTDATED,
-                         "содержимое уже совпадает с целевым, но ownership ещё не принят; обычный apply примет ownership")
-            return False
-        managed[component] = {"path": str(destination), "sha256": desired_hash, "source": source_label}
-        reporter.add(component, STATE_CONFIGURED, "содержимое уже совпадало с целевым; ownership принят этим запуском")
-        return True
     if previous is None and not legacy_owned:
         reporter.add(component, STATE_CONFLICT, f"existing file is not owned by agent-toolchain: {destination}")
         return False

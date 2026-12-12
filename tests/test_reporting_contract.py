@@ -105,6 +105,80 @@ class ReporterColorTests(unittest.TestCase):
 
 
 class FileReconciliationReportingTests(unittest.TestCase):
+    def _fixture(self, root, manifest, data, *, check=False, force=False, legacy=()):
+        reporter = lib.Reporter()
+        changed = lib.reconcile_file(
+            component="fixture", destination=root / "file", source_data=data, source_label="test",
+            manifest=manifest, reporter=reporter, check=check, force=force,
+            state_dir=root / "state", legacy_hashes=legacy,
+        )
+        return changed, reporter.results[-1].state
+
+    def test_matching_unowned_file_survives_two_source_changes(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            manifest = {"managed_files": {}}
+            dest = root / "file"
+            dest.write_bytes(b"first")
+            for data in (b"first", b"second", b"third"):
+                for check, force in [(True, False), (False, False), (False, True)]:
+                    result = self._fixture(root, manifest, data, check=check, force=force)
+                    self.assertEqual(result, (False, lib.STATE_OK if data == b"first" else lib.STATE_CONFLICT))
+                    self.assertEqual(manifest, {"managed_files": {}})
+                    self.assertEqual(dest.read_bytes(), b"first")
+                    self.assertEqual(list(root.iterdir()), [dest])
+
+    def test_explicit_migration_and_owned_updates_still_work(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dest = root / "file"
+            dest.write_bytes(b"first")
+            manifest = {"managed_files": {}}
+            self.assertEqual(self._fixture(root, manifest, b"first", legacy=[lib.sha256_bytes(b"first")]),
+                             (True, lib.STATE_CONFIGURED))
+            for data in (b"second", b"third"):
+                self.assertEqual(self._fixture(root, manifest, data), (True, lib.STATE_CONFIGURED))
+                self.assertEqual(self._fixture(root, manifest, data), (False, lib.STATE_OK))
+                self.assertEqual(dest.read_bytes(), data)
+
+    def test_invalid_file_record_never_authorizes_force(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dest = root / "file"
+            for record in (None, {}, "bad", {"path": str(dest), "sha256": "bad", "source": "test"},
+                           {"path": str(root / "elsewhere"), "sha256": "0"*64, "source": "test"}):
+                manifest = {"managed_files": {"fixture": record}}
+                self.assertEqual(self._fixture(root, manifest, b"new", force=True), (False, lib.STATE_CONFLICT))
+                self.assertFalse(dest.exists())
+                dest.write_bytes(b"user")
+                self.assertEqual(self._fixture(root, manifest, b"new", force=True), (False, lib.STATE_CONFLICT))
+                self.assertEqual(dest.read_bytes(), b"user")
+                dest.unlink()
+
+    def test_dangling_link_is_not_a_missing_managed_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dest = root / "file"
+            try:
+                dest.symlink_to(root / "other")
+            except OSError:
+                self.skipTest("symlinks unavailable")
+            self.assertEqual(self._fixture(root, {"managed_files": {}}, b"new", force=True),
+                             (False, lib.STATE_CONFLICT))
+            self.assertTrue(dest.is_symlink())
+            self.assertFalse((root / "other").exists())
+
+    def test_atomic_write_leaves_unknown_temporary_sibling_intact(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            other = root / "file.opencode-setup.tmp"
+            other.write_bytes(b"user")
+            lib.atomic_write(root / "file", b"one")
+            lib.atomic_write(root / "file", b"two")
+            self.assertEqual(other.read_bytes(), b"user")
+            self.assertEqual((root / "file").read_bytes(), b"two")
+            self.assertEqual(len(list(root.iterdir())), 2)
+
     def test_check_explains_automatic_fix_apply_is_configured_repeat_is_up_to_date(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
