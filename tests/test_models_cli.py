@@ -139,3 +139,81 @@ class ModelsTests(unittest.TestCase):
         self.assertTrue(self.reconcile())
         self.assertFalse(self.reconcile())
         self.assertEqual(json.loads(self.config.read_bytes()), cfg)
+
+    def test_advice_no_request_without_confirmation_or_candidate(self):
+        from setup_model_advice import _request
+        current = json.loads(self.settings)["model"]
+        before = self.snapshot()
+        with mock.patch("setup_model_advice._interactive", return_value=True), \
+                mock.patch("setup_model_advice._catalog", return_value={"available": [current]}) as cache, \
+                mock.patch("setup_model_advice._request", autospec=_request) as send, \
+                mock.patch("builtins.input", return_value="") as answer:
+            self.assertIn("нет новых версий", self.cli("advise"))
+            answer.assert_not_called()
+            cache.return_value["available"].append("openai/gpt-6.3-astra")
+            output = self.cli("advise")
+            self.assertIn("расходы", output)
+            self.assertIn("Запрос не отправлен", output)
+            answer.side_effect = EOFError()
+            self.assertIn("Запрос не отправлен", self.cli("advise"))
+            send.assert_not_called()
+        self.assertEqual(self.snapshot(), before)
+
+    def test_advice_respects_local_assignments_and_applies_one_choice(self):
+        self.cli("set", "default", "openai/gpt-6.2-sol")
+        self.cli("set", "plan", "inherit")
+        self.cli("set", "build", "openai/gpt-6-sol")
+        self.cli("set", "code-worker", "other/private")
+        choices = ["openai/gpt-6.2-sol", "openai/gpt-6.3-astra", "openai/gpt-6.1-luna"]
+        reply = json.dumps({"proposals": [
+            {"role": "astra-reviewer", "model": choices[1], "reason": "Проверить качество ревью"},
+            {"role": "test-runner", "model": choices[2], "reason": "Сравнить время проверки"},
+        ]})
+        before = self.snapshot()
+        with mock.patch("setup_model_advice._interactive", return_value=True), \
+                mock.patch("setup_model_advice._catalog", return_value={"available": choices}), \
+                mock.patch("setup_model_advice._request", return_value=reply) as send, \
+                mock.patch("builtins.input", side_effect=["да", "", "y", "2", "д", "1"]):
+            self.assertIn("Назначения не изменены", self.cli("advise"))
+            self.assertEqual(self.snapshot(), before)
+            _, executor, options, _ = send.call_args.args
+            self.assertEqual(executor, choices[0])
+            self.assertFalse(set(options) & {"default", "plan", "build", "code-worker"})
+            self.assertNotIn("private", json.dumps(options))
+            self.assertIn("Назначение сохранено", self.cli("advise"))
+            self.assertEqual(self.config.read_bytes(), before[self.config])
+            self.assertIn(choices[2], (self.root / "agents/test-runner.md").read_text(encoding="utf-8"))
+            send.return_value = json.dumps({"proposals": json.loads(reply)["proposals"][:1]})
+            self.assertIn("Назначение сохранено", self.cli("advise"))
+            self.assertEqual(send.call_count, 3)
+        data = json.loads(self.config.read_bytes())
+        self.assertEqual(data["agent"]["astra-reviewer"]["model"], choices[1])
+        self.assertEqual(data["model"], choices[0])
+        self.assertNotIn("model", data["agent"]["plan"])
+        self.assertFalse(self.reconcile())
+
+    def test_advice_rechecks_before_sending_and_before_saving(self):
+        model = "openai/gpt-6.3-astra"
+        reply = json.dumps({"proposals": [{"role": "astra-reviewer", "model": model, "reason": "Сравнить"}]})
+        choices = [json.loads(self.settings)["model"], model]
+        original = self.config.read_bytes()
+        original_file = self.file.read_bytes()
+        def edit(*_):
+            self.config.write_bytes(original + b"\n")
+            return "yes"
+        def second_answer(*_):
+            self.file.write_bytes(original_file + b"changed")
+            return "1"
+        with mock.patch("setup_model_advice._interactive", return_value=True), \
+                mock.patch("setup_model_advice._catalog", return_value={"available": choices}), \
+                mock.patch("setup_model_advice._request", return_value=reply) as send:
+            with mock.patch("builtins.input", side_effect=edit):
+                self.assertIn("изменились", self.cli("advise", rc=2))
+                send.assert_not_called()
+            self.assertEqual(self.config.read_bytes(), original + b"\n")
+            self.config.write_bytes(original)
+            with mock.patch("setup_model_advice._answer", side_effect=lambda q: "д" if "Отправить" in q else second_answer()):
+                self.cli("advise", rc=2)
+                send.assert_called_once()
+            self.assertEqual(self.config.read_bytes(), original)
+            self.assertEqual(self.file.read_bytes(), original_file + b"changed")

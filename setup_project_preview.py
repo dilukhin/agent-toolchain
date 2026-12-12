@@ -47,10 +47,10 @@ def server(executable, root, env):
                     raise ValueError("OpenCode не сообщил адрес проверочного сервера")
                 base = address.group(1).decode()
 
-                def api(path, body=None, method=None):
+                def api(path, body=None, method=None, *, timeout=15):
                     req = Request(base + path, method=method, data=json.dumps(body).encode() if body is not None else None,
                                   headers={"Authorization": "Basic " + auth, "Content-Type": "application/json"})
-                    with opener.open(req, timeout=15) as reply:
+                    with opener.open(req, timeout=timeout) as reply:
                         data = reply.read(4 * 1024 * 1024 + 1)
                     if len(data) > 4 * 1024 * 1024:
                         raise ValueError("Слишком большой ответ OpenCode")

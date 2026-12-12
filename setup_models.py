@@ -1,4 +1,4 @@
-"""Global OpenCode model choices. No model execution or network requests."""
+"""Global OpenCode model choices. Only explicit advise can request a generation."""
 from __future__ import annotations
 
 import copy
@@ -18,7 +18,9 @@ CONFIG = "OpenCode config"
 
 def add_cli_parser(sub):
     models = sub.add_parser("models", help="показать глобальные модели OpenCode и рекомендации")
-    change = models.add_subparsers(dest="models_command").add_parser("set", help="изменить одну роль")
+    actions = models.add_subparsers(dest="models_command")
+    actions.add_parser("advise", help="спросить совета у основной модели после подтверждения расходов")
+    change = actions.add_parser("set", help="изменить одну роль")
     change.add_argument("role", help="default, small_model или имя роли")
     change.add_argument("choice", help="поставщик/модель, recommended или inherit")
 
@@ -134,6 +136,35 @@ def _show(routes, data, config_dir, files, local):
     print("Изменить одну роль — toolchainctl models set <роль> <поставщик/модель | recommended | inherit>")
 
 
+def _advice_inputs(routes, data, config_dir, files, local):
+    """Only proven developer-controlled assignments can be offered for changes."""
+    inputs = {}
+    evidence = {}
+    record = files[CONFIG]
+    agents = data.get("agents", {})
+    if not isinstance(agents, dict):
+        raise ValueError("Проверьте настройки agents V2")
+    for role, recommended in routes.items():
+        path = config_dir / "agents" / f"{role}.md"
+        pointer = migration._json_pointer(_parts(role))
+        exists, model = migration._path_value(data, _parts(role))
+        if role in agents:
+            continue
+        if role in roles.MANAGED_ROLE_TEMPLATES:
+            if exists:
+                continue
+            raw, source, model, personal = _template(path, role, files.get(roles.role_component(role)))
+            evidence[role] = sha256_bytes(raw)
+            if personal or roles.model_line(raw)[1] != roles.model_line(source)[1]:
+                continue
+        elif (pointer in local or pointer not in record["managed_paths"]
+              or path.exists() or path.is_symlink()):
+            continue
+        if model == recommended:
+            inputs[role] = model
+    return inputs, evidence
+
+
 def run(args, config_dir: Path, state: Path, status):
     routes = recommendations()
     path = config_dir / "opencode.jsonc"
@@ -163,7 +194,26 @@ def run(args, config_dir: Path, state: Path, status):
         return 0
     if (config_dir / "opencode.json").exists():
         raise ValueError("Обнаружен второй глобальный файл настроек. Проверьте toolchainctl agents inspect")
-    role, choice = args.role, args.choice
+    if args.models_command == "advise":
+        from setup_model_advice import advise
+
+        if drift or not isinstance(data.get("agents", {}), dict) or "default" in data.get("agents", {}):
+            raise ValueError("Проверьте управляемые поля и настройки agents V2")
+        inputs, evidence = _advice_inputs(routes, data, config_dir, files, local)
+
+        def unchanged():
+            if (path.is_symlink() or mp.is_symlink() or path.read_bytes() != before
+                    or load_manifest(mp) != (original, None, False)
+                    or (config_dir / "opencode.json").exists() or recommendations() != routes
+                    or _advice_inputs(routes, data, config_dir, files, local) != (inputs, evidence)):
+                raise ValueError("Настройки изменились. Повторите анализ.")
+
+        selection = advise(config_dir, data.get("model"), inputs, unchanged)
+        if selection is None:
+            return 0
+        role, choice = selection
+    else:
+        role, choice = args.role, args.choice
     if role not in routes:
         raise ValueError("Неизвестная роль. Список — toolchainctl models")
     follow = choice == "recommended"
@@ -181,6 +231,8 @@ def run(args, config_dir: Path, state: Path, status):
             raise ValueError("Назначения есть и в JSON, и в Markdown. Проверьте toolchainctl agents inspect")
         component = roles.role_component(role)
         raw, source, current, _ = _template(md, role, files.get(component))
+        if args.models_command == "advise" and sha256_bytes(raw) != evidence.get(role):
+            raise ValueError("Файл агента изменился. Повторите анализ.")
         if roles.model_line(raw)[1] != roles.model_line(source)[1]:
             raise ValueError("Сначала примените обновление шаблона агента")
         after = raw if current == value else roles.template_model(source, value)

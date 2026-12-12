@@ -91,6 +91,7 @@ _CORE_REQUIRED_FILES = (
     "setup_agent_roles.py",
     "setup_models.py",
     "setup_model_catalog.py",
+    "setup_model_advice.py",
     "setup_external_updates.py",
     "setup_tools.py",
     "setup_yc_transitional_guard.py",
