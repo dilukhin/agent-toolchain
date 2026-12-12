@@ -3,19 +3,19 @@
   "schema": 1,
   "owner": "agent-toolchain:routerai-status:v1",
   "completion_contract": 1,
-  "updated_at": "2026-12-12T22:46:07Z",
+  "updated_at": "2026-12-12T22:58:01Z",
   "published": {
-    "catalog_observed_at": "2026-12-06T21:34:46Z",
-    "main_sha": "572dcca8db9cd5fb59e57e522c98750eb11bffdc"
+    "catalog_observed_at": "2026-12-12T22:11:03Z",
+    "main_sha": "50c909c8caaf58ef83f5753a5e45db9192b2d9e1"
   },
   "last_successful_check": {
-    "at": "2026-12-12T22:35:04Z",
+    "at": "2026-12-12T22:47:13Z",
     "catalog_changed": false
   },
   "last_attempt": {
-    "at": "2026-12-12T22:46:07Z",
+    "at": "2026-12-12T22:58:01Z",
     "trigger": "push",
-    "run_id": 49035115776,
+    "run_id": 49036308833,
     "run_attempt": 1,
     "status": "failed",
     "phase": "publish-prices",
@@ -25,10 +25,5 @@
       "advice": "Проверьте ownership, лимиты цен и SHA канала automation/routerai-prices; повторите полный refresh."
     }
   },
-  "candidate": {
-    "catalog_observed_at": "2026-12-12T22:11:03Z",
-    "branch_sha": "5394ba97bb306e2f9331c316251f2413b80803b3",
-    "pr_number": 140,
-    "validation": "success"
-  }
+  "candidate": null
 }
