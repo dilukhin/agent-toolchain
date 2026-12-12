@@ -111,6 +111,37 @@ class RouterAiCatalogTests(unittest.TestCase):
         self.assertIn(catalog.OFFLINE_SYNC_COMMAND, generated_config["_managed_notice"]["models"])
         self.assertIn(catalog.MANUAL_REFRESH_COMMAND, generated_config["_managed_notice"]["models"])
 
+    def test_cache_lifecycle_and_unchanged_observation(self) -> None:
+        payload = self._payload()
+        pricing = payload["data"][0]["pricing"]
+        snapshot, config, template = {}, {"models": {}}, self._template()
+        for i, (raw, expected) in enumerate([(None, None), ("0.000005", 5), ("0.000009", 9),
+                                               (None, None), (None, None)]):
+            if raw is None:
+                pricing.pop("input_cache_read", None)
+            else:
+                pricing["input_cache_read"] = raw
+            previous = snapshot, config, template
+            snapshot, config, template, _ = catalog.build_outputs(
+                payload, self._policy(), *previous, observed_at=f"2026-10-0{i+1}T00:00:00Z")
+            spec = config["models"]["qwen/qwen3.6-plus"]
+            self.assertEqual(spec.get("cache_read_rub_per_1m"), expected)
+            if expected is None:
+                self.assertNotIn("cache_read_rub_per_1m", spec)
+            if i == 4:
+                self.assertEqual((snapshot, config, template), previous)
+
+    def test_invalid_fetch_never_writes_generated_data(self) -> None:
+        with mock.patch.object(catalog, "MAX_RESPONSE_BYTES", 64), \
+                mock.patch.object(catalog.urllib.request, "urlopen") as request, \
+                mock.patch.object(Path, "write_text") as write, mock.patch.object(catalog, "_emit"):
+            for raw in (b"x" * 65, b"\xff", b"{", b"[]", b"{}", b'{"data":[]}', b'{"data":[{}]}'):
+                request.return_value.__enter__.return_value.read.return_value = raw
+                self.assertEqual(catalog.main(["--write"]), 2)
+            request.side_effect = TimeoutError()
+            self.assertEqual(catalog.main(["--write"]), 2)
+            write.assert_not_called()
+
     def test_missing_policy_model_keeps_model_but_drops_stale_price(self) -> None:
         payload = {"data": [{"id": "other/model", "pricing": {"prompt": "0.1", "completion": "0.2"}}]}
         config = {
