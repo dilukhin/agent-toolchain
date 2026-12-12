@@ -64,6 +64,17 @@ class ApplyDispatchNpmE2E(unittest.TestCase):
         self.assertEqual((managed.call_count, managed_tools.call_count, core.call_count), (len(steps),) * 3)
         return reports
 
+    def test_invalid_config_blocks_install_even_with_available_cli(self) -> None:
+        config = self.home / ".config" / "opencode" / "opencode.jsonc"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_bytes(b"{")
+        report, = self.run_dispatch([("apply", True, 2)])
+        self.assertRegex(report, r"modified/conflict\s+OpenCode config")
+        self.assertRegex(report, r"skipped\s+OpenCode plugin")
+        self.assertFalse(self.command.exists(), report)
+        self.assertFalse((config.parent / "agents").exists())
+        self.assertEqual(config.read_bytes(), b"{")
+
     def test_apply_runs_managed_and_core_with_guarded_npm_bin(self) -> None:
         report, = self.run_dispatch([("apply", True, 0)])
         self.assertIn("configured", report)

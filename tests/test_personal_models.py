@@ -147,3 +147,107 @@ class PersonalModelTests(unittest.TestCase):
         for bad in ([], ["/agent/explore/permission"], ["/model", "/model"], ["/model"]):
             self.record["local_model_paths"] = bad
             self.assertEqual(self.run_setup(force=True), (False, STATE_CONFLICT))
+
+    def core(self, *args, during_npm=None, expected=2):
+        paths = {name: self.root / name for name in ("skills", "credential", "stash", "projects")}
+        paths["config"] = self.root
+        output = io.StringIO()
+        with mock.patch.object(toolchainctl, "prepare_state", return_value=(self.state, None, None)), \
+                mock.patch.object(toolchainctl, "_default_paths", return_value=paths), \
+                mock.patch.object(toolchainctl, "_managed_phase", return_value=0), \
+                mock.patch.object(toolchainctl, "_reconcile_routerai_model_labels", return_value=0), \
+                mock.patch.object(setup_core, "reconcile_npm", side_effect=during_npm) as npm, \
+                contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            self.assertEqual(toolchainctl.main(list(args)), expected, output.getvalue())
+        return npm, output.getvalue()
+
+    def prepare_core(self):
+        (self.root / "key.txt").write_bytes(b"fixture")
+        mp = self.state / "manifest.json"
+        save_manifest(mp, self.manifest)
+        return mp
+
+    def test_conflict_stops_plugin_and_roles_but_check_still_inspects_npm(self):
+        mp = self.prepare_core()
+        self.data["autoupdate"] = not self.data["autoupdate"]
+        self.write()
+        before = self.config.read_bytes(), mp.read_bytes()
+        inspected, _ = self.core("check")
+        self.assertTrue(inspected.call_args.args[3])
+        npm, report = self.core("apply")
+        npm.assert_not_called()
+        self.assertIn("/autoupdate", report)
+        self.assertIn("OpenCode plugin", report)
+        self.assertFalse((self.root / "agents").exists())
+        self.assertEqual((self.config.read_bytes(), mp.read_bytes()), before)
+        self.data["autoupdate"] = self.desired["autoupdate"]
+        self.write()
+        original = self.config.read_bytes()
+        for _ in range(2):
+            npm, _ = self.core("apply", expected=0)
+            self.assertFalse(npm.call_args.args[3])
+            self.assertEqual(self.config.read_bytes(), original)
+        record = load_manifest(mp)[0]["managed_files"]["OpenCode config"]
+        self.assertEqual(len(record["local_model_paths"]), 3)
+
+    def test_npm_must_not_run_on_invalid_json_even_with_force(self):
+        mp = self.prepare_core()
+        before = mp.read_bytes()
+        self.config.write_bytes(b"{")
+        npm, _ = self.core("apply", "--force")
+        npm.assert_not_called()
+        self.assertEqual(mp.read_bytes(), before)
+        self.assertEqual(self.config.read_bytes(), b"{")
+
+    def test_concurrent_edit_during_npm_preserved_without_registering_roles(self):
+        mp = self.prepare_core()
+        before = mp.read_bytes()
+        changed = self.config.read_bytes() + b"\n"
+        npm, _ = self.core("apply", during_npm=lambda *_: self.config.write_bytes(changed))
+        npm.assert_called_once()
+        self.assertEqual(mp.read_bytes(), before)
+        self.assertEqual(self.config.read_bytes(), changed)
+        self.assertFalse((self.root / "agents").exists())
+
+    def test_package_failure_stops_configuration_and_roles(self):
+        mp = self.prepare_core()
+        original = self.config.read_bytes(), mp.read_bytes()
+        def fail(_directory, _config, reporter, *_):
+            reporter.add("OpenCode plugin", STATE_CONFLICT, "fixture")
+        npm, report = self.core("apply", during_npm=fail)
+        npm.assert_called_once()
+        self.assertIn("ошибку установки пакетов", report)
+        self.assertEqual((self.config.read_bytes(), mp.read_bytes()), original)
+        self.assertFalse((self.root / "agents").exists())
+
+    def test_manifest_change_during_npm_stops_publication(self):
+        mp = self.prepare_core()
+        original = self.config.read_bytes()
+        other = empty_manifest()
+        npm, _ = self.core("apply", during_npm=lambda *_: save_manifest(mp, other))
+        npm.assert_called_once()
+        self.assertEqual(load_manifest(mp)[0], other)
+        self.assertEqual(self.config.read_bytes(), original)
+        self.assertFalse((self.root / "agents").exists())
+
+    def test_link_to_configuration_stops_npm_even_with_force(self):
+        self.prepare_core()
+        other = self.root / "other.jsonc"
+        self.config.rename(other)
+        original = other.read_bytes()
+        try:
+            self.config.symlink_to(other)
+        except OSError:
+            self.skipTest("symlink not available")
+        npm, _ = self.core("apply", "--force")
+        npm.assert_not_called()
+        self.assertTrue(self.config.is_symlink())
+        self.assertEqual(other.read_bytes(), original)
+
+    def test_missing_key_after_npm_does_not_publish_stale_reference(self):
+        mp = self.prepare_core()
+        original = self.config.read_bytes(), mp.read_bytes()
+        npm, _ = self.core("apply", during_npm=lambda *_: (self.root / "key.txt").unlink())
+        npm.assert_called_once()
+        self.assertEqual((self.config.read_bytes(), mp.read_bytes()), original)
+        self.assertFalse((self.root / "agents").exists())

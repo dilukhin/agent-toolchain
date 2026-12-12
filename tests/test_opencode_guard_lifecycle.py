@@ -245,7 +245,7 @@ g.reconcile(target, check=False, expected_sha=sha)
                         patch.object(proxy_tools, "socks5_preflight", side_effect=OSError("closed")), \
                         contextlib.redirect_stderr(err):
                     self.assertEqual(proxy_tools.launch("opencode", [], guarded=True, legacy_origin=origin), 78)
-                self.assertIn("0.3.4.aaaaaaaa", err.getvalue())
+                self.assertIn("0.3.5.aaaaaaaa", err.getvalue())
 
     def test_cli_adoption_restores_old_native_and_npm_entrypoints(self):
         core = Path(legacy.__file__).parent
