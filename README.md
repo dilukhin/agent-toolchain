@@ -72,7 +72,7 @@ toolchainctl update          обновить установленный упр�
 toolchainctl update --apply  обновить core и затем применить новый target state
 ```
 
-`--version` использует semantic version управляющего core `0.3.6` и идентичность именно запущенного установленного payload. Для production core с доказанным `source_ref` формат — `toolchainctl 0.3.6.<8hex>`, где `<8hex>` — первые восемь символов полного source SHA из managed-core marker. Локально опубликованный core без доказанного Git SHA явно помечается четвёртой частью `local-<fingerprint8>` (либо `dev` без marker), поэтому версия не подменяется текущим checkout или удалённым `main`.
+`--version` использует semantic version управляющего core `0.3.7` и идентичность именно запущенного установленного payload. Для production core с доказанным `source_ref` формат — `toolchainctl 0.3.7.<8hex>`, где `<8hex>` — первые восемь символов полного source SHA из managed-core marker. Локально опубликованный core без доказанного Git SHA явно помечается четвёртой частью `local-<fingerprint8>` (либо `dev` без marker), поэтому версия не подменяется текущим checkout или удалённым `main`.
 
 Обычные `check`/`apply`/`updates`/`update` и ранние ошибки оставляют identity один раз в stderr. Для `opencode-proxied` и `codex-proxied` собственная версия доступна через `--wrapper-version`, структурированные метаданные — через `--health-json`; `--version` по-прежнему передаётся дочернему CLI. [Контракт диагностической identity и provenance](docs/diagnostic_identity_ru.md).
 
@@ -224,6 +224,10 @@ Bootstrap публикует core атомарно из staging-каталога
 | `proxy-tools` | `opencode`, `opencode-proxied`, `codex-proxied` | текущий core | встроенный runtime |
 
 Для всех отдельных собственных Git-инструментов (`ssh_relay/main`, `agent-safe/master`, `tunnelctl/main`) действует `follow-branch`: во время `toolchainctl update --apply` определяется текущий HEAD рабочей ветки каждого репозитория и фиксируется точный SHA для установки. Обновление выполняется только по явной команде, не в фоне. Если ветку не удалось подтвердить, изменения установленных инструментов не выполняются. Новые runtime публикуются отдельно от прежних и проходят штатные проверки перед переключением. Работающие процессы `ssh_relay` и туннели `tunnelctl` автоматически не перезапускаются.
+
+Если запрос Git к GitHub не завершился за 15 секунд, `toolchainctl check` показывает `failed` для источника конкретной утилиты. Проверка утилиты и связанных навыков пропускается. Остальные доступные инструменты проверяются независимо. В итоге сообщается о неполной проверке, код возврата — 2. Повторите `toolchainctl check`. При успешном повторе дополнительных действий из-за тайм-аута не требуется. Если сбой повторяется, проверьте доступ Git к GitHub.
+
+Для `apply` неподтверждённая ветка останавливает установку всего набора управляемых инструментов до изменения PATH, программ и навыков. При `update --apply` само ядро к этому моменту уже может быть обновлено. После восстановления доступа повторите `toolchainctl apply`.
 
 В начале одного reconciliation-run production branch разрешается ровно один раз в точный 40-hex commit SHA. Этот SHA становится immutable execution identity для runtime и принадлежащих tool skills. Если branch изменился после resolution, новый commit относится к следующему запуску.
 

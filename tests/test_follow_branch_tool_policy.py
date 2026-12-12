@@ -122,7 +122,7 @@ class FollowBranchToolPolicyTests(unittest.TestCase):
         with mock.patch.object(setup_tools.shutil, "which", return_value=None):
             resolved, error = setup_tools.resolve_tool_specs({"tool": spec})
         self.assertEqual(resolved, {})
-        self.assertIn("git is required", error or "")
+        self.assertIn("Git не найден", error or "")
 
     def test_exact_ref_reporting_avoids_stale_pinned_wording(self) -> None:
         sources = {
@@ -146,7 +146,7 @@ class FollowBranchToolPolicyTests(unittest.TestCase):
         self.assertIn("installed exact-ref non-editable runtime", sources["managed"])
         self.assertIn("exact ref {spec.ref[:12]}", sources["managed"])
         self.assertIn("exact ref {spec.ref[:12]} with verified payload hashes", sources["skills"])
-        self.assertIn("managed ToolSpec phase already reconciled this tool from an exact ref", sources["adapter"])
+        self.assertNotIn("already reconciled", sources["adapter"])
 
     def test_repository_policy_follows_all_first_party_git_tools(self) -> None:
         config = json.loads((ROOT / "config_data.json").read_text(encoding="utf-8"))

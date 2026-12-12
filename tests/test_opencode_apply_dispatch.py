@@ -37,7 +37,7 @@ class ApplyDispatchNpmE2E(unittest.TestCase):
         reports = []
         # Both CLI and match-opencode metadata come from the disposable registry.
         with patch.dict(os.environ, self.env, clear=True), \
-             patch.object(toolchainctl, "resolve_tool_specs", side_effect=lambda specs: ({"proxy-tools": specs["proxy-tools"]}, None)), \
+             patch.object(toolchainctl, "resolve_tool_sources", side_effect=lambda specs, **kw: ({"proxy-tools": specs["proxy-tools"]}, {})), \
              patch.object(toolchainctl, "reconcile_public_bin_path", return_value=False), \
              patch.object(toolchainctl, "reconcile_tool_specs", wraps=toolchainctl.reconcile_tool_specs) as managed_tools, \
              patch.object(toolchainctl, "reconcile_pinned_tool_skills", return_value=False), \
