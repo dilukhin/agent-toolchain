@@ -92,7 +92,13 @@ OPENCODE_SEMANTIC_MODE = "semantic-paths-v1"
 OPENCODE_LOCAL_MODE = "semantic-paths-v2"
 OPENCODE_SEMANTIC_MODES = (OPENCODE_SEMANTIC_MODE, OPENCODE_LOCAL_MODE)
 _LOCAL_MODELS = "local_model_paths"
-_PERSONAL = frozenset({"/model", "/agent/build/model", "/agent/plan/model"})
+_PERSONAL = frozenset({
+    "/model", "/small_model",
+    *(f"/agent/{role}/model" for role in (
+        "build", "plan", "general", "explore", "luna", "luna-safe-worker",
+        "sol-specialist", "astra-reviewer",
+    )),
+})
 _LEGACY_MANAGED_MODES = (None, "merged-json", _SIBLING_MODE)
 _MANAGED_PATHS_FIELD = "managed_paths"
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
@@ -248,11 +254,10 @@ def inspect_model_choices(
 
     # v1 may have preserved a pre-existing, unowned assignment. Matching a
     # later release's recommendation never transfers that field to toolchain.
-    if mode == OPENCODE_SEMANTIC_MODE:
-        for pointer in _PERSONAL.difference(managed):
-            parts = _json_pointer_parts(pointer)
-            if _path_value(existing, parts)[0]:
-                local.add(pointer)
+    for pointer in _PERSONAL.difference(managed):
+        parts = _json_pointer_parts(pointer)
+        if _path_value(existing, parts)[0]:
+            local.add(pointer)
     for pointer in sorted(local):
         parts = _json_pointer_parts(pointer)
         if len(parts) == 3:
@@ -301,7 +306,7 @@ def _apply_routing_target(
             return error
         if not local.issubset(routing):
             return "template no longer defines a local model path"
-        if mode == OPENCODE_LOCAL_MODE and (_PERSONAL & routing) - local - owned:
+        if mode == OPENCODE_LOCAL_MODE and ({"/model", "/agent/build/model", "/agent/plan/model"} & routing) - local - owned:
             return "incomplete local model ownership"
 
     for pointer in sorted((routing | agent_policy) - local):

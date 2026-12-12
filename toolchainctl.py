@@ -60,6 +60,7 @@ import setup_yc_transitional_guard
 import setup_yc_owner_component
 import setup_agent_inventory
 import setup_agent_roles
+import setup_models
 
 PRODUCT = "agent-toolchain"
 LEGACY_PRODUCT = "opencode_setup"
@@ -87,6 +88,7 @@ _CORE_REQUIRED_FILES = (
     "setup_inventory.py",
     "setup_agent_inventory.py",
     "setup_agent_roles.py",
+    "setup_models.py",
     "setup_external_updates.py",
     "setup_tools.py",
     "setup_yc_transitional_guard.py",
@@ -505,6 +507,7 @@ def build_parser() -> argparse.ArgumentParser:
     setup_yc_transitional_guard.add_cli_parser(sub)
     setup_yc_owner_component.add_cli_parser(sub)
     setup_agent_inventory.add_cli_parser(sub)
+    setup_models.add_cli_parser(sub)
     setup_workspace_trust.add_cli_parser(sub)
     setup_project_profile.add_parser(sub)
     p0 = sub.add_parser("p0", help="explicit OpenCode Permissions P0 pilot controls")
@@ -1413,6 +1416,13 @@ def main(argv: list[str] | None = None) -> int:
     if arguments not in (["--version"], ["--help"], ["-h"]):
         print(_version_text(), file=sys.stderr)
     args = build_parser().parse_args(arguments)
+    if args.command == "models":
+        try:
+            state, status, _ = prepare_state(check=True)
+            return setup_models.run(args, _default_paths()["config"], state, status)
+        except (StateMigrationError, OSError, ValueError) as exc:
+            print(f"Модели OpenCode — {exc}", file=sys.stderr)
+            return 2
     if args.command == "agents":
         if args.agents_command == "adopt-model":
             return _run_agent_adopt_model(args)

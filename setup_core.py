@@ -51,13 +51,21 @@ _MANAGED_CREDENTIAL_MODES = frozenset({"managed-path", "legacy-managed-path"})
 
 def render_config(template_path: Path, api_key_file: Path | None) -> bytes:
     template = template_path.read_text(encoding="utf-8")
+    defaults = json.loads((template_path.parent.parent / "config_data.json").read_text(
+        encoding="utf-8"))["config_defaults"]
+    data = json.loads(template)
+    for field in ("model", "small_model"):
+        data[field] = defaults[field]
+    for name, spec in data["agent"].items():
+        spec["model"] = defaults["agent_models"][name]
+    options = data["provider"]["routerai"]["options"]
+    if options.get("apiKey") != "{file:__ROUTERAI_API_KEY_FILE__}":
+        raise ValueError("RouterAI credential field is missing or ambiguous in the config template")
     if api_key_file is None:
-        missing_key_field = ',\n        "apiKey": "{file:__ROUTERAI_API_KEY_FILE__}"'
-        if template.count(missing_key_field) != 1:
-            raise ValueError("RouterAI credential field is missing or ambiguous in the config template")
-        return template.replace(missing_key_field, "").encode("utf-8")
-    escaped = str(api_key_file).replace("\\", "\\\\")
-    return template.replace("__ROUTERAI_API_KEY_FILE__", escaped).encode("utf-8")
+        del options["apiKey"]
+    else:
+        options["apiKey"] = "{file:" + str(api_key_file) + "}"
+    return (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
 def build_parser() -> argparse.ArgumentParser:
