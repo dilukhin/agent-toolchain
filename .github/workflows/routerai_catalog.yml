@@ -168,8 +168,15 @@ jobs:
           fi
 
           candidate_sha="${{ steps.commit.outputs.local_sha }}"
-          verified="$(gh pr view "$number" --json state,baseRefName,headRefName,headRefOid --jq \
-            "select(.state == \"OPEN\" and .baseRefName == \"main\" and .headRefName == \"$BRANCH\" and .headRefOid == \"$candidate_sha\") | .headRefOid")"
+          # The PR view can briefly lag behind the verified branch ref.
+          for delay in 0 2 5 10 20; do
+            sleep "$delay"
+            verified="$(gh pr view "$number" --json state,baseRefName,headRefName,headRefOid --jq \
+              "select(.state == \"OPEN\" and .baseRefName == \"main\" and .headRefName == \"$BRANCH\" and .headRefOid == \"$candidate_sha\") | .headRefOid")"
+            if [[ "$verified" == "$candidate_sha" ]]; then
+              break
+            fi
+          done
           if [[ "$verified" != "$candidate_sha" ]]; then
             echo "RouterAI candidate PR read-back does not match expected branch/SHA" >&2
             exit 4
