@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import shutil
@@ -50,13 +51,21 @@ _MANAGED_CREDENTIAL_MODES = frozenset({"managed-path", "legacy-managed-path"})
 
 def render_config(template_path: Path, api_key_file: Path | None) -> bytes:
     template = template_path.read_text(encoding="utf-8")
+    defaults = json.loads((template_path.parent.parent / "config_data.json").read_text(
+        encoding="utf-8"))["config_defaults"]
+    data = json.loads(template)
+    for field in ("model", "small_model"):
+        data[field] = defaults[field]
+    for name, spec in data["agent"].items():
+        spec["model"] = defaults["agent_models"][name]
+    options = data["provider"]["routerai"]["options"]
+    if options.get("apiKey") != "{file:__ROUTERAI_API_KEY_FILE__}":
+        raise ValueError("RouterAI credential field is missing or ambiguous in the config template")
     if api_key_file is None:
-        missing_key_field = ',\n        "apiKey": "{file:__ROUTERAI_API_KEY_FILE__}"'
-        if template.count(missing_key_field) != 1:
-            raise ValueError("RouterAI credential field is missing or ambiguous in the config template")
-        return template.replace(missing_key_field, "").encode("utf-8")
-    escaped = str(api_key_file).replace("\\", "\\\\")
-    return template.replace("__ROUTERAI_API_KEY_FILE__", escaped).encode("utf-8")
+        del options["apiKey"]
+    else:
+        options["apiKey"] = "{file:" + str(api_key_file) + "}"
+    return (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -247,6 +256,7 @@ def main(argv: list[str] | None = None) -> int:
         reporter.add("ownership manifest", STATE_CONFLICT, manifest_error)
         reporter.render()
         return 2
+    initial_manifest = copy.deepcopy(manifest)
     if manifest_migration_pending:
         if args.check:
             reporter.add(
@@ -535,6 +545,12 @@ def main(argv: list[str] | None = None) -> int:
         existed_before = manifest_path.exists()
         try:
             state_dir.mkdir(parents=True, exist_ok=True)
+            current, error, pending = load_manifest(manifest_path)
+            record = manifest["managed_files"].get("OpenCode config")
+            if error or current != initial_manifest or pending != manifest_migration_pending:
+                raise OSError("manifest changed during apply")
+            if record != previous_config and record["sha256"] != sha256_bytes(config_path.read_bytes()):
+                raise OSError("OpenCode config changed before manifest publication")
             save_manifest(manifest_path, manifest)
         except OSError as exc:
             reporter.add("ownership manifest", STATE_FAILED,

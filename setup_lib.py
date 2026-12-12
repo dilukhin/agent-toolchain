@@ -7,6 +7,7 @@ import json
 import locale
 import os
 import re
+import tempfile
 import shutil
 import subprocess
 import sys
@@ -165,6 +166,31 @@ def _decode_subprocess_output(data: bytes | None) -> str:
             return data.decode("utf-8", errors="replace")
 
 
+def data_root() -> Path:
+    override = os.environ.get("AGENT_TOOLCHAIN_DATA_DIR")
+    if override:
+        return Path(override).expanduser().resolve()
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA")
+        if base:
+            return (Path(base) / "agent-toolchain").resolve()
+    base = os.environ.get("XDG_DATA_HOME")
+    if base:
+        return (Path(base) / "agent-toolchain").expanduser().resolve()
+    return (Path.home() / ".local" / "share" / "agent-toolchain").resolve()
+
+
+def public_bin_dir() -> Path:
+    override = os.environ.get("AGENT_TOOLCHAIN_BIN_DIR")
+    if override:
+        return Path(override).expanduser().resolve()
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA")
+        if base:
+            return (Path(base) / "agent-toolchain" / "bin").resolve()
+    return (Path.home() / ".local" / "bin").resolve()
+
+
 def run(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = None, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
     raw = subprocess.run(
         cmd,
@@ -215,8 +241,14 @@ def save_manifest(path: Path, manifest: dict[str, Any]) -> None:
 def backup_file(path: Path, state_dir: Path, component: str) -> Path:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", component)
-    dest = state_dir / "backups" / stamp / safe / path.name
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    directory = state_dir / "backups" / stamp / safe
+    directory.mkdir(parents=True, exist_ok=True)
+    dest = directory / path.name
+    # Several model assignments may touch the same file within one second.
+    if dest.exists() or dest.is_symlink():
+        directory = Path(tempfile.mkdtemp(prefix=stamp + "-", dir=state_dir / "backups")) / safe
+        directory.mkdir()
+        dest = directory / path.name
     shutil.copy2(path, dest)
     return dest
 
@@ -404,6 +436,13 @@ def _strip_jsonc_trailing_commas(text: str) -> tuple[str, bool]:
     return "".join(out), changed
 
 
+def unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return result
+
+
 def parse_jsonc_object(data: bytes) -> tuple[dict[str, Any] | None, str | None, bool]:
     try:
         text = data.decode("utf-8")
@@ -412,8 +451,8 @@ def parse_jsonc_object(data: bytes) -> tuple[dict[str, Any] | None, str | None, 
     without_comments, comments = _strip_jsonc_comments(text)
     normalized, trailing = _strip_jsonc_trailing_commas(without_comments)
     try:
-        value = json.loads(normalized)
-    except json.JSONDecodeError as exc:
+        value = json.loads(normalized, object_pairs_hook=unique_json_object)
+    except ValueError as exc:
         return None, f"JSONC parse failed: {exc}", comments or trailing
     if not isinstance(value, dict):
         return None, "top-level config is not an object", comments or trailing

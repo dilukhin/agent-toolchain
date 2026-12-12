@@ -26,13 +26,40 @@
         "DeepSeek Chat"
       ]
     },
-    "anthropic/claude-opus-4.7": {
-      "display_name": "Anthropic Claude Opus 4.7",
+    "~anthropic/claude-opus-latest": {
+      "display_name": "Anthropic Claude Opus Latest",
       "role": "топ код/агент",
       "description": "Топовая модель для сложного агентного программирования",
       "legacy_names": [
-        "Claude Opus 4.7",
-        "Anthropic Claude Opus 4.7"
+        "Claude Opus Latest",
+        "Anthropic Claude Opus Latest"
+      ]
+    },
+    "~anthropic/claude-sonnet-latest": {
+      "display_name": "Anthropic Claude Sonnet Latest",
+      "role": "код/агент",
+      "description": "Быстрая универсальная модель для кодинга и агентных задач",
+      "legacy_names": [
+        "Claude Sonnet Latest",
+        "Anthropic Claude Sonnet Latest"
+      ]
+    },
+    "~anthropic/claude-fable-latest": {
+      "display_name": "Anthropic Claude Fable Latest",
+      "role": "сложные задачи",
+      "description": "Модель для сложного анализа и агентной работы",
+      "legacy_names": [
+        "Claude Fable Latest",
+        "Anthropic Claude Fable Latest"
+      ]
+    },
+    "~anthropic/claude-haiku-latest": {
+      "display_name": "Anthropic Claude Haiku Latest",
+      "role": "дешёвая быстрая",
+      "description": "Быстрая и недорогая модель для простых задач",
+      "legacy_names": [
+        "Claude Haiku Latest",
+        "Anthropic Claude Haiku Latest"
       ]
     },
     "qwen/qwen3.6-plus": {
@@ -43,12 +70,12 @@
         "Qwen 3.6 Plus"
       ]
     },
-    "deepseek/deepseek-v4-pro": {
-      "display_name": "DeepSeek V4 Pro",
+    "~deepseek/deepseek-v4-pro-latest": {
+      "display_name": "DeepSeek V4 Pro Latest",
       "role": "reasoning",
       "description": "Сильная reasoning/code модель",
       "legacy_names": [
-        "DeepSeek V4 Pro"
+        "DeepSeek V4 Pro Latest"
       ]
     },
     "minimax/minimax-m2.7": {
@@ -59,20 +86,20 @@
         "MiniMax M2.7"
       ]
     },
-    "z-ai/glm-5": {
-      "display_name": "GLM-5",
+    "~z-ai/glm-latest": {
+      "display_name": "GLM Latest",
       "role": "архитектор",
       "description": "Для архитектора/ревьюера: планирование, декомпозиция",
       "legacy_names": [
-        "GLM-5"
+        "GLM Latest"
       ]
     },
-    "moonshotai/kimi-k2.5": {
-      "display_name": "Kimi K2.5",
+    "~moonshotai/kimi-latest": {
+      "display_name": "Kimi Latest",
       "role": "агентная",
       "description": "Запасная агентная для tool-use и анализа кода",
       "legacy_names": [
-        "Kimi K2.5"
+        "Kimi Latest"
       ]
     },
     "z-ai/glm-5-turbo": {
