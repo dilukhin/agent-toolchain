@@ -9,6 +9,7 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,57 @@ CACHE_SCHEMA = 1
 DEFAULT_TTL = 24 * 60 * 60
 OPENCODE_LATEST_URL = "https://opencode.ai/update/api/latest/cli/npm"
 OPENCODE_LATEST_MAX_BYTES = 64 * 1024
+
+NPM_METADATA_TIMEOUT_SECONDS = 30.0
+_NPM_METADATA_ENV = {
+    "npm_config_fetch_timeout": "10000",
+    "npm_config_fetch_retries": "1",
+    "npm_config_fetch_retry_mintimeout": "1000",
+    "npm_config_fetch_retry_maxtimeout": "5000",
+}
+
+
+def npm_metadata_env(env=None):
+    child = dict(os.environ)
+    if env is not None:
+        child.update(env)
+    # Windows normalizes inherited environment keys to uppercase. Avoid duplicate
+    # entries for the same npm option when starting the child process.
+    child = {k: v for k, v in child.items() if k.lower() not in _NPM_METADATA_ENV}
+    child.update(_NPM_METADATA_ENV)
+    return child
+
+
+def npm_metadata_error(cp) -> str:
+    text = f"{cp.stdout}\n{cp.stderr}".lower()
+    if any(token in text for token in ("etimedout", "esockettimedout", "timeout", "timed out")):
+        return "network timeout"
+    if any(token in text for token in ("eai_again", "enotfound", "getaddrinfo", "dns")):
+        return "DNS/network lookup failed"
+    if any(token in text for token in ("ssl", "tls", "certificate", "cert_")):
+        return "TLS/SSL failure"
+    if any(token in text for token in ("econnreset", "econnrefused", "socket hang up")):
+        return "network connection failed"
+    if any(token in text for token in ("e404", "etarget")):
+        return "package version not published"
+    if any(token in text for token in ("e401", "e403", "unauthorized", "forbidden")):
+        return "registry authentication/authorization failed"
+    return f"npm view failed with exit code {cp.returncode}"
+
+
+def npm_error_message(reason: str) -> str:
+    reasons = {
+        "network timeout": "истекло время ожидания ответа npm",
+        "DNS/network lookup failed": "не удалось найти адрес сервера npm",
+        "TLS/SSL failure": "не удалось проверить защищённое соединение с npm",
+        "network connection failed": "соединение с npm прервано",
+        "registry authentication/authorization failed": "npm отказал в доступе. Проверьте настройки реестра и авторизации",
+        "package version not published": "запрошенная версия отсутствует в реестре npm",
+        "npm returned an empty metadata response": "npm вернул пустой ответ",
+    }
+    if reason.startswith("timeout after "):
+        return reasons["network timeout"]
+    return reasons.get(reason, "npm не подтвердил версию")
 
 
 def _version(value: Any) -> str | None:
@@ -105,10 +157,18 @@ def load_cache(path: Path | None = None) -> dict[str, Any]:
     path = path or cache_path()
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        if data.get("schema") != CACHE_SCHEMA or not isinstance(data.get("tools"), dict):
+        if (not isinstance(data, dict) or data.get("schema") != CACHE_SCHEMA
+                or not isinstance(data.get("tools"), dict)):
             return {"schema": CACHE_SCHEMA, "tools": {}}
+        # Old versions stored the raw npm stderr. Never echo it on a later show or launch.
+        data["tools"] = {name: item for name, item in data["tools"].items() if isinstance(item, dict)}
+        for item in data["tools"].values():
+            if item.get("provider") == "npm" and item.get("status") == "error" and "package" not in item:
+                item["error"] = ("Истекло время ожидания npm. Повторите toolchainctl updates refresh."
+                                 if item.get("error") == "npm lookup timed out"
+                                 else "Не удалось получить версию через npm. Повторите toolchainctl updates refresh.")
         return data
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, RecursionError):
         return {"schema": CACHE_SCHEMA, "tools": {}}
 
 
@@ -129,16 +189,21 @@ def _latest(item: ExternalCliInventory, timeout: float) -> tuple[str | None, str
         return _standalone_latest(timeout)
     provider = item.active.provider
     if provider == "npm" and item.active.package:
+        limit = min(timeout, NPM_METADATA_TIMEOUT_SECONDS)
         try:
-            cp = run([shutil.which("npm") or "npm", "view", item.active.package, "version", "--json"], timeout=timeout)
+            cp = run([shutil.which("npm") or "npm", "view", item.active.package, "version", "--json"],
+                     env=npm_metadata_env(), timeout=limit)
         except (TimeoutError, subprocess.TimeoutExpired):
-            return None, "npm lookup timed out"
-        if cp.returncode == 0:
-            try:
-                return str(json.loads(cp.stdout)), None
-            except (ValueError, TypeError):
-                return None, "npm returned malformed version"
-        return None, (cp.stderr or "npm lookup failed").strip()[-240:]
+            return None, f"npm не завершил проверку за {limit:g} с. Проверьте доступ к реестру npm."
+        if cp.returncode != 0:
+            return None, npm_error_message(npm_metadata_error(cp))
+        try:
+            value = json.loads(cp.stdout)
+        except (ValueError, TypeError, RecursionError):
+            value = None
+        if not isinstance(value, str):
+            return None, "npm вернул некорректную версию."
+        return value, None
     if provider == "chocolatey":
         choco = shutil.which("choco")
         if not choco:
@@ -159,43 +224,83 @@ def _latest(item: ExternalCliInventory, timeout: float) -> tuple[str | None, str
     return None, "no safe provider-native lookup available"
 
 
-def refresh(*, path: Path | None = None, timeout: float = 3.0) -> dict[str, Any]:
-    # setup_lib.run is intentionally kept as the bounded adapter seam for tests and callers.
-    result: dict[str, Any] = {"schema": CACHE_SCHEMA, "tools": {}}
-    now = time.time()
-    for name, inventory in common_external_cli_inventory().items():
-        installed = inventory.active.version if inventory.active else None
-        latest, error, reason = None, None, None
-        if not inventory.active:
-            status = "not_installed"
-            reason = "Программа не найдена в PATH; проверка обновлений пропущена."
-        elif inventory.conflict:
-            status = "conflict"
-            reason = "Обнаружен конфликт способов установки; проверка обновлений пропущена."
-        elif not _lookup_supported(inventory):
-            status = "unsupported"
-            reason = "Для этого способа установки или версии проверка обновлений пока не поддерживается."
-        else:
-            try:
-                latest, error = _latest(inventory, timeout)
-            except (OSError, TimeoutError, subprocess.TimeoutExpired):
-                error = "Запрос версии не выполнен; проверьте доступность сети и менеджера пакетов."
-            if not error:
-                latest = _version(latest)
-                if latest is None:
-                    error = "Источник вернул некорректную версию."
-            status = "error" if error else "ok"
-        advice = None
-        if status == "ok":
-            if name != "opencode" or not (_version(installed) or "").startswith("2."):
-                advice = inventory.update_advice
-        result["tools"][name] = {
-            "tool": name, "provider": inventory.active.provider if inventory.active else "unknown",
-            "installed_version": installed, "latest_version": latest,
-            "checked_at": now, "status": status,
-            "error": error, "reason": reason, "advice": advice,
-        }
-    atomic_write(path or cache_path(), (json.dumps(result, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+def _confirmed(record, now):
+    if not isinstance(record, dict):
+        return None
+    version = _version(record.get("latest_version"))
+    stamp = record.get("checked_at")
+    if version and type(stamp) in (int, float) and 0 < stamp <= now:
+        return {"latest_version": version, "checked_at": stamp}
+    return None
+
+
+def last_success_note(record):
+    if record.get("status") != "error" or record.get("provider") != "npm":
+        return None
+    last = _confirmed(record.get("last_success"), time.time())
+    if not last:
+        return None
+    when = time.strftime("%Y-%m-%d %H:%M", time.localtime(last["checked_at"]))
+    return f"Последняя успешная проверка {when} — {last['latest_version']}. Сейчас версия не подтверждена."
+
+
+def _refresh_one(name, inventory, previous, timeout):
+    npm = bool(inventory.active and inventory.active.provider == "npm")
+    limit = timeout if timeout is not None else (NPM_METADATA_TIMEOUT_SECONDS if npm else 3.0)
+    installed = inventory.active.version if inventory.active else None
+    latest, error, reason = None, None, None
+    if not inventory.active:
+        status = "not_installed"
+        reason = "Программа не найдена в PATH; проверка обновлений пропущена."
+    elif inventory.conflict:
+        status = "conflict"
+        reason = "Обнаружен конфликт способов установки; проверка обновлений пропущена."
+    elif not _lookup_supported(inventory):
+        status = "unsupported"
+        reason = "Для этого способа установки или версии проверка обновлений пока не поддерживается."
+    else:
+        try:
+            latest, error = _latest(inventory, limit)
+        except (OSError, TimeoutError, subprocess.TimeoutExpired):
+            error = "Запрос версии не выполнен; проверьте доступность сети и менеджера пакетов."
+        if not error:
+            latest = _version(latest)
+            if latest is None:
+                error = "Источник вернул некорректную версию."
+        status = "error" if error else "ok"
+    advice = None
+    if status == "ok":
+        if name != "opencode" or not (_version(installed) or "").startswith("2."):
+            advice = inventory.update_advice
+    record = {
+        "tool": name, "provider": inventory.active.provider if inventory.active else "unknown",
+        "installed_version": installed, "latest_version": latest,
+        "checked_at": time.time(), "status": status,
+        "error": error, "reason": reason, "advice": advice,
+    }
+    if npm:
+        record["package"] = inventory.active.package
+        if (status == "error" and previous.get("provider") == "npm"
+                and previous.get("package") == inventory.active.package
+                and previous.get("installed_version") == installed):
+            # Keep historical evidence separate. It cannot authorize an update recommendation.
+            source = previous if previous.get("status") == "ok" else previous.get("last_success")
+            last = _confirmed(source, record["checked_at"])
+            if last:
+                record["last_success"] = last
+    return record
+
+
+def refresh(*, path: Path | None = None, timeout: float | None = None) -> dict[str, Any]:
+    path = path or cache_path()
+    previous = load_cache(path)["tools"]
+    items = common_external_cli_inventory()
+    # Independent queries share wall time. Only the caller writes the combined cache.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = {name: pool.submit(_refresh_one, name, item, previous.get(name, {}), timeout)
+                for name, item in items.items()}
+        result = {"schema": CACHE_SCHEMA, "tools": {name: job.result() for name, job in jobs.items()}}
+    atomic_write(path, (json.dumps(result, indent=2, sort_keys=True) + "\n").encode("utf-8"))
     return result
 
 

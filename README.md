@@ -72,7 +72,7 @@ toolchainctl update          обновить установленный упр�
 toolchainctl update --apply  обновить core и затем применить новый target state
 ```
 
-`--version` использует semantic version управляющего core `0.3.5` и идентичность именно запущенного установленного payload. Для production core с доказанным `source_ref` формат — `toolchainctl 0.3.5.<8hex>`, где `<8hex>` — первые восемь символов полного source SHA из managed-core marker. Локально опубликованный core без доказанного Git SHA явно помечается четвёртой частью `local-<fingerprint8>` (либо `dev` без marker), поэтому версия не подменяется текущим checkout или удалённым `main`.
+`--version` использует semantic version управляющего core `0.3.6` и идентичность именно запущенного установленного payload. Для production core с доказанным `source_ref` формат — `toolchainctl 0.3.6.<8hex>`, где `<8hex>` — первые восемь символов полного source SHA из managed-core marker. Локально опубликованный core без доказанного Git SHA явно помечается четвёртой частью `local-<fingerprint8>` (либо `dev` без marker), поэтому версия не подменяется текущим checkout или удалённым `main`.
 
 Обычные `check`/`apply`/`updates`/`update` и ранние ошибки оставляют identity один раз в stderr. Для `opencode-proxied` и `codex-proxied` собственная версия доступна через `--wrapper-version`, структурированные метаданные — через `--health-json`; `--version` по-прежнему передаётся дочернему CLI. [Контракт диагностической identity и provenance](docs/diagnostic_identity_ru.md).
 
@@ -112,6 +112,12 @@ toolchainctl update --apply  обновить core и затем примени�
 `check` не создаёт state/runtime/skills, не выполняет package install, clone/pull, chmod или backup. `apply` меняет только доказанно управляемые ресурсы. Неизвестное содержимое не усыновляется автоматически.
 
 `toolchainctl agents inspect [--project PATH] [--json]` также строго read-only и не обращается к сети: он перечисляет известные global/custom/project/inline/system-managed config layers и Markdown-agent sources, показывает только безопасные metadata (`model`, `mode`, наличие `description`/prompt/permission/tools`, path/hash) и отмечает коллизии имён. Содержимое prompt/description, permission patterns и inline config не выводятся; remote organizational config и фактический runtime merge остаются отдельными источниками evidence.
+
+### Проверка версий OpenCode и Codex
+
+`toolchainctl updates refresh` отдельно проверяет каталог моделей и версии самих программ. Если в каталоге нет новых версий моделей, сообщение о них не повторяется. Результаты можно посмотреть командами `toolchainctl models` и `toolchainctl updates show`.
+
+С версии 0.3.6 запросы к npm для OpenCode и Codex выполняются одновременно. На каждый процесс отводится до 30 секунд. При ошибке `latest=unknown` означает, что текущую версию в реестре подтвердить не удалось. При наличии предыдущей успешной проверки того же пакета и установленной версии её результат и дата выводятся отдельно. Если сбой повторяется, для установки OpenCode 2 и Codex через npm проверьте `npm view @opencode/cli version --json` и `npm view @openai/codex version --json` в том же терминале.
 
 ### Проверка перед установкой пакетов OpenCode
 

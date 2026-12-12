@@ -54,7 +54,7 @@ from setup_migration import (
 from setup_path import reconcile_public_bin_path
 from setup_tool_skills import reconcile_pinned_tool_skills
 from setup_tools import parse_tool_specs, resolve_tool_specs
-from setup_external_updates import cache_path, load_cache, refresh
+from setup_external_updates import cache_path, last_success_note, load_cache, refresh
 from setup_inventory import common_external_cli_inventory
 import setup_yc_transitional_guard
 import setup_yc_owner_component
@@ -531,22 +531,28 @@ def _updates_phase(args: argparse.Namespace) -> int:
         setup_model_catalog.refresh_models(setup_models.recommendations())
         try:
             data = refresh()
-        except Exception as exc:
-            print(f"update advisory refresh failed: {exc}", file=sys.stderr)
+        except Exception:
+            print("Не удалось обновить сведения о версиях программ. Проверьте доступ к кэшу и менеджеру пакетов.", file=sys.stderr)
             return 0
     else:
         data = load_cache()
     print(f"cache: {cache_path()}")
-    inventories = common_external_cli_inventory()
-    for name in ("opencode", "codex"):
-        record = data.get("tools", {}).get(name, {})
-        inventory = inventories[name]
-        print(f"{name}: provider={record.get('provider', inventory.active.provider if inventory.active else 'unknown')} "
-              f"installed={record.get('installed_version', inventory.active.version if inventory.active else 'unknown')} "
-              f"latest={record.get('latest_version', 'unknown')} status={record.get('status', 'missing')}")
+    tools = data.get("tools", {})
+    names = ("opencode", "codex")
+    inventories = common_external_cli_inventory() if any(not tools.get(name) for name in names) else {}
+    for name in names:
+        record = tools.get(name, {})
+        active = inventories[name].active if not record else None
+        provider = record.get("provider") or (active.provider if active else "unknown")
+        installed = record.get("installed_version") or (active.version if active else None) or "unknown"
+        print(f"{name}: provider={provider} installed={installed} "
+              f"latest={record.get('latest_version') or 'unknown'} status={record.get('status', 'missing')}")
         detail = record.get("reason") or record.get("error")
         if detail:
             print(f"  {detail}")
+        history = last_success_note(record)
+        if history:
+            print(f"  {history}")
     return 0
 
 
