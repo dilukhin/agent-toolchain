@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 import sys
 
-CORE_SEMVER = '0.3.5'
+CORE_SEMVER = '0.3.6'
 CORE_MARKER = '.agent-toolchain-managed-core.json'
 BUNDLED_IDENTITY = 'core_identity.json'
 
