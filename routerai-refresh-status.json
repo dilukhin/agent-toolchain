@@ -3,32 +3,32 @@
   "schema": 1,
   "owner": "agent-toolchain:routerai-status:v1",
   "completion_contract": 1,
-  "updated_at": "2026-12-12T22:21:59Z",
+  "updated_at": "2026-12-12T22:23:43Z",
   "published": {
     "catalog_observed_at": "2026-12-06T21:34:46Z",
-    "main_sha": "5fe2f72e6c717969f857c3cb4124a64c396f84a2"
+    "main_sha": "36cdb5c10957642d624c4c4470c4d704da620ff3"
   },
   "last_successful_check": {
-    "at": "2026-12-12T22:11:04Z",
-    "catalog_changed": true
+    "at": "2026-12-12T22:22:16Z",
+    "catalog_changed": false
   },
   "last_attempt": {
-    "at": "2026-12-12T22:21:59Z",
+    "at": "2026-12-12T22:23:43Z",
     "trigger": "push",
-    "run_id": 49032728578,
+    "run_id": 49033859507,
     "run_attempt": 1,
     "status": "failed",
-    "phase": "publish-prices",
+    "phase": "pull-request",
     "error": {
-      "code": "price-publication",
-      "summary": "Проверенные тарифы не опубликованы; используется последняя подтверждённая версия.",
-      "advice": "Проверьте ownership, лимиты цен и SHA канала automation/routerai-prices; повторите полный refresh."
+      "code": "pull-request",
+      "summary": "Не удалось создать, переиспользовать или подтвердить pull request обновления RouterAI.",
+      "advice": "Проверьте открытый RouterAI PR и повторите штатное обновление."
     }
   },
   "candidate": {
     "catalog_observed_at": "2026-12-12T22:11:03Z",
-    "branch_sha": "f0f7084a50ad60c85bfd4c2c54b257cce7758c7a",
+    "branch_sha": "7df76232cab8d1ad8ce4c9ac553ed0d1bca4c8ee",
     "pr_number": 140,
-    "validation": "success"
+    "validation": "pending"
   }
 }
