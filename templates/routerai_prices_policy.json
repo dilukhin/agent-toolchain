@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "_comment": "Reviewed initial financial scope: Whisper Turbo only, documented duration billing. 0.0013 RUB/second is an absolute publication/reservation ceiling, not an observed rate. Other models remain unpriced. See docs/routerai_prices_contract_ru.md.",
+  "models": {
+    "openai/whisper-large-v3-turbo": {
+      "api": "audio/transcriptions",
+      "ceilings": {
+        "prompt": {
+          "unit": "token",
+          "rub": "0.0013"
+        },
+        "seconds": {
+          "unit": "second",
+          "rub": "0.0013"
+        },
+        "completion": {
+          "unit": "token",
+          "rub": "0"
+        }
+      },
+      "billing_contract": "routerai-whisper-turbo-seconds-v1"
+    },
+    "openai/whisper-large-v3": {
+      "api": "audio/transcriptions",
+      "ceilings": {}
+    },
+    "qwen/qwen3-asr-flash-2026-02-10": {
+      "api": "audio/transcriptions",
+      "ceilings": {}
+    },
+    "openai/gpt-4o": {
+      "api": "chat",
+      "ceilings": {}
+    }
+  }
+}

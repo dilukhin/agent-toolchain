@@ -1,4 +1,4 @@
-"""Exact-ref ToolSpec deployment for agent-toolchain managed Python CLI tools."""
+"""Exact-ref ToolSpec deployment for agent-toolchain managed CLI tools."""
 from __future__ import annotations
 
 import json
@@ -6,7 +6,9 @@ import hashlib
 import os
 import shutil
 import stat
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -15,11 +17,14 @@ from setup_lib import (
     STATE_CONFIGURED,
     STATE_CONFLICT,
     STATE_FAILED,
+    STATE_INFO,
     STATE_MISSING,
     STATE_OK,
     STATE_OUTDATED,
     STATE_SKIPPED,
     atomic_write,
+    data_root,
+    public_bin_dir,
     run,
 )
 from setup_tools import ToolSpec
@@ -27,31 +32,6 @@ from core_identity import BUNDLED_IDENTITY, read_identity
 
 _RUNTIME_MARKER = ".agent-toolchain-managed-tool.json"
 _ENTRYPOINT_MARKER = "agent-toolchain:managed-entrypoint:v1"
-
-
-def data_root() -> Path:
-    override = os.environ.get("AGENT_TOOLCHAIN_DATA_DIR")
-    if override:
-        return Path(override).expanduser().resolve()
-    if os.name == "nt":
-        base = os.environ.get("LOCALAPPDATA")
-        if base:
-            return (Path(base) / "agent-toolchain").resolve()
-    base = os.environ.get("XDG_DATA_HOME")
-    if base:
-        return (Path(base) / "agent-toolchain").expanduser().resolve()
-    return (Path.home() / ".local" / "share" / "agent-toolchain").resolve()
-
-
-def public_bin_dir() -> Path:
-    override = os.environ.get("AGENT_TOOLCHAIN_BIN_DIR")
-    if override:
-        return Path(override).expanduser().resolve()
-    if os.name == "nt":
-        base = os.environ.get("LOCALAPPDATA")
-        if base:
-            return (Path(base) / "agent-toolchain" / "bin").resolve()
-    return (Path.home() / ".local" / "bin").resolve()
 
 
 def platform_name() -> str:
@@ -74,6 +54,10 @@ def _venv_command(venv: Path, command: str) -> Path:
     if os.name == "nt":
         return venv / "Scripts" / f"{command}.exe"
     return venv / "bin" / command
+
+
+def _go_command(release: Path, command: str) -> Path:
+    return release / (f"{command}.exe" if os.name == "nt" else command)
 
 
 def _release_dir(spec: ToolSpec) -> Path:
@@ -115,17 +99,18 @@ def _builtin_payload(spec: ToolSpec) -> dict[str, bytes]:
     source = source_dir / f"{spec.module}.py"
     payload = {f"{spec.module}.py": _canonical_text_payload(source)}
     if spec.name == "proxy-tools":
-        for dependency in ("setup_inventory.py", "setup_external_updates.py", "setup_lib.py", "core_identity.py"):
+        for dependency in ("setup_inventory.py", "setup_external_updates.py", "setup_lib.py", "core_identity.py", "opencode_legacy.py", "opencode_winlock.py",
+                           "project_profile_launch.py", "toolchain_state.py", "setup_workspace_trust.py",
+                           "workspace_trust_contract.py", "setup_manifest.py"):
             payload[dependency] = _canonical_text_payload(source_dir / dependency)
         payload[BUNDLED_IDENTITY] = (json.dumps(read_identity(source_dir), sort_keys=True) + "\n").encode("utf-8")
     for command in spec.entrypoints:
-        script = (
-            "#!/usr/bin/env python3\n"
-            "import sys as _sys\n"
-            "_sys.dont_write_bytecode = True\n"
-            f"from {spec.module} import main\n"
-            f"raise SystemExit(main([\"{command.removesuffix('-proxied')}\", *_sys.argv[1:]]))\n"
+        dispatch = (
+            'from proxy_tools import launch\nraise SystemExit(launch("opencode", _sys.argv[1:], guarded=True))\n'
+            if spec.name == "proxy-tools" and command == "opencode" else
+            f'from {spec.module} import main\nraise SystemExit(main(["{command.removesuffix("-proxied")}", *_sys.argv[1:]]))\n'
         )
+        script = "#!/usr/bin/env python3\nimport sys as _sys\n_sys.dont_write_bytecode = True\n" + dispatch
         payload[f"{command}.py"] = script.encode("utf-8")
     return payload
 
@@ -157,7 +142,7 @@ def _builtin_release_payload_matches(release: Path, spec: ToolSpec) -> bool:
             target = release / relative
             if target.read_bytes() != content:
                 return False
-            if os.name != "nt" and relative.endswith("-proxied.py"):
+            if os.name != "nt" and relative in {f"{cmd}.py" for cmd in spec.entrypoints}:
                 if target.stat().st_mode & required_exec != required_exec:
                     return False
     except OSError:
@@ -183,6 +168,18 @@ def _owned_release(release: Path, spec: ToolSpec) -> bool:
     )
     if not base_owned:
         return False
+    if spec.runtime == "go-binary":
+        binary = _go_command(release, spec.entrypoints[0])
+        try:
+            files = {p.name for p in release.iterdir() if p.is_file() and not p.is_symlink()}
+            if files != {_RUNTIME_MARKER, binary.name} or any(p.is_symlink() or not p.is_file() for p in release.iterdir()):
+                return False
+            if os.name != "nt" and not binary.stat().st_mode & stat.S_IXUSR:
+                return False
+            digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+        except OSError:
+            return False
+        return data == {**_marker_payload(spec), "binary_sha256": digest}
     if spec.runtime != "python-builtin":
         return True
     desired_fingerprint = _builtin_fingerprint(spec)
@@ -200,6 +197,12 @@ def _validate_supported_spec(spec: ToolSpec) -> str | None:
     if spec.source == "builtin" and spec.runtime == "python-builtin" and spec.update_policy == "bundled-with-setup":
         if len(spec.entrypoints) < 1 or not spec.module:
             return "builtin Python tool requires module and entrypoints"
+        return None
+    if spec.source == "git" and spec.runtime == "go-binary" and spec.update_policy == "pinned-tested":
+        if not spec.repo or not _is_commit_sha(spec.ref) or len(spec.entrypoints) != 1:
+            return "Go binary requires a repository, exact 40-hex commit and one public command"
+        if spec.name != "tunnelctl" or spec.entrypoints != ("tunnelctl",) or len(spec.health_contract) != 1 or spec.health_contract[0].argv != ("tunnelctl", "--version"):
+            return "current Go binary deployer supports tunnelctl --version health only"
         return None
     if spec.source != "git" or spec.runtime != "python-venv" or spec.update_policy != "pinned-tested":
         return (
@@ -243,6 +246,92 @@ def _health(spec: ToolSpec, release: Path) -> tuple[bool, str]:
     return True, "; ".join(details) or "runtime checks passed"
 
 
+def _health_go(spec: ToolSpec, release: Path) -> tuple[bool, str]:
+    binary = _go_command(release, spec.entrypoints[0])
+    if not binary.is_file():
+        return False, f"expected installed binary is missing: {binary}"
+    details = []
+    for check in spec.health_contract:
+        try:
+            cp = run([str(binary), *check.argv[1:]], timeout=15)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, f"installed binary health failed: {exc}"
+        if cp.returncode != 0 or not cp.stdout.strip().startswith("tunnelctl "):
+            return False, f"installed binary version failed: {(cp.stderr or cp.stdout).strip()[-240:]}"
+        details.append(cp.stdout.strip().splitlines()[0])
+    ssh = shutil.which("ssh")
+    if not ssh:
+        return False, "OpenSSH client is required to run tunnelctl"
+    try:
+        cp = run([ssh, "-V"], timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"OpenSSH client failed: {exc}"
+    if cp.returncode != 0:
+        return False, f"OpenSSH client failed: {(cp.stderr or cp.stdout).strip()[-240:]}"
+    return True, "; ".join(details) + "; OpenSSH client available"
+
+
+def _install_go_release(spec: ToolSpec, reporter: Reporter) -> Path | None:
+    release = _release_dir(spec)
+    if release.exists() or release.is_symlink():
+        if _owned_release(release, spec):
+            return release
+        reporter.add(f"{spec.name} runtime", STATE_CONFLICT, f"runtime path exists but ownership is not proven: {release}")
+        return None
+    git, go = shutil.which("git"), shutil.which("go")
+    if not git or not go:
+        reporter.add(f"{spec.name} runtime", STATE_FAILED, "Git and Go 1.22+ are required to build exact-ref tunnelctl source. MANUAL ACTION REQUIRED: on Ubuntu/Debian run toolchainctl apply --install-needed (or install git, golang-go and openssh-client manually)")
+        return None
+    try:
+        version = run([go, "version"], timeout=10)
+        if version.returncode != 0:
+            raise ValueError("Go compiler did not respond successfully")
+    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        reporter.add(f"{spec.name} runtime", STATE_FAILED, f"Go compiler prerequisite failed: {exc}")
+        return None
+    try:
+        release.parent.mkdir(parents=True, exist_ok=True)
+        release.mkdir()
+    except FileExistsError:
+        reporter.add(f"{spec.name} runtime", STATE_CONFLICT, f"runtime path appeared concurrently: {release}")
+        return None
+    except OSError as exc:
+        reporter.add(f"{spec.name} runtime", STATE_FAILED, f"cannot create runtime path: {exc}")
+        return None
+    complete = False
+    try:
+        with tempfile.TemporaryDirectory(prefix="agent-toolchain-go-source-") as temporary:
+            source = Path(temporary) / "source"
+            env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GOTOOLCHAIN": "local", "GOWORK": "off", "CGO_ENABLED": "0"}
+            clone = run([git, "clone", "--no-checkout", "--", spec.repo, str(source)], env=env, timeout=120)
+            if clone.returncode != 0:
+                raise ValueError("source clone failed: " + clone.stderr.strip()[-300:])
+            checkout = run([git, "-C", str(source), "checkout", "--detach", spec.ref], env=env, timeout=60)
+            if checkout.returncode != 0:
+                raise ValueError("exact-ref checkout failed: " + checkout.stderr.strip()[-300:])
+            head = run([git, "-C", str(source), "rev-parse", "HEAD"], env=env, timeout=10)
+            if head.returncode != 0 or head.stdout.strip().lower() != spec.ref.lower():
+                raise ValueError("source checkout HEAD does not match exact ToolSpec ref")
+            binary = _go_command(release, spec.entrypoints[0])
+            build = run([go, "build", "-trimpath", "-buildvcs=false", "-o", str(binary), "./cmd/tunnelctl"], cwd=source, env=env, timeout=300)
+            if build.returncode != 0:
+                raise ValueError("Go build failed: " + build.stderr.strip()[-400:])
+        ok, detail = _health_go(spec, release)
+        if not ok:
+            raise ValueError("new binary failed health: " + detail)
+        marker = {**_marker_payload(spec), "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}
+        atomic_write(_marker_path(release), (json.dumps(marker, sort_keys=True) + "\n").encode("utf-8"))
+        complete = True
+        reporter.add(f"{spec.name} runtime", STATE_CONFIGURED, f"built exact-ref Go binary {spec.ref[:12]}: {release}")
+        return release
+    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        reporter.add(f"{spec.name} runtime", STATE_FAILED, str(exc))
+        return None
+    finally:
+        if not complete and release.exists() and not release.is_symlink():
+            shutil.rmtree(release, ignore_errors=True)
+
+
 def _pip_source(spec: ToolSpec) -> str:
     assert spec.repo is not None and spec.ref is not None
     repo = spec.repo
@@ -268,14 +357,14 @@ def _install_release(spec: ToolSpec, python_exe: str, reporter: Reporter) -> Pat
         reporter.add(
             f"{spec.name} runtime",
             STATE_FAILED,
-            f"base Python {version} cannot create an isolated venv. MANUAL ACTION REQUIRED: install venv/ensurepip support and rerun toolchainctl apply",
+            f"base Python {version} cannot create an isolated venv/ensurepip runtime. MANUAL ACTION REQUIRED: on Ubuntu/Debian run sudo apt-get update && sudo apt-get install -y python3-venv, or run toolchainctl apply --install-needed",
         )
         return None
     if not shutil.which("git"):
         reporter.add(
             f"{spec.name} runtime",
             STATE_FAILED,
-            "Git is required to install the exact repository ref. MANUAL ACTION REQUIRED: install Git and rerun toolchainctl apply",
+            "Git is required to install the exact repository ref. MANUAL ACTION REQUIRED: on Ubuntu/Debian run sudo apt-get install -y git, or run toolchainctl apply --install-needed",
         )
         return None
 
@@ -505,13 +594,111 @@ def _report_resolution(spec: ToolSpec, command: str, target: Path, reporter: Rep
         )
 
 
+def _check_opencode_guard(spec: ToolSpec, target: Path, reporter: Reporter, check: bool, manifest: dict) -> bool:
+    from opencode_legacy import reconcile_installation
+    from setup_inventory import OpenCodeNotInstalled, raw_opencode_target
+    from opencode_winlock import explain_guard_file_error
+
+    public = _public_entrypoint(spec, "opencode")
+    # Report the inherited command resolution. A change to the registry,
+    # .bashrc, or this process's PATH cannot change the invoking shell.
+    resolved = shutil.which("opencode")
+    vendor = public
+    try:
+        candidate, argv = raw_opencode_target()
+        vendor = Path(argv[-1])
+        if reconcile_installation(vendor, check=check):
+            reporter.add("защита opencode", STATE_CONFIGURED, f"защищён прежний путь запуска: {vendor}")
+    except OpenCodeNotInstalled as exc:
+        from setup_opencode_npm_fresh import locate, reconcile_recorded
+        npm = shutil.which("npm")
+        if npm:
+            try:
+                layout = locate(npm, runner=run)
+            except (OSError, ValueError):
+                layout = None  # The core phase handles eligibility for a fresh install.
+            if layout and os.path.lexists(layout.receipt) and not os.path.lexists(layout.intent):
+                try:
+                    version, changed = reconcile_recorded(layout, check=check)
+                except (OSError, ValueError) as error:
+                    reporter.add("защита opencode", STATE_CONFLICT, str(error))
+                    return False
+                reporter.add("защита opencode", STATE_CONFIGURED if changed else STATE_OK,
+                             f"проверен guard @opencode/cli@{version}: {layout.vendor}")
+                reporter.add("OpenCode PATH", STATE_INFO, f"каталог {layout.command.parent} отсутствует в PATH этой оболочки")
+                return True
+        reporter.add("защита opencode", STATE_MISSING, str(exc))
+        return False
+    except OSError as exc:
+        # On a failed rename Windows supplies the (nonexistent) destination as
+        # filename2. Restart Manager must inspect the existing original image.
+        reporter.add("защита opencode", STATE_CONFLICT, explain_guard_file_error(vendor, exc))
+        return False
+    except ValueError as exc:
+        reporter.add("защита opencode", STATE_CONFLICT, f"защита не готова: {exc}; opencode -> {resolved}; ожидается {public}")
+        return False
+    if not resolved or Path(resolved).resolve() not in {public.resolve(), target.resolve(), candidate}:
+        reporter.add("защита opencode", STATE_CONFLICT,
+                     f"защита не активна: opencode -> {resolved}; ожидается {public}. "
+                     f"До проверки в новом терминале запускайте обёртку по полному пути: {public}.")
+        return False
+    reporter.add("защита opencode", STATE_OK, f"{resolved} через прокси; защищён прежний путь: {vendor}")
+    return True
+
+
+def _npm_owns_public_slot(public: Path) -> bool | str:
+    """Keep a verified npm shim, or reserve npm's empty slot on fresh install.
+
+    An uncertain npm prefix is a conflict, not permission to publish into its slot.
+    """
+    from setup_inventory import OpenCodeNotInstalled, raw_opencode_target
+    try:
+        candidate, argv = raw_opencode_target()
+        return (os.path.lexists(public) and public.resolve() == candidate and
+                any(p.parts[-3:] == ("node_modules", "@opencode", "cli") for p in Path(argv[-1]).parents))
+    except OpenCodeNotInstalled:
+        npm = shutil.which("npm")
+        if npm:
+            try:
+                cp = run([npm, "prefix", "-g"], timeout=15)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                return f"cannot verify npm global prefix for {public}: {exc}"
+            if cp.returncode != 0:
+                return f"cannot verify npm global prefix for {public}: npm prefix -g exited {cp.returncode}: {(cp.stderr or cp.stdout).strip()[-240:]}"
+            raw_prefix = cp.stdout.strip()
+            if not raw_prefix or len(raw_prefix.splitlines()) != 1 or "\x00" in raw_prefix or not Path(raw_prefix).is_absolute():
+                return f"cannot verify npm global prefix for {public}: npm prefix -g returned an invalid absolute path"
+            try:
+                prefix = Path(raw_prefix)
+                if (prefix if os.name == "nt" else prefix / "bin").resolve() != public.parent.resolve():
+                    return False
+                if os.path.lexists(public):
+                    from setup_opencode_npm_fresh import Layout
+                    layout = Layout(prefix)
+                    layout.validate()
+                    if not any(os.path.lexists(p) for p in (layout.receipt, layout.intent)):
+                        return f"не подтверждено владение npm shim вне PATH: {public}"
+                return True
+            except (OSError, ValueError) as exc:
+                return f"cannot verify npm global prefix for {public}: {exc}"
+    except (ValueError, OSError):
+        pass
+    return False
+
+
 def _manifest_record(spec: ToolSpec, release: Path) -> dict[str, object]:
     venv = release / "venv"
     entries: dict[str, dict[str, str]] = {}
     for command in spec.entrypoints:
+        if spec.runtime == "python-venv":
+            target = _venv_command(venv, command)
+        elif spec.runtime == "go-binary":
+            target = _go_command(release, command)
+        else:
+            target = release / f"{command}.py"
         entries[command] = {
             "public_path": str(_public_entrypoint(spec, command)),
-            "target": str(_venv_command(venv, command) if spec.runtime == "python-venv" else release / f"{command}.py"),
+            "target": str(target),
         }
     result = {
         "owner": "agent-toolchain",
@@ -527,6 +714,8 @@ def _manifest_record(spec: ToolSpec, release: Path) -> dict[str, object]:
 
     if spec.name == "proxy-tools" and spec.runtime == "python-builtin":
         result["core_identity"] = json.loads((release / BUNDLED_IDENTITY).read_text(encoding="utf-8"))
+    if spec.runtime == "go-binary":
+        result["binary_sha256"] = hashlib.sha256(_go_command(release, spec.entrypoints[0]).read_bytes()).hexdigest()
     return result
 
 
@@ -592,13 +781,38 @@ def reconcile_builtin_tool(spec: ToolSpec, reporter: Reporter, *, check: bool, m
             reporter.add(f"{spec.name} health", STATE_CONFLICT, f"health command failed: {cp.stderr.strip()[-240:]}")
             return False
     reporter.add(f"{spec.name} health", STATE_OK, "builtin runtime checks passed")
+    desired = _manifest_record(spec, release)
     for command in spec.entrypoints:
         target = release / f"{command}.py"
-        ok, changed = _reconcile_entrypoint(spec, command, target, manifest.get("managed_tools", {}).get(spec.name), reporter, check)
+        if command == "opencode":
+            npm_slot = _npm_owns_public_slot(_public_entrypoint(spec, command))
+            if isinstance(npm_slot, str):
+                reporter.add("защита opencode", STATE_CONFLICT, npm_slot)
+                del desired["entrypoints"][command]
+                continue
+            if npm_slot:
+                del desired["entrypoints"][command]
+                _check_opencode_guard(spec, target, reporter, check, manifest)
+                continue
+        # A newly published public shim must not shadow an unsupported installation.
+        guarded_first = (command == "opencode" and not os.path.lexists(_public_entrypoint(spec, command))
+                         and bool(shutil.which(command)))
+        if guarded_first and not _check_opencode_guard(spec, target, reporter, check, manifest):
+            del desired["entrypoints"][command]
+            continue
+        ok, _ = _reconcile_entrypoint(spec, command, target, manifest.get("managed_tools", {}).get(spec.name), reporter, check)
         if not ok:
-            return False
-        _report_resolution(spec, command, target, reporter)
-    desired = _manifest_record(spec, release)
+            if command != "opencode":
+                return False
+            reporter.add("защита opencode", STATE_CONFLICT if not check else STATE_OUTDATED,
+                         f"защита не активна; проверьте {_public_entrypoint(spec, command)}")
+            del desired["entrypoints"][command]
+            continue
+        if command == "opencode":
+            if not guarded_first:
+                _check_opencode_guard(spec, target, reporter, check, manifest)
+        else:
+            _report_resolution(spec, command, target, reporter)
     previous = manifest.setdefault("managed_tools", {}).get(spec.name)
     if previous != desired:
         if check:
@@ -645,7 +859,7 @@ def reconcile_python_tool(
                 reporter.add(
                     f"{spec.name} runtime",
                     STATE_CONFLICT,
-                    f"base Python {version} lacks venv/ensurepip. MANUAL ACTION REQUIRED: install venv support before toolchainctl apply",
+                    f"base Python {version} lacks venv/ensurepip. MANUAL ACTION REQUIRED: on Ubuntu/Debian run sudo apt-get update && sudo apt-get install -y python3-venv, or run toolchainctl apply --install-needed",
                 )
             else:
                 reporter.add(
@@ -697,6 +911,63 @@ def reconcile_python_tool(
     return entrypoint_changed
 
 
+def reconcile_go_tool(spec: ToolSpec, reporter: Reporter, *, check: bool, skip_install: bool, manifest: dict[str, Any]) -> bool:
+    if platform_name() not in spec.platforms:
+        reporter.add(f"{spec.name} runtime", STATE_SKIPPED, f"not enabled on {platform_name()}")
+        return False
+    unsupported = _validate_supported_spec(spec)
+    if unsupported:
+        reporter.add(f"{spec.name} runtime", STATE_CONFLICT, unsupported)
+        return False
+    if skip_install:
+        reporter.add(f"{spec.name} runtime", STATE_SKIPPED, "managed tool runtime reconciliation skipped")
+        return False
+    release = _release_dir(spec)
+    present = release.exists() or release.is_symlink()
+    if present and not _owned_release(release, spec):
+        reporter.add(f"{spec.name} runtime", STATE_CONFLICT, f"runtime ownership or binary integrity failed: {release}")
+        return False
+    if not present:
+        if check:
+            reporter.add(f"{spec.name} runtime", STATE_MISSING, f"toolchainctl apply will build exact-ref Go binary {spec.ref[:12]}")
+            return False
+        release = _install_go_release(spec, reporter)
+        if release is None:
+            return False
+    else:
+        reporter.add(f"{spec.name} runtime", STATE_OK, f"exact ref {spec.ref[:12]}: {release}")
+    managed_tools = manifest.setdefault("managed_tools", {})
+    previous = managed_tools.get(spec.name)
+    if (isinstance(previous, dict) and previous.get("runtime_path") == str(release)
+            and previous.get("source_ref") == spec.ref
+            and previous.get("binary_sha256") != hashlib.sha256(_go_command(release, spec.entrypoints[0]).read_bytes()).hexdigest()):
+        reporter.add(f"{spec.name} runtime", STATE_CONFLICT, "installed binary hash differs from ownership manifest; preserved")
+        return False
+    healthy, detail = _health_go(spec, release)
+    if not healthy:
+        reporter.add(f"{spec.name} health", STATE_CONFLICT, detail)
+        return False
+    reporter.add(f"{spec.name} health", STATE_OK, detail)
+    entrypoint_changed = False
+    for command in spec.entrypoints:
+        target = _go_command(release, command)
+        entrypoint_ok, changed = _reconcile_entrypoint(spec, command, target, previous, reporter, check)
+        entrypoint_changed |= changed
+        if not entrypoint_ok:
+            return False
+        _report_resolution(spec, command, target, reporter)
+    desired = _manifest_record(spec, release)
+    if previous != desired:
+        if check:
+            reporter.add(f"{spec.name} ownership metadata", STATE_OUTDATED, "managed_tools metadata will be recorded by apply")
+            return False
+        managed_tools[spec.name] = desired
+        reporter.add(f"{spec.name} ownership metadata", STATE_CONFIGURED, "recorded in ownership manifest")
+        return True
+    reporter.add(f"{spec.name} ownership metadata", STATE_OK, "ownership manifest matches installed runtime")
+    return entrypoint_changed
+
+
 def reconcile_tool_specs(
     specs: dict[str, ToolSpec],
     python_exe: str,
@@ -711,6 +982,8 @@ def reconcile_tool_specs(
         spec = specs[name]
         if spec.runtime == "python-builtin":
             changed |= reconcile_builtin_tool(spec, reporter, check=check, manifest=manifest)
+        elif spec.runtime == "go-binary":
+            changed |= reconcile_go_tool(spec, reporter, check=check, skip_install=skip_install, manifest=manifest)
         else:
             changed |= reconcile_python_tool(spec, python_exe, reporter, check=check, skip_install=skip_install, manifest=manifest)
     return changed

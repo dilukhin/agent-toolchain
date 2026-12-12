@@ -35,15 +35,10 @@ _module_origin = _legacy._module_origin
 _legacy_resolve_npm_target = _legacy._resolve_npm_target
 _external_latest = _external_updates._latest
 
-_NPM_METADATA_TIMEOUT_SECONDS = 30.0
-_NPM_METADATA_ENV = {
-    "npm_config_fetch_timeout": "10000",
-    "npm_config_fetch_retries": "1",
-    "npm_config_fetch_retry_mintimeout": "1000",
-    "npm_config_fetch_retry_maxtimeout": "5000",
-}
+_NPM_METADATA_TIMEOUT_SECONDS = _external_updates.NPM_METADATA_TIMEOUT_SECONDS
 _EXTERNAL_UPDATE_TIMEOUT_SECONDS = 5.0
 _last_npm_metadata_error: str | None = None
+_plugin_target_error: str | None = None
 
 _TLDR_RESULTS: dict[str, object] = {}
 _TLDR_REGISTERED = False
@@ -69,6 +64,19 @@ def _trim_action(text: str, limit: int = 220) -> str:
     normalized = " ".join(text.split())
     if len(normalized) <= limit:
         return normalized
+    command_spans = list(re.finditer(r"`[^`]+`", normalized))
+    for span in command_spans:
+        if span.start() < limit <= span.end():
+            suffix = "…" if span.end() < len(normalized) else ""
+            return normalized[: span.end()].rstrip() + suffix
+    trailing_commands = [span for span in command_spans if span.start() >= limit]
+    if trailing_commands:
+        span = trailing_commands[-1]
+        command = span.group(0)
+        if len(command) + 2 < limit:
+            prefix_budget = limit - len(command) - 2
+            prefix = normalized[:prefix_budget].rstrip()
+            return prefix + "… " + command
     return normalized[: limit - 1].rstrip() + "…"
 
 
@@ -155,6 +163,22 @@ def _localize_actionable_detail(result) -> None:
 
     if result.component == "OpenCode config":
         match = re.fullmatch(
+            r"legacy whole-file ownership hash mismatch: recorded_sha256=([0-9a-f]+|missing); current_sha256=([0-9a-f]+); automatic path-level migration is blocked and --force does not adopt unknown drift",
+            detail,
+        )
+        if match is not None:
+            recorded, current = match.groups()
+            result.detail = (
+                f"legacy whole-file ownership не совпадает с текущим OpenCode config; "
+                f"recorded sha256={recorded}; current sha256={current}; "
+                "посмотреть безопасный diff: `toolchainctl diff opencode-config`; "
+                f"если текущий payload проверен и должен стать базой semantic ownership: "
+                f"`toolchainctl adopt opencode-config --expected-sha {current}`; "
+                "`--force` неизвестный legacy drift не усыновляет"
+            )
+            return
+    if result.component == "OpenCode config":
+        match = re.fullmatch(
             r"managed config was modified locally; preserved: (.+); recorded_sha256=([0-9a-f]+|None); current_sha256=([0-9a-f]+)",
             detail,
         )
@@ -228,6 +252,14 @@ def _opencode_update_action(result) -> str | None:
 def _managed_file_conflict_action(result) -> str | None:
     if result.state != STATE_CONFLICT:
         return None
+    if result.component == "OpenCode config" and "legacy whole-file ownership не совпадает" in result.detail:
+        match = re.search(r"current sha256=([0-9a-f]{64})", result.detail)
+        if match is not None:
+            current = match.group(1)
+            return (
+                "OpenCode config: сначала проверить `toolchainctl diff opencode-config`; "
+                f"если текущий payload намеренно сохраняется — `toolchainctl adopt opencode-config --expected-sha {current}`"
+            )
     if result.component == "OpenCode config" and "OpenCode config изменён" in result.detail:
         return (
             "OpenCode config: посмотреть управляемые различия: `toolchainctl diff opencode-config`; "
@@ -272,7 +304,16 @@ def _tldr_actions(results) -> list[str]:
         ):
             action = f"«{result.component}»: выполнить `toolchainctl apply`; {result.detail}"
         elif result.state == STATE_FAILED and "npm metadata lookup:" in result.detail:
-            action = "повторить `toolchainctl apply` после восстановления доступа к npm registry"
+            reason = result.detail.split("npm metadata lookup:", 1)[1].strip()
+            reason = _external_updates.npm_error_message(reason)
+            if "package version not published" in result.detail:
+                action = f"«{result.component}»: {reason}; {result.detail.split('; npm metadata lookup:', 1)[0]}"
+            else:
+                plugin_name = "@opencode/plugin" if "@opencode/plugin" in result.detail else "@opencode-ai/plugin"
+                action = (
+                    f"«{result.component}»: {reason}; проверьте `npm view {plugin_name} version --json`"
+                    if result.component == "OpenCode plugin" else f"«{result.component}»: {reason}"
+                ) + "; после устранения причины повторите `toolchainctl apply`"
         elif result.state in {STATE_FAILED, STATE_CONFLICT}:
             action = f"«{result.component}»: {result.detail}"
         elif result.state in {STATE_MISSING, STATE_OUTDATED}:
@@ -280,20 +321,24 @@ def _tldr_actions(results) -> list[str]:
 
         if action is None:
             continue
-        action = _trim_action(action)
+        if result.component != "OpenCode plugin":
+            action = _trim_action(action)
         if action not in actions:
             actions.append(action)
     return actions
 
 
 def _format_tldr(results) -> str:
+    results = list(results)
     actions = _tldr_actions(results)
     if not actions:
-        return "TL/DR: дополнительных действий не требуется."
-    lines = ["TL/DR: рекомендуется:"]
-    lines.extend(f"  - {action}" for action in actions[:6])
-    if len(actions) > 6:
-        lines.append(f"  - ещё {len(actions) - 6} рекомендац. — см. таблицы выше")
+        return "Итог: дополнительных действий не требуется."
+    incomplete = sys.argv[1:2] == ["check"] and any(
+        item.component.startswith("Источник ") and item.state in {STATE_FAILED, STATE_CONFLICT}
+        for item in results
+    )
+    lines = ["Итог: проверка неполная." if incomplete else "Итог: требуются действия:"]
+    lines.extend(f"  - {action}" for action in actions)
     return "\n".join(lines)
 
 
@@ -341,31 +386,13 @@ def _call_runtime_run(cmd, *, cwd=None, env=None, timeout=None):
     return run(cmd, **kwargs)
 
 
-def _safe_npm_metadata_error(cp) -> str:
-    text = f"{cp.stdout}\n{cp.stderr}".lower()
-    if any(token in text for token in ("etimedout", "timeout", "timed out")):
-        return "network timeout"
-    if any(token in text for token in ("eai_again", "enotfound", "getaddrinfo", "dns")):
-        return "DNS/network lookup failed"
-    if any(token in text for token in ("ssl", "tls", "certificate", "cert_")):
-        return "TLS/SSL failure"
-    if any(token in text for token in ("econnreset", "econnrefused", "socket hang up")):
-        return "network connection failed"
-    if any(token in text for token in ("e401", "e403", "unauthorized", "forbidden")):
-        return "registry authentication/authorization failed"
-    return f"npm view failed with exit code {cp.returncode}"
-
-
 def _bounded_legacy_run(cmd, cwd=None, env=None, timeout=None):
     global _last_npm_metadata_error
     is_npm_metadata = len(cmd) >= 2 and str(cmd[1]).lower() == "view"
     if not is_npm_metadata:
         return _call_runtime_run(cmd, cwd=cwd, env=env, timeout=timeout)
 
-    bounded_env = dict(os.environ)
-    if env is not None:
-        bounded_env.update(env)
-    bounded_env.update(_NPM_METADATA_ENV)
+    bounded_env = _external_updates.npm_metadata_env(env)
     effective_timeout = _NPM_METADATA_TIMEOUT_SECONDS
     if timeout is not None:
         effective_timeout = min(float(timeout), _NPM_METADATA_TIMEOUT_SECONDS)
@@ -377,7 +404,7 @@ def _bounded_legacy_run(cmd, cwd=None, env=None, timeout=None):
         return subprocess.CompletedProcess(cmd, 124, "", _last_npm_metadata_error)
 
     if cp.returncode != 0:
-        _last_npm_metadata_error = _safe_npm_metadata_error(cp)
+        _last_npm_metadata_error = _external_updates.npm_metadata_error(cp)
     elif not cp.stdout.strip():
         _last_npm_metadata_error = "npm returned an empty metadata response"
     else:
@@ -395,28 +422,48 @@ def _standalone_opencode_version() -> str | None:
     return _legacy._version_number(active.version)
 
 
-def _resolve_npm_target(npm: str, package: str, configured: object) -> str | None:
+def _resolve_npm_target(npm: str, package: str, configured: object, *, installed_version: str | None = None) -> str | None:
+    global _plugin_target_error
     policy = str(configured or "latest").strip()
-    if package != "@opencode-ai/plugin" or policy.lower() != "latest":
+    if package not in {"@opencode-ai/plugin", "@opencode/plugin"}:
         return _legacy_resolve_npm_target(npm, package, configured)
 
+    _plugin_target_error = None
     items = executable_inventory("opencode")
     if len(items) > 1:
-        # Plugin compatibility target is ambiguous when CLI ownership/resolution is ambiguous.
+        _plugin_target_error = (
+            "найдено несколько установок OpenCode; установка плагина остановлена; "
+            "выполните `toolchainctl check` и устраните неоднозначность активной установки"
+        )
         return None
+    if policy.lower() != "match-opencode":
+        target = _legacy_resolve_npm_target(npm, package, configured)
+        if target is None:
+            _plugin_target_error = (
+                "npm не подтвердил опубликованную версию плагина; проверьте ответ: "
+                f"`npm view {package} version --json`, затем выполните `toolchainctl apply`"
+            )
+        return target
 
     active = active_instance(items)
-    if active is None or active.manager == "npm":
-        # npm-managed OpenCode is reconciled to npm latest before plugin reconciliation.
-        return _legacy_resolve_npm_target(npm, package, configured)
-
-    opencode_version = _legacy._version_number(active.version)
+    opencode_version = _legacy._version_number(active.version) if active else installed_version
     if opencode_version is None:
+        _plugin_target_error = (
+            "для match-opencode не удалось определить версию активного OpenCode; "
+            "выполните `toolchainctl check`; не запускайте непроверенный `opencode --version`; установка плагина остановлена"
+        )
         return None
 
-    exact_package = f"{package}@{opencode_version}"
-    published = _legacy._npm_latest_version(npm, exact_package)
-    return opencode_version if published == opencode_version else None
+    published = _legacy._npm_latest_version(npm, f"{package}@{opencode_version}")
+    if published == opencode_version:
+        return opencode_version
+    _plugin_target_error = (
+        f"npm не подтвердил плагин {package}@{opencode_version} для match-opencode; "
+        f"проверьте `npm view {package}@{opencode_version} version --json`; "
+        "если версия не опубликована, выберите в config_data.json политику latest "
+        "или опубликованную точную версию, проверив совместимость с OpenCode"
+    )
+    return None
 
 
 def _version_triplet(value: str) -> tuple[int, int, int] | None:
@@ -521,14 +568,17 @@ def _annotate_external_opencode_freshness(reporter, start_index: int) -> None:
     )
 
 
-def _annotate_plugin_version_match(reporter, start_index: int) -> None:
-    opencode_version = _standalone_opencode_version()
+def _annotate_plugin_version_match(reporter, start_index: int, configured="match-opencode") -> None:
+    if str(configured).strip().lower() != "match-opencode":
+        return
+    items = executable_inventory("opencode")
+    active = active_instance(items) if len(items) == 1 else None
+    opencode_version = _legacy._version_number(active.version) if active else None
     if opencode_version is None:
         return
     for result in reporter.results[start_index:]:
         if result.component != "OpenCode plugin":
             continue
-        result.detail = _fix_plugin_change_wording(result.detail)
         result.detail = result.detail.replace(
             " (npm latest)",
             f" (совпадает с OpenCode {opencode_version})",
@@ -554,20 +604,32 @@ def _sync_legacy_policy() -> None:
 
 
 def reconcile_npm(config_dir, config, reporter, check, skip):
-    global _last_npm_metadata_error
+    global _last_npm_metadata_error, _plugin_target_error
     _last_npm_metadata_error = None
+    _plugin_target_error = None
     start_index = len(reporter.results)
     _sync_legacy_policy()
     result = _legacy.reconcile_npm(config_dir, config, reporter, check, skip)
     _annotate_npm_metadata_failure(reporter, start_index)
     _annotate_external_opencode_freshness(reporter, start_index)
-    _annotate_plugin_version_match(reporter, start_index)
+    for item in reporter.results[start_index:]:
+        if item.component == "OpenCode plugin":
+            item.detail = _fix_plugin_change_wording(item.detail)
+            if _plugin_target_error and item.state in {STATE_CONFLICT, STATE_FAILED}:
+                item.detail = _plugin_target_error + (
+                    f"; npm metadata lookup: {_last_npm_metadata_error}" if _last_npm_metadata_error else ""
+                )
+    plugin_package = "@opencode/plugin" if config["dependencies"].get("opencode-cli-package") == "@opencode/cli" else "@opencode-ai/plugin"
+    _annotate_plugin_version_match(
+        reporter, start_index, config["dependencies"].get(plugin_package, "latest")
+    )
     return result
 
 
 def _reconcile_opencode_cli(config, reporter, check, npm):
-    global _last_npm_metadata_error
+    global _last_npm_metadata_error, _plugin_target_error
     _last_npm_metadata_error = None
+    _plugin_target_error = None
     start_index = len(reporter.results)
     _sync_legacy_policy()
     result = _legacy._reconcile_opencode_cli(config, reporter, check, npm)

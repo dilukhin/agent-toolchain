@@ -18,6 +18,7 @@ def run(run_id: int, *, conclusion: str, at: str, title: str | None = None, atte
     return {
         "id": run_id,
         "run_attempt": attempt,
+        "head_branch": "main",
         "display_title": title or watchdog.CONTRACT_RUN_NAME,
         "status": "completed",
         "conclusion": conclusion,
@@ -33,7 +34,7 @@ def status(run_id: int, state: str = "success"):
         "schema": watchdog.STATUS_SCHEMA,
         "owner": watchdog.STATUS_OWNER,
         "completion_contract": watchdog.STATUS_COMPLETION_CONTRACT,
-        "last_attempt": {"run_id": run_id, "status": state},
+        "last_attempt": {"run_id": run_id, "run_attempt": 1, "status": state, "phase": "complete"},
     }
 
 
@@ -82,6 +83,34 @@ class RouterAiOperationalWatchdogTests(unittest.TestCase):
         old_status.pop("completion_contract")
         result = watchdog.evaluate(runs, old_status, now=NOW, stale_hours=72)
         self.assertIn("status-unavailable", {item["code"] for item in result["reasons"]})
+
+    def test_recovery_requires_same_attempt_and_successful_final_phase_on_main(self):
+        latest = run(10, conclusion="success", at="2026-09-22T11:00:00Z", attempt=2)
+        for changes in ({"run_attempt": 1}, {"status": "failed"}, {"phase": "publish-prices"}, {}):
+            current = status(10)
+            current["last_attempt"].update(run_attempt=2)
+            current["last_attempt"].update(changes)
+            result = watchdog.evaluate([{"workflow_runs": [latest]}], current, now=NOW, stale_hours=72)
+            self.assertEqual(result["healthy"], not changes)
+        latest["head_branch"] = "other"
+        self.assertFalse(watchdog.evaluate({"workflow_runs": [latest]}, current, now=NOW, stale_hours=72)["healthy"])
+
+    def test_boundary_and_single_issue_across_failures(self):
+        latest = run(10, conclusion="success", at="2026-09-19T12:00:00Z")
+        current = status(10)
+        current["published"] = {"catalog_observed_at": "2020-01-01T00:00:00Z"}
+        def assess():
+            return watchdog.evaluate({"workflow_runs": [latest]}, current, now=NOW, stale_hours=72)
+        self.assertTrue(assess()["healthy"])
+        latest["updated_at"] = "2026-09-19T11:59:59Z"
+        first = watchdog.reconcile(assess(), [])
+        self.assertEqual(first["action"], "create")
+        issue = dict(first, number=7, state="open", user={"login": watchdog.EXPECTED_ISSUE_AUTHOR})
+        latest["conclusion"] = "failure"
+        update = watchdog.reconcile(assess(), [[dict(issue, pull_request={})], [issue]])
+        self.assertEqual((update["action"], update["number"]), ("update", 7))
+        issue["body"] = update["body"].rstrip().replace("\n", "\r\n")
+        self.assertEqual(watchdog.reconcile(assess(), [issue])["action"], "noop")
 
     def test_issue_body_renders_stale_budget(self):
         evaluation = {

@@ -26,6 +26,16 @@ toolchainctl apply
 toolchainctl check
 ```
 
+На чистой Ubuntu/Debian можно явно разрешить установку недостающих системных prerequisites:
+
+```bash
+toolchainctl apply --install-needed
+```
+
+Флаг разрешён только для `apply`: он использует `apt-get` для allowlist-пакетов, при необходимости ставит `python3-venv` (с повторной проверкой `ensurepip`), проверяет Go 1.22+ и устанавливает OpenCode v2 официальным installer. `check` остаётся строго read-only и этот флаг не принимает. Обычный `apply` без флага также не меняет системные пакеты.
+
+Команду запускают обычным пользователем, без префикса `sudo`. Если требуются системные пакеты, toolchain выполняет отдельный интерактивный `sudo -v`; после успешной авторизации `apt-get` запускается только через `sudo -n`. Запуск всего `toolchainctl apply --install-needed` через `sudo` блокируется, чтобы пользовательские каталоги и OpenCode не создавались от `root`.
+
 `check` read-only. Он не должен создавать state, runtimes, skills, credentials, backups, clone/pull или менять PATH/permissions.
 
 Старые `setup_windows.ps1` и `setup_linux.sh` выведены из эксплуатации и завершаются ошибкой. Не использовать их как fallback.
@@ -118,10 +128,11 @@ Windows: `%LOCALAPPDATA%\agent-toolchain\bin` добавляется `toolchainc
 Сохраняются ранее реализованные правила:
 
 - существующий совместимый `opencode.jsonc` изменяется минимальным semantic merge;
-- текущая managed routing policy: `model=openai/gpt-5.6-terra`, `small_model=openai/gpt-5.6-luna`; `general/build/plan` используют Terra, `explore/luna/luna-safe-worker` — Luna, `sol-specialist` — Sol, `astra-reviewer` — Astra;
+- текущая managed routing policy: `model=openai/gpt-6-sol`, `small_model=openai/gpt-6-luna`; `general/build/plan` и `sol-specialist` используют Sol, `explore/luna/luna-safe-worker` — Luna, `astra-reviewer` — Astra;
 - RouterAI provider/catalog/credential reference сохраняются для явного выбора, но управляемые global/agent routes не используют `routerai/...`;
 - после one-way миграции OpenCode config имеет semantic path ownership: пользовательские изменения вне принадлежащих JSON-путей не блокируют reconciliation;
 - legacy `merged-json` / `merged-json-sibling-provider` переводятся в semantic ownership только при совпавшем записанном SHA; неизвестный whole-file drift не усыновляется;
+- для проверенного legacy drift предусмотрен только явный переход: `toolchainctl diff opencode-config`, затем `toolchainctl adopt opencode-config --expected-sha <current-sha256>`; exact SHA защищает от изменения файла между review и mutation, перед записью создаётся backup, неизвестные поля и отличающиеся routing overrides сохраняются;
 - неизвестные пользовательские fields/model entries и роли сохраняются; в управляемой роли меняется только доказанно принадлежащий `model`, остальные поля роли сохраняются;
 - если JSONC formatting нельзя безопасно сохранить, изменение блокируется как conflict;
 - inline/non-file RouterAI secret не читается и не переносится;

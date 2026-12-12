@@ -6,6 +6,8 @@ import http.client
 import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -62,6 +64,12 @@ class ToolchainUpdateTests(unittest.TestCase):
         self.assertEqual(args.command, "diff")
         self.assertEqual(args.component, "opencode-config")
 
+    def test_adopt_command_requires_exact_sha_argument(self) -> None:
+        sha = "a" * 64
+        args = toolchainctl.build_parser().parse_args(["adopt", "opencode-config", "--expected-sha", sha])
+        self.assertEqual(args.command, "adopt")
+        self.assertEqual(args.component, "opencode-config")
+        self.assertEqual(args.expected_sha, sha)
     def test_opencode_diff_redacts_sensitive_values_and_reports_paths(self) -> None:
         before = {
             "provider": {
@@ -128,10 +136,10 @@ class ToolchainUpdateTests(unittest.TestCase):
         self.assertIsNone(error)
         self.assertIsNotNone(target)
         assert target is not None
-        self.assertEqual(target["model"], "openai/gpt-5.6-terra")
-        self.assertEqual(target["small_model"], "openai/gpt-5.6-luna")
-        self.assertEqual(target["agent"]["general"]["model"], "openai/gpt-5.6-terra")
-        self.assertEqual(target["agent"]["explore"]["model"], "openai/gpt-5.6-luna")
+        self.assertEqual(target["model"], "openai/gpt-6-sol")
+        self.assertEqual(target["small_model"], "openai/gpt-6-luna")
+        self.assertEqual(target["agent"]["general"]["model"], "openai/gpt-6-sol")
+        self.assertEqual(target["agent"]["explore"]["model"], "openai/gpt-6-luna")
 
     def test_failed_bootstrap_access_blocks_update_apply(self) -> None:
         with mock.patch.object(toolchainctl, "_owned_installed_core", return_value={"fingerprint": "a" * 64}), \
@@ -160,7 +168,7 @@ class ToolchainUpdateTests(unittest.TestCase):
             }
             (core / toolchainctl.CORE_MARKER).write_text(json.dumps(marker), encoding="utf-8")
             with mock.patch.object(toolchainctl, "__file__", str(tool)):
-                expected = "toolchainctl 0.1.0.39dea792"
+                expected = "toolchainctl 0.3.7.39dea792"
                 self.assertEqual(toolchainctl._version_text(), expected)
                 stdout = io.StringIO()
                 with contextlib.redirect_stdout(stdout), self.assertRaises(SystemExit) as exited:
@@ -181,7 +189,7 @@ class ToolchainUpdateTests(unittest.TestCase):
             }
             (core / toolchainctl.CORE_MARKER).write_text(json.dumps(marker), encoding="utf-8")
             with mock.patch.object(toolchainctl, "__file__", str(tool)):
-                self.assertEqual(toolchainctl._version_text(), "toolchainctl 0.1.0.local.bbbbbbbb")
+                self.assertEqual(toolchainctl._version_text(), "toolchainctl 0.3.7.local-bbbbbbbb")
 
     def test_update_archive_rejects_path_traversal(self) -> None:
         buffer = io.BytesIO()
@@ -202,6 +210,51 @@ class ToolchainUpdateTests(unittest.TestCase):
     def test_self_update_payload_contract_matches_bootstrap(self) -> None:
         self.assertEqual(toolchainctl._CORE_REQUIRED_FILES, bootstrap_core.REQUIRED_FILES)
         self.assertEqual(toolchainctl._CORE_REQUIRED_TREES, bootstrap_core.REQUIRED_TREES)
+
+    def test_published_core_can_verify_yc_trusted_launcher_in_isolation(self) -> None:
+        # Regression: a self-updated core must carry bootstrap_core.py, not
+        # merely find it in the developer checkout via sys.path.
+        self.assertEqual(bootstrap_core.REQUIRED_FILES.count("bootstrap_core.py"), 1)
+        self.assertEqual(toolchainctl._CORE_REQUIRED_FILES.count("bootstrap_core.py"), 1)
+        source = Path(bootstrap_core.__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as temporary:
+            data = Path(temporary).resolve()
+            core = data / "core"
+            core.mkdir()
+            fingerprint = bootstrap_core.source_fingerprint(source)
+            bootstrap_core._copy_payload(source, core, fingerprint, "a" * 40)
+            self.assertTrue((core / "bootstrap_core.py").is_file())
+            owned = bootstrap_core._owned_core(core)
+            self.assertIsNotNone(owned)
+            self.assertIn(
+                "bootstrap_core.py",
+                {item["path"] for item in owned["payload"]},
+            )
+            self.assertEqual(
+                toolchainctl._installed_core_fingerprint_from_payload(core, owned["payload"]),
+                fingerprint,
+            )
+            public_bin = data / "bin"
+            public_bin.mkdir()
+            launcher = public_bin / ("toolchainctl.cmd" if os.name == "nt" else "toolchainctl")
+            launcher.write_bytes(bootstrap_core._entrypoint_bytes(core))
+            env = os.environ.copy()
+            env.pop("PYTHONPATH", None)
+            # Import the guard from the installed core as a fresh subprocess.
+            # No cloud command is executed.
+            code = (
+                "from pathlib import Path\n"
+                "import sys\n"
+                "from setup_yc_transitional_guard import _trusted_python\n"
+                "data = Path(sys.argv[1])\n"
+                "assert _trusted_python(data, data / 'bin') == Path(sys.executable).resolve()\n"
+            )
+            completed = subprocess.run(
+                [sys.executable, "-B", "-c", code, str(data)],
+                cwd=core, env=env, capture_output=True, text=True,
+                timeout=30, check=False,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
 
     def test_update_archive_accepts_single_safe_root(self) -> None:
         buffer = io.BytesIO()

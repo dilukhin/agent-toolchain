@@ -19,6 +19,18 @@ class RouterAiWorkflowContractTests(unittest.TestCase):
         self.assertIn(r'.status == \"completed\" and .conclusion == \"success\"', text)
         self.assertIn(".databaseId > $before_max", text)
 
+    def test_publication_keeps_exact_branch_even_without_config_diff(self) -> None:
+        text = CATALOG.read_text(encoding="utf-8")
+        self.assertIn('--write --prices-output', text)
+        self.assertLess(text.index('candidate_required=0'), text.index('git push origin'))
+        self.assertIn('target_ref="$BRANCH"', text)
+        self.assertIn('check_jobs "$existing_run_id"', text)
+        self.assertIn('check_jobs "$run_id"', text)
+        self.assertIn('validation_evidence(GitHub(', text)
+        self.assertIn('--validation-run "${{ steps.validation.outputs.run_id }}"', text)
+        self.assertIn('PRICES_OUTCOME: ${{ steps.prices.outcome }}', text)
+        self.assertIn('phase="publish-prices"', text)
+
     def test_full_success_requires_status_publication(self) -> None:
         text = CATALOG.read_text(encoding="utf-8")
         self.assertIn("name: Confirm complete RouterAI refresh", text)

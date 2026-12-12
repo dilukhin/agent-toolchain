@@ -8,6 +8,9 @@ on:
     paths:
       - templates/routerai_catalog.generated.json
       - .github/workflows/routerai_catalog.yml
+      - scripts/routerai_prices.py
+      - scripts/publish_routerai_prices.py
+      - templates/routerai_prices_policy.json
       - scripts/update_routerai_refresh_status.py
   schedule:
     - cron: "17 3 * * *"
@@ -78,7 +81,7 @@ jobs:
         run: |
           set -euo pipefail
           cp templates/routerai_catalog.generated.json "$RUNNER_TEMP/routerai-before.json"
-          python3 ./scripts/update_routerai_catalog.py --write
+          python3 ./scripts/update_routerai_catalog.py --write --prices-output "$RUNNER_TEMP/routerai-prices-candidate.json"
           checked_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           changed="$(
             python3 - "$RUNNER_TEMP/routerai-before.json" templates/routerai_catalog.generated.json <<'PY'
@@ -124,21 +127,15 @@ jobs:
 
           if git diff --quiet origin/main...HEAD; then
             echo "candidate_required=0" >> "$GITHUB_OUTPUT"
-            echo "push_required=0" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "candidate_required=1" >> "$GITHUB_OUTPUT"
-
-          if [[ "$BRANCH_EXISTED" == "1" && "$local_sha" == "$REMOTE_BRANCH_SHA" ]]; then
-            echo "push_required=0" >> "$GITHUB_OUTPUT"
           else
-            git push origin "HEAD:refs/heads/$BRANCH"
-            echo "push_required=1" >> "$GITHUB_OUTPUT"
+            echo "candidate_required=1" >> "$GITHUB_OUTPUT"
           fi
-
+          if [[ "$BRANCH_EXISTED" != "1" || "$local_sha" != "$REMOTE_BRANCH_SHA" ]]; then
+            git push origin "HEAD:refs/heads/$BRANCH"
+          fi
           remote_sha="$(git ls-remote origin "refs/heads/$BRANCH" | awk '{print $1}')"
-          if [[ -z "$remote_sha" || "$remote_sha" != "$local_sha" ]]; then
-            echo "Published RouterAI candidate read-back mismatch: local=$local_sha remote=${remote_sha:-missing}" >&2
+          if [[ "$remote_sha" != "$local_sha" ]]; then
+            echo "Published RouterAI candidate read-back mismatch" >&2
             exit 4
           fi
 
@@ -170,26 +167,33 @@ jobs:
       - name: Resolve and verify full Windows/Linux validation
         id: validation
         shell: bash
-        env:
-          CANDIDATE_REQUIRED: ${{ steps.commit.outputs.candidate_required }}
         run: |
           set -euo pipefail
-          target_ref="$BRANCH"
           target_sha="${{ steps.commit.outputs.local_sha }}"
-          if [[ "$CANDIDATE_REQUIRED" != "1" ]]; then
-            target_ref="main"
-            target_sha="$(git rev-parse origin/main)"
-          fi
+          target_ref="$BRANCH"
+
+          # A successful run can still contain skipped jobs.
+          check_jobs() {
+            python3 - "$target_sha" "$1" <<'PY'
+          import os, sys
+          from scripts.publish_routerai_prices import GitHub, validation_evidence, PriceError
+          try:
+              validation_evidence(GitHub(os.environ["GH_TOKEN"]), sys.argv[1], int(sys.argv[2]))
+          except PriceError:
+              sys.exit(1)
+          PY
+          }
 
           existing_run_id="$(
             gh run list \
               --workflow validate.yml \
               --branch "$target_ref" \
+              --event workflow_dispatch \
               --limit 100 \
               --json databaseId,headSha,status,conclusion \
               --jq "[.[] | select(.headSha == \"$target_sha\" and .status == \"completed\" and .conclusion == \"success\")][0].databaseId // empty"
           )"
-          if [[ -n "$existing_run_id" ]]; then
+          if [[ -n "$existing_run_id" ]] && check_jobs "$existing_run_id"; then
             echo "run_id=$existing_run_id" >> "$GITHUB_OUTPUT"
             echo "reused=1" >> "$GITHUB_OUTPUT"
             exit 0
@@ -199,6 +203,7 @@ jobs:
             gh run list \
               --workflow validate.yml \
               --branch "$target_ref" \
+              --event workflow_dispatch \
               --limit 100 \
               --json databaseId,headSha \
               --jq "[.[] | select(.headSha == \"$target_sha\") | .databaseId] | max // 0"
@@ -229,6 +234,18 @@ jobs:
           echo "reused=0" >> "$GITHUB_OUTPUT"
           gh run watch "$run_id" --exit-status
 
+          check_jobs "$run_id"
+
+      - name: Publish checked consumer prices independently of the config PR
+        id: prices
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/publish_routerai_prices.py \
+            --candidate "$RUNNER_TEMP/routerai-prices-candidate.json" \
+            --candidate-sha "${{ steps.commit.outputs.local_sha }}" \
+            --validation-run "${{ steps.validation.outputs.run_id }}"
+
       - name: Summarize refresh attempt
         if: always()
         id: summary
@@ -241,6 +258,7 @@ jobs:
           PR_OUTCOME: ${{ steps.pr.outcome }}
           VALIDATION_OUTCOME: ${{ steps.validation.outcome }}
           CANDIDATE_REQUIRED: ${{ steps.commit.outputs.candidate_required }}
+          PRICES_OUTCOME: ${{ steps.prices.outcome }}
           SOURCE_CHECK_AT: ${{ steps.refresh.outputs.checked_at }}
           CATALOG_CHANGED: ${{ steps.refresh.outputs.catalog_changed }}
           CANDIDATE_SHA: ${{ steps.commit.outputs.local_sha }}
@@ -281,6 +299,11 @@ jobs:
             phase="full-validation"
             code="full-validation"
             summary="Точное состояние RouterAI не имеет подтверждённой успешной Windows/Linux проверки."
+          elif [[ "$PRICES_OUTCOME" != "success" ]]; then
+            status="failed"
+            phase="publish-prices"
+            code="price-publication"
+            summary="Проверенные тарифы не опубликованы; используется последняя подтверждённая версия."
           fi
 
           validation="unchanged"
@@ -301,7 +324,6 @@ jobs:
             echo "candidate_sha=${CANDIDATE_SHA:-}"
             echo "candidate_required=${CANDIDATE_REQUIRED:-unknown}"
           } >> "$GITHUB_OUTPUT"
-
 
   publish-status:
     if: always()
@@ -328,6 +350,7 @@ jobs:
           SOURCE_CHECK_AT: ${{ needs.refresh.outputs.source_check_at }}
           CATALOG_CHANGED: ${{ needs.refresh.outputs.catalog_changed }}
           VALIDATION_STATUS: ${{ needs.refresh.outputs.validation_status }}
+          CANDIDATE_REQUIRED: ${{ needs.refresh.outputs.candidate_required }}
           RUN_CANDIDATE_SHA: ${{ needs.refresh.outputs.candidate_sha }}
         run: |
           set -euo pipefail
@@ -369,6 +392,10 @@ jobs:
           validation="${VALIDATION_STATUS:-unchanged}"
           if [[ -z "$RUN_CANDIDATE_SHA" || -z "$candidate_sha" || "$RUN_CANDIDATE_SHA" != "$candidate_sha" ]]; then
             validation="unchanged"
+          fi
+
+          if [[ "$ATTEMPT_STATUS" == success && "$CANDIDATE_REQUIRED" == 1 ]]; then
+            test -n "$candidate_pr" && test "$candidate_sha" = "$RUN_CANDIDATE_SHA" || exit 4
           fi
 
           args=(

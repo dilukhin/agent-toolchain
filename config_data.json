@@ -10,111 +10,139 @@
   "models": {
     "openai/gpt-4o": {
       "description": "Дорогая универсальная модель, запасной вариант для сложных задач",
-      "name": "OpenAI GPT-4o [дорогая универсальная, 278/1113 ₽]",
-      "price_input_rub_per_1m": 278,
-      "price_output_rub_per_1m": 1113,
-      "cache_read_rub_per_1m": 139
+      "name": "OpenAI GPT-4o [дорогая универсальная, 271/1084 ₽]",
+      "price_input_rub_per_1m": 271,
+      "price_output_rub_per_1m": 1084,
+      "cache_read_rub_per_1m": 135
     },
     "openai/gpt-4o-mini": {
       "description": "Быстрая и дешёвая модель для простых задач",
-      "name": "OpenAI GPT-4o mini [дешёвая быстрая, 17/67 ₽]",
-      "price_input_rub_per_1m": 17,
-      "price_output_rub_per_1m": 67,
+      "name": "OpenAI GPT-4o mini [дешёвая быстрая, 16/65 ₽]",
+      "price_input_rub_per_1m": 16,
+      "price_output_rub_per_1m": 65,
       "cache_read_rub_per_1m": 8
     },
     "deepseek/deepseek-chat": {
       "description": "Недорогая модель для анализа кода и повседневных задач",
-      "name": "DeepSeek Chat [дешёвая code/chat, 36/99 ₽]",
-      "price_input_rub_per_1m": 36,
-      "price_output_rub_per_1m": 99
+      "name": "DeepSeek Chat [дешёвая code/chat, 35/96 ₽]",
+      "price_input_rub_per_1m": 35,
+      "price_output_rub_per_1m": 96
     },
-    "anthropic/claude-opus-4.7": {
+    "~anthropic/claude-opus-latest": {
       "description": "Топовая модель для сложного агентного программирования",
-      "name": "Anthropic Claude Opus 4.7 [топ код/агент, 556/2782 ₽]",
-      "price_input_rub_per_1m": 556,
-      "price_output_rub_per_1m": 2782,
-      "cache_read_rub_per_1m": 56
+      "name": "Anthropic Claude Opus Latest [топ код/агент, 434/2168 ₽]",
+      "price_input_rub_per_1m": 434,
+      "price_output_rub_per_1m": 2168,
+      "cache_read_rub_per_1m": 22
+    },
+    "~anthropic/claude-sonnet-latest": {
+      "description": "Быстрая универсальная модель для кодинга и агентных задач",
+      "name": "Anthropic Claude Sonnet Latest [код/агент, 217/1084 ₽]",
+      "price_input_rub_per_1m": 217,
+      "price_output_rub_per_1m": 1084,
+      "cache_read_rub_per_1m": 11
+    },
+    "~anthropic/claude-fable-latest": {
+      "description": "Модель для сложного анализа и агентной работы",
+      "name": "Anthropic Claude Fable Latest [сложные задачи, 867/4336 ₽]",
+      "price_input_rub_per_1m": 867,
+      "price_output_rub_per_1m": 4336,
+      "cache_read_rub_per_1m": 22
+    },
+    "~anthropic/claude-haiku-latest": {
+      "description": "Быстрая и недорогая модель для простых задач",
+      "name": "Anthropic Claude Haiku Latest [дешёвая быстрая, 11/54 ₽]",
+      "price_input_rub_per_1m": 11,
+      "price_output_rub_per_1m": 54,
+      "cache_read_rub_per_1m": 1
     },
     "qwen/qwen3.6-plus": {
       "description": "Основная рабочая модель для OpenCode",
-      "name": "Qwen 3.6 Plus [основная, 36/217 ₽]",
-      "price_input_rub_per_1m": 36,
-      "price_output_rub_per_1m": 217,
+      "name": "Qwen 3.6 Plus [основная, 35/211 ₽]",
+      "price_input_rub_per_1m": 35,
+      "price_output_rub_per_1m": 211,
       "cache_read_rub_per_1m": 4
     },
-    "deepseek/deepseek-v4-pro": {
+    "~deepseek/deepseek-v4-pro-latest": {
       "description": "Сильная reasoning/code модель",
-      "name": "DeepSeek V4 Pro [reasoning, 106/212 ₽]",
-      "price_input_rub_per_1m": 106,
-      "price_output_rub_per_1m": 212,
-      "cache_read_rub_per_1m": 9
+      "name": "DeepSeek V4 Pro Latest [reasoning, 22/66 ₽]",
+      "price_input_rub_per_1m": 22,
+      "price_output_rub_per_1m": 66,
+      "cache_read_rub_per_1m": 1
     },
     "minimax/minimax-m2.7": {
       "description": "Дешёвая рабочая модель",
-      "name": "MiniMax M2.7 [дешёвая, 27/107 ₽]",
-      "price_input_rub_per_1m": 27,
-      "price_output_rub_per_1m": 107
+      "name": "MiniMax M2.7 [дешёвая, 65/195 ₽]",
+      "price_input_rub_per_1m": 65,
+      "price_output_rub_per_1m": 195
     },
-    "z-ai/glm-5": {
+    "~z-ai/glm-latest": {
       "description": "Для архитектора/ревьюера: планирование, декомпозиция",
-      "name": "GLM-5 [архитектор, 67/214 ₽]",
-      "price_input_rub_per_1m": 67,
-      "price_output_rub_per_1m": 214,
-      "cache_read_rub_per_1m": 13
+      "name": "GLM Latest [архитектор, 130/434 ₽]",
+      "price_input_rub_per_1m": 130,
+      "price_output_rub_per_1m": 434,
+      "cache_read_rub_per_1m": 24
     },
-    "moonshotai/kimi-k2.5": {
+    "~moonshotai/kimi-latest": {
       "description": "Запасная агентная для tool-use и анализа кода",
-      "name": "Kimi K2.5 [агентная, 50/250 ₽]",
-      "price_input_rub_per_1m": 50,
-      "price_output_rub_per_1m": 250,
-      "cache_read_rub_per_1m": 8
+      "name": "Kimi Latest [агентная, 201/1030 ₽]",
+      "price_input_rub_per_1m": 201,
+      "price_output_rub_per_1m": 1030,
+      "cache_read_rub_per_1m": 15
     },
     "z-ai/glm-5-turbo": {
       "description": "Дорогой fallback для длинных цепочек",
-      "name": "GLM-5 Turbo [fallback, 134/445 ₽]",
-      "price_input_rub_per_1m": 134,
-      "price_output_rub_per_1m": 445,
-      "cache_read_rub_per_1m": 27
+      "name": "GLM-5 Turbo [fallback, 130/434 ₽]",
+      "price_input_rub_per_1m": 130,
+      "price_output_rub_per_1m": 434,
+      "cache_read_rub_per_1m": 26
     },
     "openai/gpt-5.2-codex": {
       "description": "Оптимизированная для программной инженерии",
-      "name": "GPT-5.2-Codex [код/агент, 195/1558 ₽]",
-      "price_input_rub_per_1m": 195,
-      "price_output_rub_per_1m": 1558,
+      "name": "GPT-5.2-Codex [код/агент, 190/1517 ₽]",
+      "price_input_rub_per_1m": 190,
+      "price_output_rub_per_1m": 1517,
       "cache_read_rub_per_1m": 19
     },
     "qwen/qwen3-coder-next": {
       "description": "Новая модель RouterAI для кодинга",
-      "name": "Qwen 3 Coder Next [код/агент, 13/89 ₽]",
+      "name": "Qwen 3 Coder Next [код/агент, 13/87 ₽]",
       "price_input_rub_per_1m": 13,
-      "price_output_rub_per_1m": 89,
+      "price_output_rub_per_1m": 87,
       "cache_read_rub_per_1m": 8
     },
     "qwen/qwen3.5-122b-a10b": {
       "description": "Мультимодальная модель с reasoning, контекст 262K токенов",
-      "name": "Qwen 3.5 122B A10B [мультимод. reasoning, 29/231 ₽]",
-      "price_input_rub_per_1m": 29,
-      "price_output_rub_per_1m": 231
+      "name": "Qwen 3.5 122B A10B [мультимод. reasoning, 28/225 ₽]",
+      "price_input_rub_per_1m": 28,
+      "price_output_rub_per_1m": 225
     }
   },
   "config_defaults": {
-    "model": "openai/gpt-5.6-terra",
-    "small_model": "openai/gpt-5.6-luna",
+    "model": "openai/gpt-6-sol",
+    "small_model": "openai/gpt-6-luna",
     "agent_models": {
-      "general": "openai/gpt-5.6-terra",
-      "build": "openai/gpt-5.6-terra",
-      "plan": "openai/gpt-5.6-terra",
-      "explore": "openai/gpt-5.6-luna",
-      "luna": "openai/gpt-5.6-luna",
-      "luna-safe-worker": "openai/gpt-5.6-luna",
-      "sol-specialist": "openai/gpt-5.6-sol",
+      "general": "openai/gpt-6-sol",
+      "build": "openai/gpt-6-sol",
+      "plan": "openai/gpt-6-sol",
+      "explore": "openai/gpt-6-luna",
+      "luna": "openai/gpt-6-luna",
+      "luna-safe-worker": "openai/gpt-6-luna",
+      "sol-specialist": "openai/gpt-6-sol",
       "astra-reviewer": "openai/gpt-6-astra"
+    },
+    "markdown_models": {
+      "docs-researcher": "openai/gpt-6-luna",
+      "code-reviewer": "openai/gpt-6-sol",
+      "evidence-auditor": "openai/gpt-6-sol",
+      "code-worker": "openai/gpt-6-luna",
+      "test-runner": "openai/gpt-6-luna"
     }
   },
   "dependencies": {
-    "@opencode-ai/plugin": "latest",
+    "@opencode/plugin": "match-opencode",
     "bmad-method": "6.11.0",
-    "opencode-cli-package": "opencode-ai"
+    "opencode-cli-package": "@opencode/cli"
   },
   "bmad": {
     "scope": "project-local",
@@ -243,6 +271,29 @@
           "linux"
         ]
       },
+      "tunnelctl": {
+        "source": "git",
+        "repo": "https://github.com/dilukhin/tunnelctl.git",
+        "branch": "main",
+        "project_directory": "tunnelctl",
+        "runtime": "go-binary",
+        "update_policy": "follow-branch",
+        "entrypoints": [
+          "tunnelctl"
+        ],
+        "health_contract": [
+          {
+            "argv": [
+              "tunnelctl",
+              "--version"
+            ]
+          }
+        ],
+        "platforms": [
+          "windows",
+          "linux"
+        ]
+      },
       "proxy-tools": {
         "source": "builtin",
         "module": "proxy_tools",
@@ -250,7 +301,8 @@
         "update_policy": "bundled-with-setup",
         "entrypoints": [
           "opencode-proxied",
-          "codex-proxied"
+          "codex-proxied",
+          "opencode"
         ],
         "health_contract": [
           {

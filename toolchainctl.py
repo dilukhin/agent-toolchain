@@ -22,6 +22,10 @@ from pathlib import Path, PurePosixPath
 
 import setup_core
 import setup_workspace_trust
+import setup_project_profile
+import setup_opencode_permissions_pilot_metrics as p0_metrics
+import setup_opencode_permissions_pilot_control as p0_control
+import setup_opencode_permissions_pilot_enable as p0_enable
 from toolchain_state import state_base as _state_base, default_state_dir
 from core_identity import CORE_SEMVER, read_identity, version_text
 from setup_lib import (
@@ -41,16 +45,23 @@ from setup_lib import (
 from setup_managed_tools import reconcile_tool_specs
 from setup_manifest import MANIFEST_SCHEMA, load_manifest, save_manifest
 from setup_migration import (
-    OPENCODE_SEMANTIC_MODE,
+    OPENCODE_SEMANTIC_MODES,
+    inspect_model_choices,
+    adopt_legacy_opencode_config,
     inspect_managed_opencode_paths,
     preview_opencode_config_target,
 )
 from setup_path import reconcile_public_bin_path
-from setup_tool_skills import reconcile_pinned_tool_skills
-from setup_tools import parse_tool_specs, resolve_tool_specs
-from setup_external_updates import cache_path, load_cache, refresh
+from setup_tool_skills import reconcile_pinned_tool_skills, tool_skill_bindings
+from setup_tools import BranchUnavailable, parse_tool_specs, resolve_tool_sources
+from setup_external_updates import cache_path, last_success_note, load_cache, refresh
 from setup_inventory import common_external_cli_inventory
 import setup_yc_transitional_guard
+import setup_yc_owner_component
+import setup_agent_inventory
+import setup_agent_roles
+import setup_models
+import setup_model_catalog
 
 PRODUCT = "agent-toolchain"
 LEGACY_PRODUCT = "opencode_setup"
@@ -76,18 +87,40 @@ _CORE_REQUIRED_FILES = (
     "setup_tool_skills_impl.py",
     "setup_path.py",
     "setup_inventory.py",
+    "setup_agent_inventory.py",
+    "setup_agent_roles.py",
+    "setup_models.py",
+    "setup_model_catalog.py",
+    "setup_model_advice.py",
     "setup_external_updates.py",
     "setup_tools.py",
     "setup_yc_transitional_guard.py",
+    "setup_yc_owner_component.py",
+    "setup_yc_owner_release.py",
+    "setup_yc_owner_operator.py",
+    "yc_owner_client.py",
     "yc_transitional_entry.py",
+    "bootstrap_core.py",
     "proxy_tools.py",
+    "opencode_legacy.py",
+    "opencode_winlock.py",
+    "setup_opencode_npm_fresh.py",
     "core_identity.py",
     "toolchain_state.py",
     "setup_workspace_trust.py",
+    "project_profile_launch.py",
+    "setup_project_profile.py",
+    "setup_project_preview.py",
+    "setup_opencode_permissions_pilot_metrics.py",
+    "setup_opencode_permissions_pilot.py",
+    "setup_opencode_permissions_pilot_impl.py",
+    "setup_opencode_permissions_pilot_source.py",
+    "setup_opencode_permissions_pilot_control.py",
+    "setup_opencode_permissions_pilot_enable.py",
     "workspace_trust_contract.py",
     "config_data.json",
 )
-_CORE_REQUIRED_TREES = ("templates", "skills/remote-long-running")
+_CORE_REQUIRED_TREES = ("templates", "skills/remote-long-running", "native")
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
@@ -192,6 +225,260 @@ def _default_paths() -> dict[str, Path]:
     }
 
 
+
+_LINUX_APT_BASE_PACKAGES = (
+    ("ca-certificates", None),
+    ("curl", "curl"),
+    ("wget", "wget"),
+    ("git", "git"),
+    ("openssh-client", "ssh"),
+    ("tar", "tar"),
+    ("gzip", "gzip"),
+    ("unzip", "unzip"),
+)
+_OPENCODE_V2_INSTALL_URL = "https://opencode.ai/v2/install"
+
+
+def _read_os_release() -> dict[str, str]:
+    path = Path("/etc/os-release")
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return {}
+    result: dict[str, str] = {}
+    for line in lines:
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        result[key] = value.strip().strip('"')
+    return result
+
+
+def _debian_family_linux() -> bool:
+    if not sys.platform.startswith("linux"):
+        return False
+    data = _read_os_release()
+    distro = data.get("ID", "").lower()
+    likes = set(data.get("ID_LIKE", "").lower().split())
+    return distro in {"ubuntu", "debian", "linuxmint"} or bool({"debian", "ubuntu"} & likes)
+
+
+def _dpkg_package_installed(package: str) -> bool:
+    dpkg = shutil.which("dpkg-query")
+    if not dpkg:
+        return False
+    cp = subprocess.run(
+        [dpkg, "-W", "-f=${Status}", package],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return cp.returncode == 0 and "install ok installed" in cp.stdout
+
+
+def _python_venv_available(python_exe: str = sys.executable) -> bool:
+    cp = subprocess.run(
+        [python_exe, "-B", "-c", "import ensurepip, venv"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return cp.returncode == 0
+
+
+def _go_122_available() -> tuple[bool, str]:
+    go = shutil.which("go")
+    if not go:
+        return False, "Go not found"
+    cp = subprocess.run([go, "version"], capture_output=True, text=True, check=False)
+    text = (cp.stdout or cp.stderr).strip()
+    if cp.returncode != 0:
+        return False, text or "go version failed"
+    match = re.search(r"\bgo(\d+)\.(\d+)", text)
+    if not match:
+        return False, text or "unrecognized Go version"
+    version = (int(match.group(1)), int(match.group(2)))
+    return version >= (1, 22), text
+
+
+def _prepend_process_path(path: Path) -> None:
+    if not path.is_dir():
+        return
+    value = str(path)
+    current = os.environ.get("PATH", "")
+    entries = current.split(os.pathsep) if current else []
+    if value not in entries:
+        os.environ["PATH"] = value + (os.pathsep + current if current else "")
+
+
+def _running_via_sudo_as_root() -> bool:
+    geteuid = getattr(os, "geteuid", None)
+    return bool(
+        callable(geteuid)
+        and geteuid() == 0
+        and os.environ.get("SUDO_USER")
+    )
+
+
+def _prepare_apt_command() -> tuple[list[str] | None, str | None]:
+    """Return an apt command prefix after explicit interactive sudo authorization."""
+    apt = shutil.which("apt-get")
+    if not apt:
+        return None, "apt-get is required for --install-needed"
+
+    geteuid = getattr(os, "geteuid", None)
+    if callable(geteuid) and geteuid() == 0:
+        return [apt], None
+
+    sudo = shutil.which("sudo")
+    if not sudo:
+        return None, "sudo is required to install system packages as a regular user"
+
+    print("install-needed: requesting sudo authorization for system package installation")
+    authorized = subprocess.run([sudo, "-v"], check=False)
+    if authorized.returncode != 0:
+        return None, "sudo authorization failed; no system packages were changed"
+
+    return [sudo, "-n", apt], None
+
+
+def _run_apt(base: list[str], args: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [*base, *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _install_opencode_v2() -> tuple[bool, str]:
+    if shutil.which("opencode"):
+        return True, "OpenCode already available"
+    curl = shutil.which("curl")
+    bash = shutil.which("bash")
+    if not curl or not bash:
+        return False, "curl and bash are required for the official OpenCode v2 installer"
+    downloaded = subprocess.run(
+        [curl, "-fsSL", _OPENCODE_V2_INSTALL_URL],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if downloaded.returncode != 0:
+        return False, "OpenCode installer download failed: " + (downloaded.stderr or "").strip()[-300:]
+    installed = subprocess.run(
+        [bash],
+        input=downloaded.stdout,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if installed.returncode != 0:
+        return False, "OpenCode installer failed: " + (installed.stderr or installed.stdout).strip()[-300:]
+    for candidate in (Path.home() / ".opencode" / "bin", Path.home() / ".local" / "bin"):
+        _prepend_process_path(candidate)
+    opencode = shutil.which("opencode")
+    if not opencode:
+        return False, "OpenCode installer completed but the opencode command is not resolvable in this process"
+    return True, f"OpenCode available: {opencode}"
+
+
+def _install_needed_prerequisites() -> int:
+    """Install an allowlisted Ubuntu/Debian prerequisite set after explicit user opt-in."""
+    if _running_via_sudo_as_root():
+        print(
+            "install-needed: do not run the whole toolchain with sudo. "
+            "Run 'toolchainctl apply --install-needed' as the regular user; "
+            "it will request sudo only for system package installation.",
+            file=sys.stderr,
+        )
+        return 2
+    if not _debian_family_linux():
+        print(
+            "--install-needed currently supports only Debian/Ubuntu-family Linux; no system packages were changed",
+            file=sys.stderr,
+        )
+        return 2
+
+    packages: list[str] = []
+    for package, command in _LINUX_APT_BASE_PACKAGES:
+        if _dpkg_package_installed(package):
+            continue
+        if command is None or shutil.which(command) is None:
+            packages.append(package)
+
+    venv_was_missing = not _python_venv_available()
+    if venv_was_missing and not _dpkg_package_installed("python3-venv"):
+        packages.append("python3-venv")
+
+    go_ok, _go_detail = _go_122_available()
+    if not go_ok and not _dpkg_package_installed("golang-go"):
+        packages.append("golang-go")
+
+    apt_base: list[str] | None = None
+    needs_system_packages = bool(packages) or venv_was_missing
+    if needs_system_packages:
+        apt_base, apt_error = _prepare_apt_command()
+        if apt_base is None:
+            print(f"install-needed: {apt_error}", file=sys.stderr)
+            return 2
+        updated = _run_apt(apt_base, ["update"])
+        if updated.returncode != 0:
+            detail = (updated.stderr or updated.stdout).strip()[-400:]
+            print(f"install-needed: apt-get update failed: {detail}", file=sys.stderr)
+            return 2
+
+    if packages:
+        print("install-needed: apt packages: " + " ".join(packages))
+        assert apt_base is not None
+        installed = _run_apt(apt_base, ["install", "-y", *packages])
+        if installed.returncode != 0:
+            detail = (installed.stderr or installed.stdout).strip()[-400:]
+            print(f"install-needed: apt-get install failed: {detail}", file=sys.stderr)
+            return 2
+
+    if not _python_venv_available():
+        version = f"{sys.version_info.major}.{sys.version_info.minor}"
+        versioned = f"python{version}-venv"
+        if not _dpkg_package_installed(versioned):
+            print(f"install-needed: python3-venv did not provide ensurepip for Python {version}; trying {versioned}")
+            assert apt_base is not None
+            installed = _run_apt(apt_base, ["install", "-y", versioned])
+            if installed.returncode != 0:
+                detail = (installed.stderr or installed.stdout).strip()[-400:]
+                print(
+                    f"install-needed: cannot install venv/ensurepip support for Python {version}. "
+                    f"Try: sudo apt-get install -y {versioned}. {detail}",
+                    file=sys.stderr,
+                )
+                return 2
+        if not _python_venv_available():
+            print(
+                f"install-needed: Python {version} still cannot import ensurepip/venv after package installation",
+                file=sys.stderr,
+            )
+            return 2
+
+    go_ok, go_detail = _go_122_available()
+    if not go_ok:
+        print(
+            "install-needed: distro Go is still below the required Go 1.22+ level "
+            f"({go_detail}). Install a current Go release, then rerun toolchainctl apply --install-needed.",
+            file=sys.stderr,
+        )
+        return 2
+
+    opencode_ok, opencode_detail = _install_opencode_v2()
+    if not opencode_ok:
+        print(f"install-needed: {opencode_detail}", file=sys.stderr)
+        return 2
+
+    print("install-needed: Python venv/ensurepip available")
+    print(f"install-needed: {go_detail}")
+    print(f"install-needed: {opencode_detail}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="toolchainctl", description="Manage the installed agent toolchain safely.")
     parser.add_argument("--version", action="version", version=_version_text(), help="show running core version and exit")
@@ -203,6 +490,12 @@ def build_parser() -> argparse.ArgumentParser:
         cmd.add_argument("--skip-dependency-install", action="store_true", help=argparse.SUPPRESS)
         cmd.add_argument("--ssh-relay-url", help=argparse.SUPPRESS)
         cmd.add_argument("--agent-safe-url", help=argparse.SUPPRESS)
+        if name == "apply":
+            cmd.add_argument(
+                "--install-needed",
+                action="store_true",
+                help="install missing allowlisted Debian/Ubuntu prerequisites before apply",
+            )
     updates = sub.add_parser("updates", help="read-only external CLI update advisories")
     update_sub = updates.add_subparsers(dest="updates_command", required=True)
     update_sub.add_parser("refresh", help="query providers and atomically refresh advisory cache")
@@ -211,28 +504,55 @@ def build_parser() -> argparse.ArgumentParser:
     update.add_argument("--apply", action="store_true", help="run the freshly installed toolchainctl apply after update")
     diff_cmd = sub.add_parser("diff", help="show a read-only diagnostic diff for a managed component")
     diff_cmd.add_argument("component", choices=("opencode-config",), help="managed component to inspect")
+    adopt_cmd = sub.add_parser("adopt", help="explicitly adopt a reviewed legacy-drift payload into semantic ownership")
+    adopt_cmd.add_argument("component", choices=("opencode-config", "opencode-backend"), help="managed component to adopt")
+    adopt_cmd.add_argument("--expected-sha", required=True, help="exact sha256 of the reviewed current payload")
     setup_yc_transitional_guard.add_cli_parser(sub)
+    setup_yc_owner_component.add_cli_parser(sub)
+    setup_agent_inventory.add_cli_parser(sub)
+    setup_models.add_cli_parser(sub)
     setup_workspace_trust.add_cli_parser(sub)
+    setup_project_profile.add_parser(sub)
+    p0 = sub.add_parser("p0", help="explicit OpenCode Permissions P0 pilot controls")
+    p0_sub = p0.add_subparsers(dest="p0_command", required=True)
+    enabled = p0_sub.add_parser("enable", help="opt in to P0 for one Git workspace")
+    enabled.add_argument("--workspace", type=Path, required=True, help="absolute Git workspace root")
+    status = p0_sub.add_parser("status", help="read P0 ownership and effective local state")
+    status.add_argument("--workspace", type=Path, help="project-scoped pilot root")
+    disabled = p0_sub.add_parser("disable", help="remove only an owned P0 pilot")
+    disabled.add_argument("--workspace", type=Path, help="project-scoped pilot root")
+    metrics = p0_sub.add_parser("metrics", help="read current privacy-bounded P0 snapshots")
+    metrics.add_argument("--artifact-id", help="exact historical pilot artifact ID after disable")
     return parser
 
 
 def _updates_phase(args: argparse.Namespace) -> int:
     if args.updates_command == "refresh":
+        setup_model_catalog.refresh_models(setup_models.recommendations())
         try:
             data = refresh()
-        except Exception as exc:
-            print(f"update advisory refresh failed: {exc}", file=sys.stderr)
+        except Exception:
+            print("Не удалось обновить сведения о версиях программ. Проверьте доступ к кэшу и менеджеру пакетов.", file=sys.stderr)
             return 0
     else:
         data = load_cache()
     print(f"cache: {cache_path()}")
-    inventories = common_external_cli_inventory()
-    for name in ("opencode", "codex"):
-        record = data.get("tools", {}).get(name, {})
-        inventory = inventories[name]
-        print(f"{name}: provider={record.get('provider', inventory.active.provider if inventory.active else 'unknown')} "
-              f"installed={record.get('installed_version', inventory.active.version if inventory.active else 'unknown')} "
-              f"latest={record.get('latest_version', 'unknown')} status={record.get('status', 'missing')}")
+    tools = data.get("tools", {})
+    names = ("opencode", "codex")
+    inventories = common_external_cli_inventory() if any(not tools.get(name) for name in names) else {}
+    for name in names:
+        record = tools.get(name, {})
+        active = inventories[name].active if not record else None
+        provider = record.get("provider") or (active.provider if active else "unknown")
+        installed = record.get("installed_version") or (active.version if active else None) or "unknown"
+        print(f"{name}: provider={provider} installed={installed} "
+              f"latest={record.get('latest_version') or 'unknown'} status={record.get('status', 'missing')}")
+        detail = record.get("reason") or record.get("error")
+        if detail:
+            print(f"  {detail}")
+        history = last_success_note(record)
+        if history:
+            print(f"  {history}")
     return 0
 
 
@@ -339,7 +659,7 @@ def _run_diff(args: argparse.Namespace) -> int:
     record_mode = record.get("mode") if isinstance(record, dict) else None
     legacy_whole_file = (
         isinstance(record, dict)
-        and record_mode in {None, "merged-json", "merged-json-sibling-provider"}
+        and record_mode in (None, "merged-json", "merged-json-sibling-provider")
     )
     existing, parse_error, _features = parse_jsonc_object(current_data)
     if parse_error or existing is None:
@@ -353,8 +673,10 @@ def _run_diff(args: argparse.Namespace) -> int:
     print(f"current  sha256: {current_hash}")
     managed_drift: list[str] = []
     drift_error: str | None = None
-    if isinstance(record, dict) and record_mode == OPENCODE_SEMANTIC_MODE:
-        managed_drift, drift_error = inspect_managed_opencode_paths(existing, record)
+    if isinstance(record, dict) and record_mode in OPENCODE_SEMANTIC_MODES:
+        local, managed_drift, drift_error = inspect_model_choices(existing, record)
+        if local:
+            print("Личные настройки моделей сохраняются. " + ", ".join(sorted(local)))
         managed_paths = record.get("managed_paths")
         managed_count = len(managed_paths) if isinstance(managed_paths, dict) else 0
         print(f"ownership: semantic managed paths: {managed_count}")
@@ -364,6 +686,8 @@ def _run_diff(args: argparse.Namespace) -> int:
             print("ownership: изменены принадлежащие agent-toolchain JSON-пути:")
             for path in managed_drift:
                 print(f"  - {path}")
+        elif local and set(local).intersection(managed_paths):
+            print("Обычный toolchainctl apply сохранит личные настройки в учёте полей.")
         elif recorded_hash and recorded_hash != current_hash:
             print("ownership: whole-file hash differs, but managed semantic paths are intact; user fields outside ownership are allowed")
         else:
@@ -392,7 +716,8 @@ def _run_diff(args: argparse.Namespace) -> int:
         print("managed target: управляемые поля уже совпадают; semantic diff отсутствует")
         if legacy_whole_file and recorded_hash and recorded_hash != current_hash:
             print("вывод: legacy ownership drift блокирует автоматическую миграцию; --force не усыновляет неизвестные изменения")
-        elif record_mode == OPENCODE_SEMANTIC_MODE and managed_drift:
+            print(f"явное принятие проверенного текущего payload: toolchainctl adopt opencode-config --expected-sha {current_hash}")
+        elif record_mode in OPENCODE_SEMANTIC_MODES and managed_drift:
             print("вывод: изменены уже принадлежащие semantic paths; требуется review перед явным repair")
         return 0
 
@@ -411,12 +736,165 @@ def _run_diff(args: argparse.Namespace) -> int:
         )
     )
     if legacy_whole_file and recorded_hash and recorded_hash != current_hash:
-        print("после проверки: устраните legacy ownership drift вручную; --force не усыновляет неизвестные изменения")
-    elif record_mode == OPENCODE_SEMANTIC_MODE and managed_drift:
+        print("после проверки: --force не усыновляет legacy drift")
+        print(f"если текущий config проверен и должен стать базой semantic ownership: toolchainctl adopt opencode-config --expected-sha {current_hash}")
+    elif record_mode in OPENCODE_SEMANTIC_MODES and managed_drift:
         print("после проверки: toolchainctl apply --force восстановит только уже доказанно принадлежащие semantic paths")
     else:
         print("после проверки: toolchainctl apply выполнит безопасный semantic merge управляемых полей")
     return 0
+
+
+def _run_adopt(args: argparse.Namespace) -> int:
+    if args.component == "opencode-backend":
+        from setup_inventory import raw_opencode_target
+        from opencode_legacy import reconcile_installation
+        from opencode_winlock import explain_guard_file_error
+        if not re.fullmatch(r"[0-9a-f]{64}", args.expected_sha or ""):
+            print("--expected-sha: нужен SHA-256 проверенного файла", file=sys.stderr)
+            return 2
+        try:
+            _, argv = raw_opencode_target()
+            vendor = Path(argv[-1])
+            try:
+                reconcile_installation(vendor, check=False, expected_sha=args.expected_sha)
+            except OSError as exc:
+                raise ValueError(explain_guard_file_error(vendor, exc)) from exc
+        except (ValueError, OSError) as exc:
+            print(f"modified/conflict  OpenCode backend  {exc}", file=sys.stderr)
+            return 2
+        print(f"configured  OpenCode backend  guard восстановлен: {vendor}")
+        return 0
+    if args.component != "opencode-config":
+        print(f"unsupported adopt component: {args.component}", file=sys.stderr)
+        return 2
+    if re.fullmatch(r"[0-9a-f]{64}", args.expected_sha or "") is None:
+        print("--expected-sha must be exactly 64 lowercase hex characters", file=sys.stderr)
+        return 2
+    try:
+        state_dir, migration_state, migration_detail = prepare_state(check=False)
+    except StateMigrationError as exc:
+        print(f"modified/conflict  agent-toolchain state migration  {exc}", file=sys.stderr)
+        return 2
+    if migration_detail and migration_state:
+        print(f"{migration_state:<18}agent-toolchain state migration  {migration_detail}")
+
+    manifest_path = state_dir / "manifest.json"
+    manifest, manifest_error, migration_pending = load_manifest(manifest_path)
+    if manifest_error:
+        print(f"modified/conflict  ownership manifest  {manifest_error}", file=sys.stderr)
+        return 2
+
+    config_dir = _default_paths()["config"]
+    record = manifest.get("managed_files", {}).get("OpenCode config")
+    recorded_path = record.get("path") if isinstance(record, dict) else None
+    destination = (
+        Path(recorded_path).expanduser().resolve()
+        if isinstance(recorded_path, str)
+        else (config_dir / "opencode.jsonc")
+    )
+    if not destination.is_file():
+        print(f"modified/conflict  OpenCode config  destination is not a regular file: {destination}", file=sys.stderr)
+        return 2
+
+    current_data = destination.read_bytes()
+    existing, parse_error, _features = parse_jsonc_object(current_data)
+    if parse_error or existing is None:
+        print(f"modified/conflict  OpenCode config  {parse_error or 'current config cannot be parsed'}", file=sys.stderr)
+        return 2
+
+    credential_ref = routerai_file_credential(existing)
+    credential_path: Path | None = None
+    if credential_ref:
+        credential_path = resolve_credential_path(credential_ref, config_dir)
+    else:
+        credentials = manifest.get("credentials")
+        if isinstance(credentials, dict):
+            routerai = credentials.get("routerai")
+            if isinstance(routerai, dict):
+                path = routerai.get("path")
+                if isinstance(path, str) and path:
+                    credential_path = resolve_credential_path(path, config_dir)
+    if credential_path is None:
+        print("modified/conflict  OpenCode config  cannot resolve RouterAI credential path for safe adoption", file=sys.stderr)
+        return 2
+
+    desired_data = setup_core.render_config(
+        Path(__file__).resolve().parent / "templates" / "opencode.jsonc",
+        credential_path,
+    )
+    reporter = Reporter()
+    changed = adopt_legacy_opencode_config(
+        destination=destination,
+        desired_data=desired_data,
+        source_label="opencode_setup:managed-merge:templates/opencode.jsonc",
+        manifest=manifest,
+        reporter=reporter,
+        expected_current_sha=args.expected_sha,
+        state_dir=state_dir,
+    )
+    if changed or migration_pending:
+        try:
+            save_manifest(manifest_path, manifest)
+        except (OSError, ValueError) as exc:
+            reporter.add("ownership manifest", STATE_FAILED, f"cannot save {manifest_path}: {exc}")
+        else:
+            reporter.add("ownership manifest", STATE_CONFIGURED, f"semantic ownership recorded: {manifest_path}")
+    reporter.render()
+    return 2 if reporter.has_conflict else 0
+
+def _run_agent_adopt_model(args: argparse.Namespace) -> int:
+    if args.role not in setup_agent_roles.ADOPTABLE_MODEL_ROLES:
+        print(
+            "unsupported role for model-only adoption: " + str(args.role),
+            file=sys.stderr,
+        )
+        return 2
+    if re.fullmatch(r"[0-9a-f]{64}", args.expected_sha or "") is None:
+        print("--expected-sha must be exactly 64 lowercase hex characters", file=sys.stderr)
+        return 2
+    try:
+        state_dir, migration_state, migration_detail = prepare_state(check=False)
+    except StateMigrationError as exc:
+        print(f"modified/conflict  agent-toolchain state migration  {exc}", file=sys.stderr)
+        return 2
+    if migration_detail and migration_state:
+        print(f"{migration_state:<18}agent-toolchain state migration  {migration_detail}")
+
+    manifest_path = state_dir / "manifest.json"
+    manifest, manifest_error, migration_pending = load_manifest(manifest_path)
+    if manifest_error:
+        print(f"modified/conflict  ownership manifest  {manifest_error}", file=sys.stderr)
+        return 2
+
+    config = json.loads((Path(__file__).resolve().parent / "config_data.json").read_text(encoding="utf-8"))
+    desired_models = setup_agent_roles.desired_role_models(config)
+    desired_model = desired_models.get(args.role)
+    if desired_model is None:
+        print(f"modified/conflict  OpenCode agent model {args.role}  current policy has no target model", file=sys.stderr)
+        return 2
+
+    config_dir = _default_paths()["config"]
+    destination = config_dir / "agents" / f"{args.role}.md"
+    reporter = Reporter()
+    changed = setup_agent_roles.adopt_agent_model(
+        role=args.role,
+        destination=destination,
+        desired_model=desired_model,
+        expected_current_sha=args.expected_sha,
+        manifest=manifest,
+        reporter=reporter,
+        state_dir=state_dir,
+    )
+    if changed or migration_pending:
+        try:
+            save_manifest(manifest_path, manifest)
+        except (OSError, ValueError) as exc:
+            reporter.add("ownership manifest", STATE_FAILED, f"cannot save {manifest_path}: {exc}")
+        else:
+            reporter.add("ownership manifest", STATE_CONFIGURED, f"agent model ownership recorded: {manifest_path}")
+    reporter.render()
+    return 2 if reporter.has_conflict else 0
 
 
 def _core_argv(args: argparse.Namespace, state_dir: Path) -> list[str]:
@@ -472,11 +950,27 @@ def _managed_phase(state_dir: Path, *, check: bool, skip_install: bool, force: b
         reporter.add("ToolSpec registry", STATE_CONFLICT, "no managed production tools are declared")
         reporter.render()
         return 2
-    specs, error = resolve_tool_specs(specs)
-    if error:
-        reporter.add("ToolSpec source resolution", STATE_CONFLICT, error)
-        reporter.render()
-        return 2
+    declared = specs
+    specs, failures = resolve_tool_sources(declared, check=check)
+    for name, failure in failures.items():
+        branch = declared[name].tracking_branch
+        unavailable = isinstance(failure, BranchUnavailable)
+        consequence = ("Инструмент и связанные навыки не проверены." if check else
+                       "Установка управляемых инструментов остановлена.")
+        command = "check" if check else "apply"
+        retry = f" Повторите `toolchainctl {command}`." if unavailable else ""
+        reporter.add(f"Источник {name}", STATE_FAILED if unavailable else STATE_CONFLICT,
+                     f"Ветка {branch}. {failure} {consequence}{retry}")
+    if failures:
+        if not check:
+            reporter.render()
+            return 2
+        # Validate all declared owners before checking only the resolved subset.
+        _, binding_error = tool_skill_bindings(env_cfg, declared)
+        if binding_error:
+            reporter.add("tool skill registry", STATE_CONFLICT, binding_error)
+            reporter.render()
+            return 2
 
     manifest_path = state_dir / "manifest.json"
     manifest, error, migration_pending = load_manifest(manifest_path)
@@ -579,7 +1073,7 @@ def _reconcile_routerai_model_labels(state_dir: Path, *, check: bool) -> int:
         existing, parse_error, has_jsonc_features = parse_jsonc_object(current_data)
         if parse_error or existing is None:
             return 0
-        if previous.get("mode") == OPENCODE_SEMANTIC_MODE:
+        if previous.get("mode") in OPENCODE_SEMANTIC_MODES:
             managed_drift, drift_error = inspect_managed_opencode_paths(existing, previous)
             if drift_error:
                 reporter.add("RouterAI model labels", STATE_CONFLICT, f"cannot validate semantic ownership: {drift_error}")
@@ -594,6 +1088,10 @@ def _reconcile_routerai_model_labels(state_dir: Path, *, check: bool) -> int:
                 )
                 reporter.render()
                 return 2
+        elif previous.get("mode") not in (None, "merged-json", "merged-json-sibling-provider"):
+            reporter.add("RouterAI model labels", STATE_CONFLICT, "unsupported OpenCode ownership mode")
+            reporter.render()
+            return 2
         elif previous.get("sha256") != sha256_bytes(current_data):
             return 0
         desired_config = json.loads((repo_root / "config_data.json").read_text(encoding="utf-8"))
@@ -665,6 +1163,8 @@ def _reconcile_routerai_model_labels(state_dir: Path, *, check: bool) -> int:
     backup = backup_file(config_path, state_dir, "OpenCode config")
     updated = (json.dumps(existing, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     try:
+        if config_path.read_bytes() != current_data or load_manifest(manifest_path)[0] != manifest:
+            raise ValueError("config or manifest changed during label update")
         atomic_write(config_path, updated)
         previous = dict(previous)
         previous["sha256"] = sha256_bytes(updated)
@@ -894,7 +1394,8 @@ def _run_self_update(*, apply_after: bool) -> int:
         return 0
 
     installed_tool = Path(__file__).resolve().parent / "toolchainctl.py"
-    completed = subprocess.run([sys.executable, "-B", str(installed_tool), "apply"], check=False)
+    completed = subprocess.run([sys.executable, "-B", str(installed_tool), "apply"],
+                               env={**os.environ, "AGENT_TOOLCHAIN_REFRESH_MODELS": "1"}, check=False)
     return int(completed.returncode)
 
 
@@ -942,18 +1443,92 @@ def main(argv: list[str] | None = None) -> int:
     if arguments not in (["--version"], ["--help"], ["-h"]):
         print(_version_text(), file=sys.stderr)
     args = build_parser().parse_args(arguments)
+    if args.command == "models":
+        try:
+            state, status, _ = prepare_state(check=True)
+            return setup_models.run(args, _default_paths()["config"], state, status)
+        except (StateMigrationError, OSError, ValueError) as exc:
+            print(f"Модели OpenCode — {exc}", file=sys.stderr)
+            return 2
+    if args.command == "agents":
+        if args.agents_command == "adopt-model":
+            return _run_agent_adopt_model(args)
+        return setup_agent_inventory.run_cli(args, config_dir=_default_paths()["config"])
+    if args.command == "project-profile":
+        return setup_project_profile.run(args)
     if args.command == "workspace-trust":
         return setup_workspace_trust.run_cli(args)
+    if args.command == "p0":
+        if sys.platform != "linux":
+            print(f"modified/conflict  p0 {args.p0_command}  PILOT_PLATFORM_UNSUPPORTED", file=sys.stderr)
+            return 2
+        if args.p0_command == "enable":
+            try:
+                result = p0_enable.enable(workspace=args.workspace)
+                print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+                return 0
+            except (p0_enable.EnableConflict, p0_control.ControlConflict,
+                    p0_enable.source.SourceConflict, p0_enable.pilot.PilotDeploymentError,
+                    OSError) as exc:
+                code = str(exc) if not isinstance(exc, OSError) else "P0_IO_CONFLICT"
+                print(f"modified/conflict  p0 enable  {code}", file=sys.stderr)
+                return 2
+        if args.p0_command in {"status", "disable"}:
+            try:
+                config_dir, data_dir, state_dir, cache_root = p0_control.canonical_paths(args.workspace)
+                operation = p0_control.status if args.p0_command == "status" else p0_control.disable
+                result = operation(config_dir=config_dir, data_dir=data_dir,
+                                   state_dir=state_dir, cache_root=cache_root)
+                print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+                return 0
+            except (p0_control.ControlConflict, OSError) as exc:
+                code = str(exc) if isinstance(exc, p0_control.ControlConflict) else "P0_IO_CONFLICT"
+                print(f"modified/conflict  p0 {args.p0_command}  {code}", file=sys.stderr)
+                return 2
+        try:
+            owned = p0_metrics.active_artifact(default_state_dir(resolve_override=False))
+            if args.artifact_id:
+                artifact_id = args.artifact_id
+                expected_version = owned[1] if owned and owned[0] == artifact_id else None
+                expected_native = owned[2] if owned and owned[0] == artifact_id else None
+            elif owned:
+                artifact_id, expected_version, expected_native = owned
+            else:
+                print(json.dumps({"status": "no_data", "reason": "no_active_artifact"}))
+                return 0
+            result = p0_metrics.read_metrics(
+                home=Path.home(), artifact_id=artifact_id,
+                expected_version=expected_version, expected_native_id=expected_native,
+            )
+            print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+            return 0
+        except p0_metrics.MetricsConflict as exc:
+            print(f"modified/conflict  p0 metrics  {exc}", file=sys.stderr)
+            return 2
     if args.command == "updates":
         return _updates_phase(args)
     if args.command == "update":
         return _run_self_update(apply_after=bool(args.apply))
     if args.command == "diff":
         return _run_diff(args)
+    if args.command == "adopt":
+        return _run_adopt(args)
     if args.command == "yc-guard":
         return setup_yc_transitional_guard.run_cli(args)
+    if args.command == "yc-owner":
+        if args.yc_owner_command in {"stage", "apply", "read"}:
+            try:
+                _owned_installed_core()
+            except (SelfUpdateError, OSError, ValueError):
+                print("YC_OWNER_MANAGED_CORE_REQUIRED", file=sys.stderr)
+                return 2
+        return setup_yc_owner_component.run_cli(args)
 
     check = args.command == "check"
+    if not check and bool(getattr(args, "install_needed", False)):
+        prereq_rc = _install_needed_prerequisites()
+        if prereq_rc != 0:
+            return prereq_rc
     try:
         state_dir, migration_state, migration_detail = prepare_state(check=check)
     except StateMigrationError as exc:
@@ -980,6 +1555,8 @@ def main(argv: list[str] | None = None) -> int:
         return core_rc
 
     labels_rc = _reconcile_routerai_model_labels(state_dir, check=check)
+    if not check and labels_rc == 0 and os.environ.get("AGENT_TOOLCHAIN_REFRESH_MODELS") == "1":
+        setup_model_catalog.refresh_models(setup_models.recommendations())
     return 2 if managed_rc != 0 or labels_rc != 0 or core_rc != 0 else 0
 
 

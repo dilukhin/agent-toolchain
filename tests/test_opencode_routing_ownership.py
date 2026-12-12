@@ -11,7 +11,12 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from setup_lib import Reporter, STATE_CONFLICT, sha256_bytes  # noqa: E402
-from setup_migration import OPENCODE_SEMANTIC_MODE, reconcile_opencode_config  # noqa: E402
+from setup_migration import (  # noqa: E402
+    OPENCODE_SEMANTIC_MODE,
+    OPENCODE_LOCAL_MODE,
+    adopt_legacy_opencode_config,
+    reconcile_opencode_config,
+)
 
 
 SOURCE = "opencode_setup:managed-merge:templates/opencode.jsonc"
@@ -177,6 +182,101 @@ class OpenCodeRoutingOwnershipTests(unittest.TestCase):
             self.assertTrue(any(row.state == STATE_CONFLICT for row in reporter.results))
             self.assertTrue(any("--force" in row.detail for row in reporter.results))
 
+    def test_explicit_adoption_requires_exact_current_hash_and_preserves_external_route(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "state"
+            destination = root / "opencode.jsonc"
+            original = desired_config()
+            original_data = render(original)
+            destination.write_bytes(original_data)
+            manifest = self._legacy_manifest(destination, original_data)
+
+            current = copy.deepcopy(original)
+            current["model"] = "vendor/user-choice"
+            current["user_setting"] = {"keep": True}
+            current["agent"].pop("explore")
+            current_data = render(current)
+            destination.write_bytes(current_data)
+            expected = sha256_bytes(current_data)
+
+            mismatch_manifest = copy.deepcopy(manifest)
+            reporter = Reporter()
+            changed = adopt_legacy_opencode_config(
+                destination=destination,
+                desired_data=render(desired_config()),
+                source_label=SOURCE,
+                manifest=mismatch_manifest,
+                reporter=reporter,
+                expected_current_sha="0" * 64,
+                state_dir=state_dir,
+            )
+            self.assertFalse(changed)
+            self.assertEqual(destination.read_bytes(), current_data)
+            self.assertEqual(mismatch_manifest, manifest)
+            self.assertTrue(any("hash mismatch" in row.detail for row in reporter.results))
+
+            reporter = Reporter()
+            changed = adopt_legacy_opencode_config(
+                destination=destination,
+                desired_data=render(desired_config()),
+                source_label=SOURCE,
+                manifest=manifest,
+                reporter=reporter,
+                expected_current_sha=expected,
+                state_dir=state_dir,
+            )
+            self.assertTrue(changed, [row.detail for row in reporter.results])
+            updated = json.loads(destination.read_text(encoding="utf-8"))
+            self.assertEqual(updated["model"], "vendor/user-choice")
+            self.assertTrue(updated["user_setting"]["keep"])
+            self.assertEqual(updated["agent"]["explore"]["model"], "openai/gpt-5.6-luna")
+
+            owner = manifest["managed_files"]["OpenCode config"]
+            self.assertEqual(owner["mode"], OPENCODE_LOCAL_MODE)
+            self.assertNotIn("/model", owner["managed_paths"])
+            self.assertNotIn("/small_model", owner["managed_paths"])
+            self.assertNotIn("/agent/general/model", owner["managed_paths"])
+            self.assertIn("/agent/explore/model", owner["managed_paths"])
+            backups = list((state_dir / "backups").glob("*/OpenCode_config/opencode.jsonc"))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(backups[0].read_bytes(), current_data)
+
+    def test_explicit_adoption_of_partial_matching_routes_adds_missing_managed_routes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "state"
+            destination = root / "opencode.jsonc"
+            original = desired_config()
+            original_data = render(original)
+            destination.write_bytes(original_data)
+            manifest = self._legacy_manifest(destination, original_data)
+
+            current = copy.deepcopy(original)
+            current.pop("model")
+            current["agent"].pop("explore")
+            current["user_note"] = "preserve"
+            current_data = render(current)
+            destination.write_bytes(current_data)
+
+            reporter = Reporter()
+            changed = adopt_legacy_opencode_config(
+                destination=destination,
+                desired_data=render(desired_config()),
+                source_label=SOURCE,
+                manifest=manifest,
+                reporter=reporter,
+                expected_current_sha=sha256_bytes(current_data),
+                state_dir=state_dir,
+            )
+            self.assertTrue(changed, [row.detail for row in reporter.results])
+            updated = json.loads(destination.read_text(encoding="utf-8"))
+            self.assertEqual(updated["model"], "openai/gpt-5.6-terra")
+            self.assertEqual(updated["agent"]["explore"]["model"], "openai/gpt-5.6-luna")
+            self.assertEqual(updated["user_note"], "preserve")
+            owner = manifest["managed_files"]["OpenCode config"]
+            self.assertIn("/model", owner["managed_paths"])
+            self.assertIn("/agent/explore/model", owner["managed_paths"])
     def test_unmanaged_user_drift_does_not_block_later_managed_route_update(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -200,7 +300,68 @@ class OpenCodeRoutingOwnershipTests(unittest.TestCase):
             self.assertEqual(updated["model"], "openai/gpt-5.6-terra-next")
             self.assertEqual(updated["agent"]["general"]["model"], "openai/gpt-5.6-terra-next")
 
-    def test_owned_route_drift_conflicts_without_force_and_force_repairs_only_owned_path(self) -> None:
+    def test_owned_semantic_routes_upgrade_from_gpt56_to_gpt6_with_plain_apply(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "state"
+            destination = root / "opencode.jsonc"
+
+            old_policy = desired_config()
+            original = render(old_policy)
+            destination.write_bytes(original)
+            manifest = self._legacy_manifest(destination, original)
+            changed, reporter = self._apply(destination, manifest, old_policy, state_dir)
+            self.assertTrue(changed, [row.detail for row in reporter.results])
+            self.assertEqual(manifest["managed_files"]["OpenCode config"]["mode"], OPENCODE_SEMANTIC_MODE)
+
+            user_edit = json.loads(destination.read_text(encoding="utf-8"))
+            user_edit["permission"] = {"bash": "ask"}
+            destination.write_bytes(render(user_edit))
+            before_check = destination.read_bytes()
+            manifest_before_check = copy.deepcopy(manifest)
+
+            new_policy = desired_config(model="openai/gpt-6-sol")
+            new_policy["small_model"] = "openai/gpt-6-luna"
+            new_policy["agent"]["general"]["model"] = "openai/gpt-6-sol"
+            new_policy["agent"]["explore"]["model"] = "openai/gpt-6-luna"
+
+            check_reporter = Reporter()
+            changed = reconcile_opencode_config(
+                destination=destination,
+                desired_data=render(new_policy),
+                source_label=SOURCE,
+                manifest=manifest,
+                reporter=check_reporter,
+                check=True,
+                force=False,
+                state_dir=state_dir,
+            )
+            self.assertFalse(changed)
+            self.assertEqual(destination.read_bytes(), before_check)
+            self.assertEqual(manifest, manifest_before_check)
+            self.assertTrue(any(row.state == "outdated" for row in check_reporter.results))
+            self.assertFalse(any(row.state == STATE_CONFLICT for row in check_reporter.results))
+
+            changed, reporter = self._apply(destination, manifest, new_policy, state_dir)
+            self.assertTrue(changed, [row.detail for row in reporter.results])
+            updated = json.loads(destination.read_text(encoding="utf-8"))
+            self.assertEqual(updated["model"], "openai/gpt-6-sol")
+            self.assertEqual(updated["small_model"], "openai/gpt-6-luna")
+            self.assertEqual(updated["agent"]["general"]["model"], "openai/gpt-6-sol")
+            self.assertEqual(updated["agent"]["explore"]["model"], "openai/gpt-6-luna")
+            self.assertEqual(updated["permission"], {"bash": "ask"})
+            backups = list((state_dir / "backups").glob("*/OpenCode_config/opencode.jsonc"))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(backups[0].read_bytes(), before_check)
+
+            stable_config = destination.read_bytes()
+            stable_manifest = copy.deepcopy(manifest)
+            changed, reporter = self._apply(destination, manifest, new_policy, state_dir)
+            self.assertFalse(changed, [row.detail for row in reporter.results])
+            self.assertEqual(destination.read_bytes(), stable_config)
+            self.assertEqual(manifest, stable_manifest)
+
+    def test_owned_autoupdate_drift_conflicts_without_force_and_force_repairs_only_owned_path(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             destination = root / "opencode.jsonc"
@@ -211,7 +372,7 @@ class OpenCodeRoutingOwnershipTests(unittest.TestCase):
             self._apply(destination, manifest, desired_config(), root / "state")
 
             user_edit = json.loads(destination.read_text(encoding="utf-8"))
-            user_edit["model"] = "routerai/qwen/qwen3.6-plus"
+            user_edit["autoupdate"] = False
             user_edit["user_note"] = "preserve"
             drifted = render(user_edit)
             destination.write_bytes(drifted)
@@ -226,10 +387,10 @@ class OpenCodeRoutingOwnershipTests(unittest.TestCase):
             changed, reporter = self._apply(destination, manifest, desired_config(), root / "state", force=True)
             self.assertTrue(changed, [row.detail for row in reporter.results])
             repaired = json.loads(destination.read_text(encoding="utf-8"))
-            self.assertEqual(repaired["model"], "openai/gpt-5.6-terra")
+            self.assertEqual(repaired["autoupdate"], "notify")
             self.assertEqual(repaired["user_note"], "preserve")
 
-    def test_matching_unowned_routes_are_adopted_only_by_explicit_apply(self) -> None:
+    def test_matching_preexisting_default_remains_personal(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             destination = root / "opencode.jsonc"
@@ -258,10 +419,10 @@ class OpenCodeRoutingOwnershipTests(unittest.TestCase):
             self.assertTrue(changed, [row.detail for row in reporter.results])
             self.assertEqual(destination.read_bytes(), data)
             owner = manifest["managed_files"]["OpenCode config"]
-            self.assertEqual(owner["mode"], OPENCODE_SEMANTIC_MODE)
-            self.assertIn("/model", owner["managed_paths"])
-            self.assertIn("/small_model", owner["managed_paths"])
-            self.assertIn("/agent/general/model", owner["managed_paths"])
+            self.assertEqual(owner["mode"], OPENCODE_LOCAL_MODE)
+            self.assertNotIn("/model", owner["managed_paths"])
+            self.assertNotIn("/small_model", owner["managed_paths"])
+            self.assertNotIn("/agent/general/model", owner["managed_paths"])
 
     def test_existing_unowned_nonrouting_fields_keep_preexisting_safe_merge_contract(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -287,7 +448,7 @@ class OpenCodeRoutingOwnershipTests(unittest.TestCase):
             )
 
             owner = manifest["managed_files"]["OpenCode config"]
-            self.assertEqual(owner["mode"], OPENCODE_SEMANTIC_MODE)
+            self.assertEqual(owner["mode"], OPENCODE_LOCAL_MODE)
             self.assertIn("/autoupdate", owner["managed_paths"])
             self.assertIn("/provider/routerai/name", owner["managed_paths"])
             self.assertIn("/provider/routerai/options/baseURL", owner["managed_paths"])
@@ -314,7 +475,7 @@ class OpenCodeRoutingOwnershipTests(unittest.TestCase):
             self.assertEqual(updated["permission"], {"bash": "ask"})
 
             owner = manifest["managed_files"]["OpenCode config"]
-            self.assertEqual(owner["mode"], OPENCODE_SEMANTIC_MODE)
+            self.assertEqual(owner["mode"], OPENCODE_LOCAL_MODE)
             self.assertNotIn("/model", owner["managed_paths"])
             self.assertIn("/small_model", owner["managed_paths"])
             self.assertIn("/agent/general/model", owner["managed_paths"])

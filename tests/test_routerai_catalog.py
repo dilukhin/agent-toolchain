@@ -52,17 +52,17 @@ class RouterAiCatalogTests(unittest.TestCase):
         template = json.loads((root / "templates" / "opencode.jsonc").read_text(encoding="utf-8"))
 
         defaults = config["config_defaults"]
-        self.assertEqual(defaults["model"], "openai/gpt-5.6-terra")
-        self.assertEqual(defaults["small_model"], "openai/gpt-5.6-luna")
-        self.assertEqual(template["model"], defaults["model"])
-        self.assertEqual(template["small_model"], defaults["small_model"])
-
-        template_agents = {
-            name: spec["model"]
-            for name, spec in template["agent"].items()
-        }
-        self.assertEqual(template_agents, defaults["agent_models"])
-        routes = [defaults["model"], defaults["small_model"], *defaults["agent_models"].values()]
+        import setup_core
+        from setup_agent_roles import MANAGED_ROLE_TEMPLATES
+        rendered = json.loads(setup_core.render_config(root / "templates" / "opencode.jsonc", None))
+        self.assertEqual(rendered["model"], defaults["model"])
+        self.assertEqual(rendered["small_model"], defaults["small_model"])
+        self.assertEqual({name: spec["model"] for name, spec in rendered["agent"].items()},
+                         defaults["agent_models"])
+        self.assertEqual(set(defaults["markdown_models"]), set(MANAGED_ROLE_TEMPLATES))
+        self.assertEqual(set(template["agent"]), set(defaults["agent_models"]))
+        routes = [defaults["model"], defaults["small_model"], *defaults["agent_models"].values(),
+                  *defaults["markdown_models"].values()]
         self.assertTrue(all(isinstance(route, str) and not route.startswith("routerai/") for route in routes))
 
     def test_normalize_and_generate_price_label(self) -> None:

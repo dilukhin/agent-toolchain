@@ -19,7 +19,7 @@ STATUS_SCHEMA = 1
 STATUS_OWNER = "agent-toolchain:routerai-status:v1"
 STATUS_COMPLETION_CONTRACT = 1
 ISSUE_MARKER = "<!-- agent-toolchain:routerai-operational-alert:v1 -->"
-ISSUE_TITLE = "Operational: деградация обновления RouterAI"
+ISSUE_TITLE = "Сбой обновления каталога RouterAI"
 EXPECTED_ISSUE_AUTHOR = "github-actions[bot]"
 DEFAULT_STALE_HOURS = 72
 
@@ -70,6 +70,7 @@ def _contract_runs(raw: Any) -> list[dict[str, Any]]:
     selected = [
         run for run in runs
         if run.get("display_title") == CONTRACT_RUN_NAME
+        and run.get("head_branch") == "main"
         and run.get("status") == "completed"
         and isinstance(run.get("id"), int)
     ]
@@ -113,34 +114,36 @@ def evaluate(raw_runs: Any, raw_status: Any, *, now: datetime, stale_hours: int)
     if latest is None:
         reasons.append({
             "code": "no-contract-run",
-            "summary": "После включения нового контракта ещё не наблюдался завершённый полный refresh.",
+            "summary": "После включения нового контракта ещё не наблюдался завершённый полный цикл обновления.",
         })
     elif latest.get("conclusion") != "success":
         reasons.append({
             "code": "latest-run-failed",
-            "summary": f"Последний полный refresh завершился как {latest.get('conclusion') or 'unknown'}.",
+            "summary": f"Последний полный цикл обновления завершился как {latest.get('conclusion') or 'unknown'}.",
             "run_id": latest.get("id"),
         })
 
     if last_success is None:
         reasons.append({
             "code": "no-full-success",
-            "summary": "Нет подтверждённого успешного полного refresh по текущему контракту.",
+            "summary": "Нет подтверждённого успешного полного обновления по текущему контракту.",
         })
     else:
         success_at = _parse_time(last_success.get("updated_at") or last_success.get("created_at"))
         if success_at is None:
             reasons.append({
                 "code": "invalid-success-time",
-                "summary": "У последнего успешного refresh отсутствует корректное время завершения.",
+                "summary": "У последнего успешного обновления отсутствует корректное время завершения.",
                 "run_id": last_success.get("id"),
             })
         else:
             age_hours = (now - success_at).total_seconds() / 3600
-            if age_hours > stale_hours:
+            if age_hours < 0:
+                reasons.append({"code": "future-success", "summary": "Время завершения обновления ещё не наступило."})
+            elif age_hours > stale_hours:
                 reasons.append({
                     "code": "stale-full-success",
-                    "summary": f"Успешного полного refresh не было более {stale_hours} часов.",
+                    "summary": f"Успешного полного обновления не было более {stale_hours} часов.",
                     "run_id": last_success.get("id"),
                     "last_success_at": success_at.isoformat().replace("+00:00", "Z"),
                 })
@@ -148,12 +151,20 @@ def evaluate(raw_runs: Any, raw_status: Any, *, now: datetime, stale_hours: int)
     if status is None:
         reasons.append({
             "code": "status-unavailable",
-            "summary": "Managed RouterAI status отсутствует или не соответствует ожидаемому ownership/schema/completion contract.",
+            "summary": "Состояние RouterAI недоступно или имеет неизвестный формат.",
         })
-    elif latest is not None and _status_run_id(status) != latest.get("id"):
+    elif latest is not None and (
+        _status_run_id(status) != latest.get("id")
+        or not isinstance(latest.get("run_attempt"), int)
+        or status["last_attempt"].get("run_attempt") != latest["run_attempt"]
+        or (latest.get("conclusion") == "success" and (
+            status["last_attempt"].get("status") != "success"
+            or status["last_attempt"].get("phase") != "complete"
+        ))
+    ):
         reasons.append({
             "code": "status-out-of-sync",
-            "summary": "Managed RouterAI status не соответствует последнему завершённому refresh run.",
+            "summary": "Состояние RouterAI не соответствует последней завершённой попытке.",
             "run_id": latest.get("id"),
             "status_run_id": _status_run_id(status),
         })
@@ -185,7 +196,7 @@ def issue_body(evaluation: dict[str, Any]) -> str:
     reasons = evaluation.get("reasons") if isinstance(evaluation.get("reasons"), list) else []
     lines = [
         ISSUE_MARKER,
-        "Этот issue принадлежит автоматике `agent-toolchain` и отражает только operational-состояние обновления RouterAI.",
+        "Эту задачу обновляет GitHub Actions при сбоях проверки или публикации данных RouterAI.",
         "",
         "## Активные причины",
         "",
@@ -199,11 +210,11 @@ def issue_body(evaluation: dict[str, Any]) -> str:
     lines += ["", "## Доказательства", ""]
     if latest:
         lines.append(
-            f"- Последний завершённый refresh: run `{latest.get('id')}`, attempt `{latest.get('attempt')}`, "
+            f"- Последний запуск `{latest.get('id')}`, попытка `{latest.get('attempt')}`, "
             f"result `{latest.get('conclusion')}`, SHA `{latest.get('head_sha')}`."
         )
     else:
-        lines.append("- Завершённый refresh по текущему контракту не найден.")
+        lines.append("- Завершённый цикл по текущему контракту не найден.")
     if success:
         lines.append(
             f"- Последний полный успех: run `{success.get('id')}`, завершён `{success.get('updated_at') or success.get('created_at')}`."
@@ -211,17 +222,17 @@ def issue_body(evaluation: dict[str, Any]) -> str:
     else:
         lines.append("- Полный успех по текущему контракту ещё не подтверждён.")
     lines += [
-        f"- Бюджет отсутствия полного успеха: `{evaluation.get('stale_hours')}` ч.",
+        f"- Допустимый интервал между успешными обновлениями: `{evaluation.get('stale_hours')}` ч.",
         "",
-        "Полные технические журналы остаются в GitHub Actions; секреты и raw RouterAI payload сюда не копируются.",
-        "Issue закрывается только после подтверждённого полного успеха и устранения всех активных причин.",
+        "Подробности доступны в журнале GitHub Actions.",
+        "Задача закроется автоматически после успешного обновления и проверки состояния.",
     ]
     return "\n".join(lines) + "\n"
 
 
 def _issue_candidates(raw: Any) -> list[dict[str, Any]]:
     issues = _flatten_pages(raw)
-    return [issue for issue in issues if ISSUE_MARKER in str(issue.get("body") or "")]
+    return [issue for issue in issues if "pull_request" not in issue and ISSUE_MARKER in str(issue.get("body") or "")]
 
 
 def reconcile(evaluation: dict[str, Any], raw_issues: Any) -> dict[str, Any]:
@@ -232,7 +243,8 @@ def reconcile(evaluation: dict[str, Any], raw_issues: Any) -> dict[str, Any]:
     if issue is not None:
         author = issue.get("user") or issue.get("author")
         login = author.get("login") if isinstance(author, dict) else None
-        if login != EXPECTED_ISSUE_AUTHOR:
+        if (login != EXPECTED_ISSUE_AUTHOR or not str(issue.get("body")).startswith(ISSUE_MARKER)
+                or issue.get("state") not in {"open", "closed"} or type(issue.get("number")) is not int):
             return {"action": "conflict", "reason": "owned-marker-on-foreign-issue", "number": issue.get("number")}
 
     if evaluation.get("healthy") is True:
@@ -245,7 +257,7 @@ def reconcile(evaluation: dict[str, Any], raw_issues: Any) -> dict[str, Any]:
         return {"action": "create", "title": ISSUE_TITLE, "body": desired_body}
 
     state = str(issue.get("state") or "").lower()
-    exact = issue.get("title") == ISSUE_TITLE and str(issue.get("body") or "") == desired_body
+    exact = issue.get("title") == ISSUE_TITLE and str(issue.get("body") or "").replace("\r\n", "\n").rstrip() == desired_body.rstrip()
     if state == "closed":
         return {
             "action": "reopen",
