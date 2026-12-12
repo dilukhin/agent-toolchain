@@ -187,7 +187,8 @@ def refresh(*, path: Path | None = None, timeout: float = 3.0) -> dict[str, Any]
             status = "error" if error else "ok"
         advice = None
         if status == "ok":
-            advice = "opencode upgrade" if _standalone_v2(inventory) else inventory.update_advice
+            if name != "opencode" or not (_version(installed) or "").startswith("2."):
+                advice = inventory.update_advice
         result["tools"][name] = {
             "tool": name, "provider": inventory.active.provider if inventory.active else "unknown",
             "installed_version": installed, "latest_version": latest,
@@ -218,6 +219,9 @@ def advisory(inventory: ExternalCliInventory, record: dict[str, Any] | None) -> 
     if installed is None or latest is None:
         return f"{label}: не удалось сопоставить версии; проверьте их вручную"
     if _version_key(latest) > _version_key(installed):
+        # Older caches can still contain a floating npm install or an unguarded upgrade.
+        if inventory.spec.command == "opencode" and installed.startswith("2."):
+            return f"{label}: доступна версия {latest} (установлена {installed}). Обновление необязательно."
         advice = record.get("advice")
         suffix = f"; {advice}" if advice else ""
         return f"{label}: доступно обновление {installed} -> {latest}{suffix}"

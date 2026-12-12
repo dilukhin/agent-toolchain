@@ -293,19 +293,19 @@ class OpenCodeOwnershipTests(unittest.TestCase):
 
     def test_existing_v2_cli_update_is_advisory_in_check_and_apply(self) -> None:
         runtime.executable_inventory = lambda command: [
-            ExecutableInstance(Path("C:/Users/Dima/AppData/Roaming/npm/opencode.cmd"), "2.3.2", "npm", True),
+            ExecutableInstance(Path("C:/Users/Dima/AppData/Roaming/npm/opencode.cmd"), "2.4.6", "npm", True),
         ] if command == "opencode" else []
-        runtime._known_opencode_managers = lambda npm: {"npm": "2.3.2"}
+        runtime._known_opencode_managers = lambda npm: {"npm": "2.4.6"}
         commands = []
 
         def fake_run(cmd, **kwargs):
             commands.append(cmd)
             if cmd[1] == "list":
                 package = cmd[-1]
-                dependencies = {"@opencode/cli": {"version": "2.3.2"}} if package == "@opencode/cli" else {}
+                dependencies = {"@opencode/cli": {"version": "2.4.6"}} if package == "@opencode/cli" else {}
                 return subprocess.CompletedProcess(cmd, 0, json.dumps({"dependencies": dependencies}), "")
             if cmd[1] == "view":
-                version = "2.4.1" if cmd[2] == "@opencode/cli" else "2.3.2"
+                version = "2.5.1" if cmd[2] == "@opencode/cli" else "2.4.6"
                 return subprocess.CompletedProcess(cmd, 0, json.dumps(version), "")
             raise AssertionError(f"unexpected CLI or plugin mutation: {cmd}")
 
@@ -317,7 +317,7 @@ class OpenCodeOwnershipTests(unittest.TestCase):
             config_dir = Path(td)
             plugin = config_dir / "node_modules" / "@opencode" / "plugin" / "package.json"
             plugin.parent.mkdir(parents=True)
-            plugin.write_text(json.dumps({"version": "2.3.2"}), encoding="utf-8")
+            plugin.write_text(json.dumps({"version": "2.4.6"}), encoding="utf-8")
             config = {"dependencies": {
                 "opencode-cli-package": "@opencode/cli", "@opencode/plugin": "match-opencode",
             }}
@@ -327,16 +327,20 @@ class OpenCodeOwnershipTests(unittest.TestCase):
                     runtime.reconcile_npm(config_dir, config, reporter, check=check, skip=False)
                     cli = next(r for r in reporter.results if r.component == "OpenCode CLI")
                     matched = next(r for r in reporter.results if r.component == "OpenCode plugin")
-                    self.assertEqual(cli.state, runtime.STATE_OUTDATED)
-                    self.assertIn("установлено 2.3.2; доступно 2.4.1", cli.detail)
-                    self.assertIn("обычный apply не обновляет", cli.detail)
+                    self.assertEqual(cli.state, runtime.STATE_INFO)
+                    self.assertIn("Установлено 2.4.6, доступно 2.5.1", cli.detail)
+                    self.assertIn("Обновление необязательно", cli.detail)
                     self.assertEqual(matched.state, runtime.STATE_OK)
-                    self.assertIn("2.3.2", matched.detail)
+                    self.assertIn("2.4.6", matched.detail)
                     summary = runtime._format_tldr(reporter.results)
-                    self.assertIn("--ignore-scripts", summary)
-                    self.assertIn("@opencode/cli@2", summary)
+                    self.assertNotIn("<prefix>", cli.detail + summary)
+                    self.assertIn("дополнительных действий не требуется", summary)
+                    reporter.add("OpenCode config", runtime.STATE_CONFLICT, "проверьте права")
+                    summary = runtime._format_tldr(reporter.results)
+                    self.assertIn("проверьте права", summary)
+                    self.assertNotIn("2.5.1", summary)
                     self.assertNotIn("выполнить `toolchainctl apply`", summary)
-            self.assertEqual(json.loads(plugin.read_text(encoding="utf-8"))["version"], "2.3.2")
+            self.assertEqual(json.loads(plugin.read_text(encoding="utf-8"))["version"], "2.4.6")
             self.assertFalse(any(cmd[1] == "install" for cmd in commands))
 
     def test_no_update_advice_when_npm_latest_is_older_or_executable_disagrees(self) -> None:
@@ -454,7 +458,7 @@ class OpenCodeOwnershipTests(unittest.TestCase):
                 "opencode-cli-package": "@opencode/cli", "@opencode/plugin": "match-opencode",
             }}, reporter, check=False, skip=False)
             self.assertEqual(next(r.state for r in reporter.results if r.component == "OpenCode CLI"),
-                             runtime.STATE_OUTDATED)
+                             runtime.STATE_INFO)
             self.assertEqual(next(r.state for r in reporter.results if r.component == "OpenCode plugin"),
                              runtime.STATE_CONFIGURED)
             self.assertEqual(json.loads(plugin.read_text(encoding="utf-8"))["version"], "2.3.2")

@@ -61,6 +61,7 @@ import setup_yc_owner_component
 import setup_agent_inventory
 import setup_agent_roles
 import setup_models
+import setup_model_catalog
 
 PRODUCT = "agent-toolchain"
 LEGACY_PRODUCT = "opencode_setup"
@@ -89,6 +90,7 @@ _CORE_REQUIRED_FILES = (
     "setup_agent_inventory.py",
     "setup_agent_roles.py",
     "setup_models.py",
+    "setup_model_catalog.py",
     "setup_external_updates.py",
     "setup_tools.py",
     "setup_yc_transitional_guard.py",
@@ -525,6 +527,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _updates_phase(args: argparse.Namespace) -> int:
     if args.updates_command == "refresh":
+        setup_model_catalog.refresh_models(setup_models.recommendations())
         try:
             data = refresh()
         except Exception as exc:
@@ -1368,7 +1371,8 @@ def _run_self_update(*, apply_after: bool) -> int:
         return 0
 
     installed_tool = Path(__file__).resolve().parent / "toolchainctl.py"
-    completed = subprocess.run([sys.executable, "-B", str(installed_tool), "apply"], check=False)
+    completed = subprocess.run([sys.executable, "-B", str(installed_tool), "apply"],
+                               env={**os.environ, "AGENT_TOOLCHAIN_REFRESH_MODELS": "1"}, check=False)
     return int(completed.returncode)
 
 
@@ -1528,6 +1532,8 @@ def main(argv: list[str] | None = None) -> int:
         return core_rc
 
     labels_rc = _reconcile_routerai_model_labels(state_dir, check=check)
+    if not check and labels_rc == 0 and os.environ.get("AGENT_TOOLCHAIN_REFRESH_MODELS") == "1":
+        setup_model_catalog.refresh_models(setup_models.recommendations())
     return 2 if managed_rc != 0 or labels_rc != 0 or core_rc != 0 else 0
 
 
