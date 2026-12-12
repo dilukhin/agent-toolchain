@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from setup_lib import atomic_write
+from setup_lib import atomic_write, unique_json_object
 
 MANIFEST_SCHEMA = 2
 LEGACY_MANIFEST_SCHEMA = 1
@@ -70,7 +70,7 @@ def load_manifest(path: Path) -> tuple[dict[str, Any], str | None, bool]:
     if not path.exists():
         return empty_manifest(), None, False
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_json_object)
     except Exception as exc:
         return empty_manifest(), f"manifest is unreadable: {exc}", False
     if not isinstance(data, dict):

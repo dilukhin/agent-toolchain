@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT))
 from setup_lib import Reporter, STATE_CONFLICT, sha256_bytes  # noqa: E402
 from setup_migration import (  # noqa: E402
     OPENCODE_SEMANTIC_MODE,
+    OPENCODE_LOCAL_MODE,
     adopt_legacy_opencode_config,
     reconcile_opencode_config,
 )
@@ -232,7 +233,7 @@ class OpenCodeRoutingOwnershipTests(unittest.TestCase):
             self.assertEqual(updated["agent"]["explore"]["model"], "openai/gpt-5.6-luna")
 
             owner = manifest["managed_files"]["OpenCode config"]
-            self.assertEqual(owner["mode"], OPENCODE_SEMANTIC_MODE)
+            self.assertEqual(owner["mode"], OPENCODE_LOCAL_MODE)
             self.assertNotIn("/model", owner["managed_paths"])
             self.assertIn("/small_model", owner["managed_paths"])
             self.assertIn("/agent/general/model", owner["managed_paths"])
@@ -360,7 +361,7 @@ class OpenCodeRoutingOwnershipTests(unittest.TestCase):
             self.assertEqual(destination.read_bytes(), stable_config)
             self.assertEqual(manifest, stable_manifest)
 
-    def test_owned_route_drift_conflicts_without_force_and_force_repairs_only_owned_path(self) -> None:
+    def test_owned_small_model_drift_conflicts_without_force_and_force_repairs_only_owned_path(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             destination = root / "opencode.jsonc"
@@ -371,7 +372,7 @@ class OpenCodeRoutingOwnershipTests(unittest.TestCase):
             self._apply(destination, manifest, desired_config(), root / "state")
 
             user_edit = json.loads(destination.read_text(encoding="utf-8"))
-            user_edit["model"] = "routerai/qwen/qwen3.6-plus"
+            user_edit["small_model"] = "routerai/qwen/qwen3.6-plus"
             user_edit["user_note"] = "preserve"
             drifted = render(user_edit)
             destination.write_bytes(drifted)
@@ -386,10 +387,10 @@ class OpenCodeRoutingOwnershipTests(unittest.TestCase):
             changed, reporter = self._apply(destination, manifest, desired_config(), root / "state", force=True)
             self.assertTrue(changed, [row.detail for row in reporter.results])
             repaired = json.loads(destination.read_text(encoding="utf-8"))
-            self.assertEqual(repaired["model"], "openai/gpt-5.6-terra")
+            self.assertEqual(repaired["small_model"], "openai/gpt-5.6-luna")
             self.assertEqual(repaired["user_note"], "preserve")
 
-    def test_matching_unowned_routes_are_adopted_only_by_explicit_apply(self) -> None:
+    def test_matching_preexisting_default_remains_personal(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             destination = root / "opencode.jsonc"
@@ -418,8 +419,8 @@ class OpenCodeRoutingOwnershipTests(unittest.TestCase):
             self.assertTrue(changed, [row.detail for row in reporter.results])
             self.assertEqual(destination.read_bytes(), data)
             owner = manifest["managed_files"]["OpenCode config"]
-            self.assertEqual(owner["mode"], OPENCODE_SEMANTIC_MODE)
-            self.assertIn("/model", owner["managed_paths"])
+            self.assertEqual(owner["mode"], OPENCODE_LOCAL_MODE)
+            self.assertNotIn("/model", owner["managed_paths"])
             self.assertIn("/small_model", owner["managed_paths"])
             self.assertIn("/agent/general/model", owner["managed_paths"])
 
@@ -447,7 +448,7 @@ class OpenCodeRoutingOwnershipTests(unittest.TestCase):
             )
 
             owner = manifest["managed_files"]["OpenCode config"]
-            self.assertEqual(owner["mode"], OPENCODE_SEMANTIC_MODE)
+            self.assertEqual(owner["mode"], OPENCODE_LOCAL_MODE)
             self.assertIn("/autoupdate", owner["managed_paths"])
             self.assertIn("/provider/routerai/name", owner["managed_paths"])
             self.assertIn("/provider/routerai/options/baseURL", owner["managed_paths"])
@@ -474,7 +475,7 @@ class OpenCodeRoutingOwnershipTests(unittest.TestCase):
             self.assertEqual(updated["permission"], {"bash": "ask"})
 
             owner = manifest["managed_files"]["OpenCode config"]
-            self.assertEqual(owner["mode"], OPENCODE_SEMANTIC_MODE)
+            self.assertEqual(owner["mode"], OPENCODE_LOCAL_MODE)
             self.assertNotIn("/model", owner["managed_paths"])
             self.assertIn("/small_model", owner["managed_paths"])
             self.assertIn("/agent/general/model", owner["managed_paths"])
