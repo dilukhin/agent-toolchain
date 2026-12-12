@@ -1,6 +1,7 @@
 """Non-authoritative OpenCode model listings. Never choose a model from this cache."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import re
@@ -42,8 +43,9 @@ def _read(path):
     return record
 
 
-def _query():
-    from proxy_tools import project_probe_environment, _guarded_args
+@contextmanager
+def checked_command():
+    from proxy_tools import project_probe_environment
     from setup_inventory import guarded_opencode_target
     # OpenCode loads plugins and resolves models relative to cwd. Never use
     # a project's working tree or inline session overrides for this probe.
@@ -54,6 +56,12 @@ def _query():
         kwargs = dict(cwd=tmp, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, check=True)
         version = subprocess.run([*executable, "--version"], stdout=subprocess.PIPE,
                                  timeout=10, **kwargs).stdout.decode("ascii").strip()
+        yield executable, version, kwargs
+
+
+def _query():
+    from proxy_tools import _guarded_args
+    with checked_command() as (executable, version, kwargs):
         argv, _ = _guarded_args(["models"], version)
         with tempfile.TemporaryFile() as output:
             subprocess.run([*executable, *argv], stdout=output, timeout=30, **kwargs)
@@ -106,7 +114,7 @@ def refresh_models(routes):
         return
     if news:
         print("В каталоге OpenCode найдены новые версии — " + ", ".join(news))
-        print("Посмотреть назначения — toolchainctl models")
+        print("Посмотреть назначения — toolchainctl models. Спросить совета — toolchainctl models advise")
 
 
 def show_models(routes):
