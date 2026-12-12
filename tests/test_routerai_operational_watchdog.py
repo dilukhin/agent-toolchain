@@ -154,6 +154,9 @@ class RouterAiOperationalWatchdogTests(unittest.TestCase):
         }
         result = watchdog.reconcile(evaluation, [issue])
         self.assertEqual(result, {"action": "close", "number": 90})
+        issue["state"] = "closed"
+        self.assertEqual(watchdog.reconcile(evaluation, [issue]), {"action": "noop", "number": 90})
+        self.assertEqual(watchdog.reconcile(evaluation, []), {"action": "noop"})
 
     def test_closed_owned_issue_reopens_on_new_failure(self):
         evaluation = watchdog.evaluate(

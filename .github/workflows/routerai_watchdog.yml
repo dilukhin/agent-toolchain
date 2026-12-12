@@ -104,30 +104,45 @@ jobs:
               elif .action == "update" or .action == "create" then {title,body}
               else error("unexpected decision") end' \
             "$RUNNER_TEMP/routerai-decision.json" > "$RUNNER_TEMP/routerai-write.json"
-          gh api --silent --method "$method" "$endpoint" --input "$RUNNER_TEMP/routerai-write.json" || \
+          if written="$(gh api --method "$method" "$endpoint" --input "$RUNNER_TEMP/routerai-write.json" --jq '.number')"; then
+            [[ "$written" =~ ^[1-9][0-9]*$ ]] || exit 2
+            [[ -z "$number" || "$written" == "$number" ]] || exit 2
+            number="$written"
+          else
             echo "RouterAI issue write returned non-zero; verifying actual state by read-back." >&2
+          fi
+          echo "$number" > "$RUNNER_TEMP/routerai-expected-number"
 
       - name: Verify issue reconciliation by read-back
         shell: bash
         run: |
           set -euo pipefail
-          gh api --method GET --paginate --slurp \
-            -f state=all \
-            -f per_page=100 \
-            "repos/$GITHUB_REPOSITORY/issues" \
-            > "$RUNNER_TEMP/routerai-issues-after.json"
-
-          python3 scripts/routerai_operational_watchdog.py \
-            --runs "$RUNNER_TEMP/routerai-runs.json" \
-            --status "$RUNNER_TEMP/routerai-status.json" \
-            --issues "$RUNNER_TEMP/routerai-issues-after.json" \
-            --now "${{ steps.evidence.outputs.now }}" \
-            --stale-hours "$STALE_HOURS" \
-            --decision-output "$RUNNER_TEMP/routerai-decision-after.json"
-
-          action="$(jq -r '.action' "$RUNNER_TEMP/routerai-decision-after.json")"
-          if [[ "$action" != "noop" ]]; then
-            echo "RouterAI operational issue read-back is not converged: $action" >&2
-            cat "$RUNNER_TEMP/routerai-decision-after.json" >&2
-            exit 3
+          # The issues list may lag behind a successful write. Retry only reads.
+          expected=""
+          if [[ -f "$RUNNER_TEMP/routerai-expected-number" ]]; then
+            expected="$(cat "$RUNNER_TEMP/routerai-expected-number")"
           fi
+          for delay in 0 2 5 10 20; do
+            sleep "$delay"
+            gh api --method GET --paginate --slurp \
+              -f state=all \
+              -f per_page=100 \
+              "repos/$GITHUB_REPOSITORY/issues" \
+              > "$RUNNER_TEMP/routerai-issues-after.json"
+
+            python3 scripts/routerai_operational_watchdog.py \
+              --runs "$RUNNER_TEMP/routerai-runs.json" \
+              --status "$RUNNER_TEMP/routerai-status.json" \
+              --issues "$RUNNER_TEMP/routerai-issues-after.json" \
+              --now "${{ steps.evidence.outputs.now }}" \
+              --stale-hours "$STALE_HOURS" \
+              --decision-output "$RUNNER_TEMP/routerai-decision-after.json"
+
+            action="$(jq -r '.action' "$RUNNER_TEMP/routerai-decision-after.json")"
+            actual="$(jq -r '.number // empty' "$RUNNER_TEMP/routerai-decision-after.json")"
+            if [[ "$action" == noop && ( -z "$expected" || "$actual" == "$expected" ) ]]; then
+              exit 0
+            fi
+          done
+          echo "RouterAI issue read-back did not converge: action=$action expected=$expected actual=$actual" >&2
+          exit 3
