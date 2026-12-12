@@ -7,6 +7,7 @@ from pathlib import Path
 
 import setup_agent_roles as roles
 import setup_migration as migration
+from setup_model_catalog import show_models
 from setup_agent_inventory import _safe_model
 from setup_lib import atomic_write, backup_file, parse_jsonc_object, sha256_bytes
 from setup_manifest import load_manifest, save_manifest
@@ -28,7 +29,7 @@ def _parts(role):
     return ("agent", role, "model")
 
 
-def _routes():
+def recommendations():
     defaults = json.loads((ROOT / "config_data.json").read_text(encoding="utf-8"))["config_defaults"]
     return {"default": defaults["model"], "small_model": defaults["small_model"],
             **defaults["agent_models"], **defaults["markdown_models"]}
@@ -134,7 +135,7 @@ def _show(routes, data, config_dir, files, local):
 
 
 def run(args, config_dir: Path, state: Path, status):
-    routes = _routes()
+    routes = recommendations()
     path = config_dir / "opencode.jsonc"
     mp = state / "manifest.json"
     if status == "outdated" or not path.is_file() or path.is_symlink() or mp.is_symlink():
@@ -156,6 +157,7 @@ def run(args, config_dir: Path, state: Path, status):
         raise ValueError(error)
     if not args.models_command:
         _show(routes, data, config_dir, files, local)
+        show_models(routes)
         if drift:
             raise ValueError("Обнаружены изменения управляемых полей. Выполните toolchainctl diff opencode-config")
         return 0

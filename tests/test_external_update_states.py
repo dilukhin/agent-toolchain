@@ -160,7 +160,7 @@ class ExternalUpdateStateTests(unittest.TestCase):
         import argparse
         import toolchainctl
         item = inventory("codex", missing=True)
-        with mock.patch.object(toolchainctl, "refresh", return_value={"tools": {
+        with mock.patch.object(toolchainctl.setup_model_catalog, "refresh_models"), mock.patch.object(toolchainctl, "refresh", return_value={"tools": {
             "codex": {"status": "not_installed", "reason": "Программа не найдена в PATH."},
         }}), mock.patch.object(toolchainctl, "common_external_cli_inventory", return_value={"opencode": inventory(), "codex": item}), \
              contextlib.redirect_stdout(io.StringIO()) as output:

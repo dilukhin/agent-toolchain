@@ -105,6 +105,9 @@ def main(binary):
             for stage, baseline in [("clean", {}), ("legacy", json.loads(LEGACY.read_bytes()))]:
                 contents = json.dumps({**baseline, "provider": provider}).encode()
                 config.write_bytes(contents)
+                if stage == "clean":
+                    from setup_model_catalog import _query
+                    assert "fixture/fixture" in _query(), "verified model list missing fixture"
                 sample = project / "sample.txt"
                 sample.write_bytes(b"sample\n")
                 with private_server(binary, project, env) as api:
