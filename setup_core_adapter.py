@@ -44,7 +44,10 @@ def _projects_dir(argv: list[str] | None) -> Path | None:
     return Path(argv[index + 1]).expanduser().resolve()
 
 
-def _toolchain_main(argv: list[str] | None = None) -> int:
+def _toolchain_main(argv: list[str] | None = None, *, managed_config=None) -> int:
+    # Modern callers skip legacy checkouts directly, without patching global functions.
+    if managed_config is not None:
+        return int(_ORIGINAL_MAIN(argv, managed_config=managed_config))
     if os.environ.get(_ENV) != "1":
         return int(_ORIGINAL_MAIN(argv))
 

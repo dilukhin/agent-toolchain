@@ -50,10 +50,11 @@ _ROUTERAI_LEGACY_PLACEHOLDER = b"your-routerai-api-key-here\n"
 _MANAGED_CREDENTIAL_MODES = frozenset({"managed-path", "legacy-managed-path"})
 
 
-def render_config(template_path: Path, api_key_file: Path | None) -> bytes:
+def render_config(template_path: Path, api_key_file: Path | None, *, defaults=None) -> bytes:
     template = template_path.read_text(encoding="utf-8")
-    defaults = json.loads((template_path.parent.parent / "config_data.json").read_text(
-        encoding="utf-8"))["config_defaults"]
+    if defaults is None:
+        defaults = json.loads((template_path.parent.parent / "config_data.json").read_text(
+            encoding="utf-8"))["config_defaults"]
     data = json.loads(template)
     for field in ("model", "small_model"):
         data[field] = defaults[field]
@@ -224,7 +225,7 @@ def _config_snapshot(path: Path) -> bytes | None:
     return path.read_bytes() if path.exists() else None
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, managed_config=None) -> int:
     args = build_parser().parse_args(argv)
     repo_root = Path(args.repo_root).resolve()
     config_dir = Path(args.config_dir).expanduser().resolve()
@@ -236,12 +237,15 @@ def main(argv: list[str] | None = None) -> int:
     projects_dir = Path(args.projects_dir).expanduser().resolve()
     manifest_path = state_dir / "manifest.json"
 
-    config = json.loads((repo_root / "config_data.json").read_text(encoding="utf-8"))
+    config = managed_config
+    if config is None:
+        config = json.loads((repo_root / "config_data.json").read_text(encoding="utf-8"))
     env_cfg = config["managed_environment"]
-    ssh_spec = env_cfg["dependencies"]["ssh_relay"]
-    safe_spec = env_cfg["dependencies"]["agent_safe"]
-    ssh_url = args.ssh_relay_url or os.environ.get("OPENCODE_SETUP_SSH_RELAY_URL") or ssh_spec["repo"]
-    safe_url = args.agent_safe_url or os.environ.get("OPENCODE_SETUP_AGENT_SAFE_URL") or safe_spec["repo"]
+    if managed_config is None:
+        ssh_spec = env_cfg["dependencies"]["ssh_relay"]
+        safe_spec = env_cfg["dependencies"]["agent_safe"]
+        ssh_url = args.ssh_relay_url or os.environ.get("OPENCODE_SETUP_SSH_RELAY_URL") or ssh_spec["repo"]
+        safe_url = args.agent_safe_url or os.environ.get("OPENCODE_SETUP_AGENT_SAFE_URL") or safe_spec["repo"]
 
     reporter = Reporter()
     if env_cfg.get("manifest_schema") != MANIFEST_SCHEMA:
@@ -347,7 +351,8 @@ def main(argv: list[str] | None = None) -> int:
             manifest_changed |= _record_credential(manifest, api_key_file, credential_mode or "external-file")
         key_present = api_key_file.is_file()
         config_key_file = api_key_file if key_present or credential_mode == "external-file" else None
-        config_data = render_config(repo_root / "templates" / "opencode.jsonc", config_key_file)
+        config_data = render_config(repo_root / "templates" / "opencode.jsonc", config_key_file,
+                                    defaults=config["config_defaults"])
 
         config_args = dict(
             destination=config_path, desired_data=config_data,
@@ -490,6 +495,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     manifest_changed |= reconcile_managed_role_templates(
         repo_root=repo_root,
+        policy=config["config_defaults"]["markdown_models"],
         config_dir=config_dir,
         manifest=manifest,
         reporter=reporter,
@@ -519,7 +525,9 @@ def main(argv: list[str] | None = None) -> int:
             manifest=manifest, reporter=reporter, check=args.check, force=args.force, state_dir=state_dir,
         )
 
-    if not shutil.which("git"):
+    # Only standalone setup uses legacy checkouts. A failed managed source
+    # check must not fall back to a developer checkout.
+    if managed_config is None and not shutil.which("git"):
         reporter.add(
             "dependency repositories",
             STATE_CONFLICT,
@@ -528,7 +536,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         ssh_usable = safe_usable = False
         ssh_repo_state = safe_repo_state = STATE_CONFLICT
-    else:
+    elif managed_config is None:
         ssh_repo = projects_dir / ssh_spec["directory"]
         safe_repo = projects_dir / safe_spec["directory"]
         ssh_usable, ssh_repo_state = reconcile_repo(

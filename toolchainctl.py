@@ -43,7 +43,7 @@ from setup_lib import (
     sha256_bytes,
 )
 from setup_managed_tools import reconcile_tool_specs
-from setup_manifest import MANIFEST_SCHEMA, load_manifest, save_manifest
+from setup_manifest import load_manifest, save_manifest
 from setup_migration import (
     OPENCODE_SEMANTIC_MODES,
     inspect_model_choices,
@@ -52,8 +52,8 @@ from setup_migration import (
     preview_opencode_config_target,
 )
 from setup_path import reconcile_public_bin_path
-from setup_tool_skills import reconcile_pinned_tool_skills, tool_skill_bindings
-from setup_tools import BranchUnavailable, parse_tool_specs, resolve_tool_sources
+from setup_tool_skills import reconcile_pinned_tool_skills
+from setup_tools import BranchUnavailable, resolve_tool_sources
 from setup_external_updates import cache_path, last_success_note, load_cache, refresh
 from setup_inventory import common_external_cli_inventory
 import setup_yc_transitional_guard
@@ -926,34 +926,11 @@ def _core_argv(args: argparse.Namespace, state_dir: Path) -> list[str]:
     return argv
 
 
-def _managed_phase(state_dir: Path, *, check: bool, skip_install: bool, force: bool) -> int:
+def _managed_phase(state_dir: Path, *, plan: setup_profiles.InstallationPlan,
+                   check: bool, skip_install: bool, force: bool) -> int:
     reporter = Reporter()
-    repo_root = Path(__file__).resolve().parent
-    try:
-        config = json.loads((repo_root / "config_data.json").read_text(encoding="utf-8"))
-        env_cfg = config["managed_environment"]
-    except (OSError, json.JSONDecodeError, KeyError, TypeError) as exc:
-        reporter.add("ToolSpec registry", STATE_CONFLICT, f"cannot load managed_environment config: {exc}")
-        reporter.render()
-        return 2
-    if env_cfg.get("manifest_schema") != MANIFEST_SCHEMA:
-        reporter.add(
-            "manifest schema policy",
-            STATE_CONFLICT,
-            f"config requires manifest schema {env_cfg.get('manifest_schema')!r}; runtime supports {MANIFEST_SCHEMA}",
-        )
-        reporter.render()
-        return 2
-    specs, error = parse_tool_specs(env_cfg)
-    if error:
-        reporter.add("ToolSpec registry", STATE_CONFLICT, error)
-        reporter.render()
-        return 2
-    if not specs:
-        reporter.add("ToolSpec registry", STATE_CONFLICT, "no managed production tools are declared")
-        reporter.render()
-        return 2
-    declared = specs
+    env_cfg = plan.config["managed_environment"]
+    declared = plan.specs
     specs, failures = resolve_tool_sources(declared, check=check)
     for name, failure in failures.items():
         branch = declared[name].tracking_branch
@@ -964,16 +941,9 @@ def _managed_phase(state_dir: Path, *, check: bool, skip_install: bool, force: b
         retry = f" Повторите `toolchainctl {command}`." if unavailable else ""
         reporter.add(f"Источник {name}", STATE_FAILED if unavailable else STATE_CONFLICT,
                      f"Ветка {branch}. {failure} {consequence}{retry}")
-    if failures:
-        if not check:
-            reporter.render()
-            return 2
-        # Validate all declared owners before checking only the resolved subset.
-        _, binding_error = tool_skill_bindings(env_cfg, declared)
-        if binding_error:
-            reporter.add("tool skill registry", STATE_CONFLICT, binding_error)
-            reporter.render()
-            return 2
+    if failures and not check:
+        reporter.render()
+        return 2
 
     manifest_path = state_dir / "manifest.json"
     manifest, error, migration_pending = load_manifest(manifest_path)
@@ -1051,7 +1021,7 @@ def _managed_model_aliases(repo_root: Path, config: dict) -> dict[str, set[str]]
     return aliases
 
 
-def _reconcile_routerai_model_labels(state_dir: Path, *, check: bool) -> int:
+def _reconcile_routerai_model_labels(state_dir: Path, *, check: bool, desired_config=None) -> int:
     """Update only known managed RouterAI display names, preserving custom names and fields."""
     repo_root = Path(__file__).resolve().parent
     config_path = _default_paths()["config"] / "opencode.jsonc"
@@ -1097,7 +1067,8 @@ def _reconcile_routerai_model_labels(state_dir: Path, *, check: bool) -> int:
             return 2
         elif previous.get("sha256") != sha256_bytes(current_data):
             return 0
-        desired_config = json.loads((repo_root / "config_data.json").read_text(encoding="utf-8"))
+        if desired_config is None:
+            desired_config = setup_profiles.load_config()
         aliases = _managed_model_aliases(repo_root, desired_config)
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         reporter.add("RouterAI model labels", STATE_CONFLICT, f"cannot load managed model policy: {exc}")
@@ -1530,12 +1501,19 @@ def main(argv: list[str] | None = None) -> int:
         return setup_yc_owner_component.run_cli(args)
 
     check = args.command == "check"
-    if not check and bool(getattr(args, "install_needed", False)):
-        prereq_rc = _install_needed_prerequisites()
-        if prereq_rc != 0:
-            return prereq_rc
     try:
+        plan = setup_profiles.current_plan()
+        if not check and args.install_needed:
+            # Do not import legacy state before prerequisites succeed. Check again
+            # afterwards because installation may take time or prompt the user.
+            prepare_state(check=True)
+            prereq_rc = _install_needed_prerequisites()
+            if prereq_rc != 0:
+                return prereq_rc
         state_dir, migration_state, migration_detail = prepare_state(check=check)
+    except setup_profiles.ProfileError as exc:
+        print(f"modified/conflict  agent-toolchain  {exc}", file=sys.stderr)
+        return 2
     except StateMigrationError as exc:
         print(f"modified/conflict  agent-toolchain state migration  {exc}", file=sys.stderr)
         return 2
@@ -1543,25 +1521,18 @@ def main(argv: list[str] | None = None) -> int:
     if migration_detail and migration_state:
         print(f"{migration_state:<18}agent-toolchain state migration  {migration_detail}")
 
-    managed_rc = _managed_phase(state_dir, check=check, skip_install=bool(args.skip_dependency_install), force=bool(args.force))
+    managed_rc = _managed_phase(state_dir, plan=plan, check=check,
+                                skip_install=bool(args.skip_dependency_install), force=bool(args.force))
     if managed_rc != 0 and not check:
         return managed_rc
 
-    previous = os.environ.get("AGENT_TOOLCHAIN_RUNTIME_PRECONCILED")
-    os.environ["AGENT_TOOLCHAIN_RUNTIME_PRECONCILED"] = "1"
-    try:
-        core_rc = int(setup_core.main(_core_argv(args, state_dir)))
-    finally:
-        if previous is None:
-            os.environ.pop("AGENT_TOOLCHAIN_RUNTIME_PRECONCILED", None)
-        else:
-            os.environ["AGENT_TOOLCHAIN_RUNTIME_PRECONCILED"] = previous
+    core_rc = int(setup_core.main(_core_argv(args, state_dir), managed_config=plan.config))
     if core_rc != 0 and not check:
         return core_rc
 
-    labels_rc = _reconcile_routerai_model_labels(state_dir, check=check)
+    labels_rc = _reconcile_routerai_model_labels(state_dir, check=check, desired_config=plan.config)
     if not check and labels_rc == 0 and os.environ.get("AGENT_TOOLCHAIN_REFRESH_MODELS") == "1":
-        setup_model_catalog.refresh_models(setup_models.recommendations())
+        setup_model_catalog.refresh_models(setup_models.recommendations(plan.config["config_defaults"]))
     return 2 if managed_rc != 0 or labels_rc != 0 or core_rc != 0 else 0
 
 

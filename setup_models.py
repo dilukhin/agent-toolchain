@@ -31,8 +31,9 @@ def _parts(role):
     return ("agent", role, "model")
 
 
-def recommendations():
-    defaults = json.loads((ROOT / "config_data.json").read_text(encoding="utf-8"))["config_defaults"]
+def recommendations(defaults=None):
+    if defaults is None:
+        defaults = json.loads((ROOT / "config_data.json").read_text(encoding="utf-8"))["config_defaults"]
     return {"default": defaults["model"], "small_model": defaults["small_model"],
             **defaults["agent_models"], **defaults["markdown_models"]}
 
