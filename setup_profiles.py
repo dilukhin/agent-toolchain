@@ -1,6 +1,7 @@
 """Read-only composition of an installation profile. No state or remote access."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import ipaddress
 import json
 import os
@@ -10,7 +11,9 @@ from pathlib import Path
 
 from setup_lib import unique_json_object
 from setup_tool_skills import tool_skill_bindings
-from setup_tools import parse_tool_specs
+from setup_tools import ToolSpec, parse_tool_specs
+from setup_manifest import MANIFEST_SCHEMA
+from setup_agent_roles import ADOPTABLE_MODEL_ROLES, MANAGED_ROLE_TEMPLATES
 
 ROOT = Path(__file__).resolve().parent
 LIMIT = 64 * 1024
@@ -90,14 +93,57 @@ def _endpoint(local, enabled, author, env):
     return host, port
 
 
-def compose(config, profile, local, env):
-    registry = config["managed_environment"]
+@dataclass(frozen=True)
+class InstallationPlan:
+    config: dict
+    specs: dict[str, ToolSpec]
+    bindings: dict[str, dict[str, str]]
+
+
+def _registry(config):
+    registry = config.get("managed_environment") if isinstance(config, dict) else None
+    if (not isinstance(registry, dict) or type(registry.get("manifest_schema")) is not int
+            or registry["manifest_schema"] != MANIFEST_SCHEMA):
+        raise ProfileError("Проверьте версию схемы manifest в настройках ядра.")
     specs, error = parse_tool_specs(registry)
     if error or not specs:
         raise ProfileError("Не удалось проверить реестр инструментов ядра.")
     bindings, error = tool_skill_bindings(registry, specs)
     if error:
         raise ProfileError("Не удалось проверить привязку навыков к инструментам.")
+    return InstallationPlan(config, specs, bindings)
+
+
+def load_config():
+    try:
+        return json.loads((ROOT / "config_data.json").read_text(encoding="utf-8"),
+                          object_pairs_hook=unique_json_object)
+    except (OSError, ValueError, RecursionError):
+        raise ProfileError("Не удалось прочитать встроенную конфигурацию.") from None
+
+
+def current_plan():
+    """Keep the existing selection until active profile migration is supported."""
+    plan = _registry(load_config())
+    try:
+        defaults = plan.config["config_defaults"]
+        agents = defaults["agent_models"]
+        markdown = defaults["markdown_models"]
+        if not all(isinstance(d, dict) for d in (agents, markdown, plan.config["models"])):
+            raise ValueError
+        models = [defaults["model"], defaults["small_model"]]
+        models.extend(agents[role] for role in ("general", "build", "plan", "explore", *ADOPTABLE_MODEL_ROLES))
+        models.extend(markdown[role] for role in MANAGED_ROLE_TEMPLATES)
+        if not all(isinstance(model, str) and model.strip() for model in models):
+            raise ValueError
+    except (KeyError, ValueError, TypeError):
+        raise ProfileError("Проверьте модели и назначения ролей в настройках ядра.") from None
+    return plan
+
+
+def compose(config, profile, local, env):
+    plan = _registry(config)
+    specs, bindings = plan.specs, plan.bindings
     defaults = config["config_defaults"]
     catalog = config["models"]
     author = profile == "dilukhin"
@@ -134,8 +180,7 @@ def compose(config, profile, local, env):
 
 def run(args):
     try:
-        config = json.loads((ROOT / "config_data.json").read_text(encoding="utf-8"),
-                            object_pairs_hook=unique_json_object)
+        config = load_config()
         profile = _read(args.file, local=False) if args.file else args.profile
         local = _read(args.local_config, local=True) if args.local_config else {}
         result = compose(config, profile, local, os.environ)

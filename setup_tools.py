@@ -154,11 +154,11 @@ def parse_tool_spec(name: str, raw: Any) -> tuple[ToolSpec | None, str | None]:
     source = raw.get("source")
     runtime = raw.get("runtime")
     update_policy = raw.get("update_policy")
-    if source not in VALID_SOURCES:
+    if not isinstance(source, str) or source not in VALID_SOURCES:
         return None, f"ToolSpec {name!r}: unsupported source {source!r}"
-    if runtime not in VALID_RUNTIMES:
+    if not isinstance(runtime, str) or runtime not in VALID_RUNTIMES:
         return None, f"ToolSpec {name!r}: unsupported runtime {runtime!r}"
-    if update_policy not in VALID_UPDATE_POLICIES:
+    if not isinstance(update_policy, str) or update_policy not in VALID_UPDATE_POLICIES:
         return None, f"ToolSpec {name!r}: unsupported update_policy {update_policy!r}"
 
     entrypoints, error = _parse_string_list(raw.get("entrypoints"), "entrypoints")
@@ -263,7 +263,7 @@ def parse_tool_specs(managed_environment: Any) -> tuple[dict[str, ToolSpec], str
     if not isinstance(managed_environment, dict):
         return {}, "managed_environment must be an object"
     schema = managed_environment.get("tool_spec_schema")
-    if schema != TOOL_SPEC_SCHEMA:
+    if type(schema) is not int or schema != TOOL_SPEC_SCHEMA:
         return {}, f"unsupported ToolSpec schema: {schema!r}"
     raw_tools = managed_environment.get("tools")
     if not isinstance(raw_tools, dict):

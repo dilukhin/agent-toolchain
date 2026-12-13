@@ -67,6 +67,8 @@ def load_manifest(path: Path) -> tuple[dict[str, Any], str | None, bool]:
     callers can preserve strict read-only check semantics and decide when to persist a
     successful migration.
     """
+    if path.is_symlink():
+        return empty_manifest(), "manifest must not be a symlink", False
     if not path.exists():
         return empty_manifest(), None, False
     try:
@@ -77,6 +79,8 @@ def load_manifest(path: Path) -> tuple[dict[str, Any], str | None, bool]:
         return empty_manifest(), "manifest root must be an object", False
 
     schema = data.get("schema")
+    if type(schema) is not int:
+        return empty_manifest(), "manifest schema must be an integer", False
     if schema == MANIFEST_SCHEMA:
         error = _validate_v2(data)
         return (data, error, False) if error else (data, None, False)

@@ -23,6 +23,8 @@ toolchainctl check
 toolchainctl apply --install-needed
 ```
 
+С версии 0.3.9 перед установкой зависимостей команда проверяет реестр инструментов, назначения моделей и состояние установки. Если существующий каталог состояния не имеет корректного файла `manifest.json`, команда остановится до запроса прав. Проверьте путь и происхождение каталога. Не создавайте пустой файл вместо утраченных сведений о владении.
+
 Флаг устанавливает только заранее разрешённый набор недостающих пакетов через `apt-get` (включая `ca-certificates`, `curl`, `wget`, `git`, `openssh-client`, `python3-venv`, `tar`, `gzip`, `unzip` и при необходимости `golang-go`), повторно проверяет `venv/ensurepip` и Go 1.22+, а при отсутствии OpenCode устанавливает OpenCode v2 официальным установщиком. Без этого флага `apply` не устанавливает системные пакеты.
 
 Запускайте команду **без** `sudo`: `toolchainctl apply --install-needed`. Если системные пакеты действительно нужны, toolchain сам один раз выполнит интерактивный `sudo -v`, после чего все вызовы `apt-get` идут как `sudo -n apt-get ...` без скрытых повторных запросов пароля. Запуск `sudo toolchainctl apply --install-needed` блокируется, чтобы пользовательские OpenCode/config/runtime не создавались от `root`.
@@ -73,9 +75,9 @@ toolchainctl update          обновить установленный упр�
 toolchainctl update --apply  обновить core и затем применить новый target state
 ```
 
-В 0.3.8 можно [проверить профиль установки](docs/configuration_profiles_ru.md) без записи и сети. Выбор в `profile check` действует только для просмотра. Обычные `check`, `apply` и `update --apply` пока используют прежний набор настроек.
+С версии 0.3.8 можно [проверить профиль установки](docs/configuration_profiles_ru.md) без записи и сети. Выбор в `profile check` действует только для просмотра. Обычные `check`, `apply` и `update --apply` пока используют прежний набор настроек.
 
-`--version` использует semantic version управляющего core `0.3.8` и идентичность именно запущенного установленного payload. Для production core с доказанным `source_ref` формат — `toolchainctl 0.3.8.<8hex>`, где `<8hex>` — первые восемь символов полного source SHA из managed-core marker. Локально опубликованный core без доказанного Git SHA явно помечается четвёртой частью `local-<fingerprint8>` (либо `dev` без marker), поэтому версия не подменяется текущим checkout или удалённым `main`.
+`--version` использует semantic version управляющего core `0.3.9` и идентичность именно запущенного установленного payload. Для production core с доказанным `source_ref` формат — `toolchainctl 0.3.9.<8hex>`, где `<8hex>` — первые восемь символов полного source SHA из managed-core marker. Локально опубликованный core без доказанного Git SHA явно помечается четвёртой частью `local-<fingerprint8>` (либо `dev` без marker), поэтому версия не подменяется текущим checkout или удалённым `main`.
 
 Обычные `check`/`apply`/`updates`/`update` и ранние ошибки оставляют identity один раз в stderr. Для `opencode-proxied` и `codex-proxied` собственная версия доступна через `--wrapper-version`, структурированные метаданные — через `--health-json`; `--version` по-прежнему передаётся дочернему CLI. [Контракт диагностической identity и provenance](docs/diagnostic_identity_ru.md).
 

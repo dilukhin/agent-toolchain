@@ -377,14 +377,16 @@ def reconcile_managed_role_templates(
     check: bool,
     force: bool,
     state_dir: Path,
+    policy: dict[str, str] | None = None,
 ) -> bool:
     changed = False
     agents_dir = config_dir / "agents"
     if agents_dir.exists() and agents_dir.is_symlink():
         reporter.add("OpenCode managed agents", STATE_CONFLICT, f"agents directory is a symlink: {agents_dir}")
         return False
-    policy = json.loads((repo_root / "config_data.json").read_text(
-        encoding="utf-8"))["config_defaults"]["markdown_models"]
+    if policy is None:
+        policy = json.loads((repo_root / "config_data.json").read_text(
+            encoding="utf-8"))["config_defaults"]["markdown_models"]
     for role in MANAGED_ROLE_TEMPLATES:
         component = role_component(role)
         destination = agents_dir / f"{role}.md"
