@@ -30,6 +30,9 @@ def add_parser(sub):
     for action in ("preview", "enable", "status", "disable"):
         p = modes.add_parser(action)
         p.add_argument("--workspace", type=Path, default=Path.cwd())
+        if action in ("status", "preview"):
+            p.add_argument("--json", action="store_true", dest="profile_json",
+                           help="обезличенный отчёт JSON без путей и кода включения")
         if action in ("preview", "enable"):
             p.add_argument("--file", required=True, help="существующий файл проекта для предварительной проверки")
         if action == "preview":
@@ -148,7 +151,27 @@ def _installed_launcher(state):
     return public
 
 
+def _forecast(result, enabled, check_save):
+    """Выгружаем только известные действия и решения, без параметров вызова."""
+    version = profile.version_number(result["version"])
+    keys = list(LABELS) + (["branch_status"] if check_save else [])
+    if version not in profile.VERSIONS or any(set(result[side]) != set(keys) for side in ("before", "after")):
+        raise ValueError("Неизвестный набор проверок")
+    cases = {}
+    for key in keys:
+        before, after = result["before"][key], result["after"][key]
+        if before not in EFFECTS or after not in EFFECTS:
+            raise ValueError("Неизвестное решение")
+        cases[key] = {"before": before, "after": after}
+    return {"schema": 1, "mode": "preview", "enabled": enabled, "version": version,
+            "agent": "build", "check_always": check_save, "cases": cases,
+            "extra_asks": [k for k, v in cases.items() if v == {"before": "allow", "after": "ask"}],
+            "new_allows": [k for k, v in cases.items() if v == {"before": "ask", "after": "allow"}],
+            "ui_cards": None, "human": None, "interruptions": None}
+
+
 def run(args):
+    report = getattr(args, "profile_json", False) and args.profile_action in ("status", "preview")
     try:
         root = args.workspace.resolve(strict=True)
         if not (root / ".git").exists():
@@ -160,6 +183,9 @@ def run(args):
         if action == "enable":
             launcher = _installed_launcher(state)
         enabled = profile.active(root)
+        if report and action == "status":
+            print(json.dumps({"schema": 1, "mode": "status", "enabled": enabled}))
+            return 0
         directory, path = profile.location(root)
         if action == "status" or (action == "disable" and not enabled) or (action == "enable" and enabled):
             print("Профиль включён." if enabled else "Профиль выключен.")
@@ -177,8 +203,11 @@ def run(args):
             raise ValueError("--file должен указывать на существующий файл внутри проекта")
         filename = filename.as_posix()
         check_save = action == "preview" and getattr(args, "check_always", False)
-        if check_save:
-            result = preview.inspect(root, filename, BUNDLED, check_save=True)
+        if report or check_save:
+            result = preview.inspect(root, filename, BUNDLED, check_save=check_save)
+            if report:
+                print(json.dumps(_forecast(result, enabled, check_save), ensure_ascii=True))
+                return 0
         else:
             result, token = _review(root, filename, record)
         print(f"OpenCode {result['version']}, агент build, проект {root}, файл {filename}")
@@ -231,5 +260,8 @@ def run(args):
         print(f"Профиль включён. Команда для нового сеанса из корня проекта: {launcher}")
         return 0
     except (ValueError, OSError, subprocess.SubprocessError, KeyError, TypeError) as exc:
+        if report:
+            print(json.dumps({"schema": 1, "mode": args.profile_action, "error": "unverified"}))
+            return 2
         print(f"project-profile: {exc}", file=sys.stderr)
         return 2
