@@ -32,6 +32,9 @@ def add_parser(sub):
         p.add_argument("--workspace", type=Path, default=Path.cwd())
         if action in ("preview", "enable"):
             p.add_argument("--file", required=True, help="существующий файл проекта для предварительной проверки")
+        if action == "preview":
+            p.add_argument("--check-always", action="store_true",
+                           help="сравнить с профилем без сохранённых согласий на правки (OpenCode 2.4.6)")
         if action == "enable":
             p.add_argument("--accept", metavar="SHA256", help="принять результат предыдущего preview")
 
@@ -173,12 +176,26 @@ def run(args):
         if filename.is_absolute() or ".." in filename.parts or not (root / filename).is_file():
             raise ValueError("--file должен указывать на существующий файл внутри проекта")
         filename = filename.as_posix()
-        result, token = _review(root, filename, record)
+        check_save = action == "preview" and getattr(args, "check_always", False)
+        if check_save:
+            result = preview.inspect(root, filename, BUNDLED, check_save=True)
+        else:
+            result, token = _review(root, filename, record)
         print(f"OpenCode {result['version']}, агент build, проект {root}, файл {filename}")
         print("Профиль действует на подходящие файлы во всём проекте. Ниже показан результат для выбранного файла.")
         print(f"{'Действие':40} {'Без профиля':14} С профилем")
-        for key, label in LABELS.items():
+        labels = dict(LABELS)
+        if check_save:
+            labels["branch_status"] = "git status --short --branch"
+        for key, label in labels.items():
             print(f"{label:40} {EFFECTS[result['before'][key]]:14} {EFFECTS[result['after'][key]]}")
+        if check_save:
+            print("Опыт с ограничением Always для правок. Профиль и сохранённые согласия не изменены.")
+            extra = [label for key, label in labels.items()
+                     if result["before"][key] == "allow" and result["after"][key] == "ask"]
+            print("Дополнительные запросы в примерах — " + (", ".join(extra) or "нет"))
+            print("Это прогноз решений для примеров. Число показанных окон неизвестно.")
+            return 0
         if action == "preview":
             print(f"Для включения с тем же результатом: --accept {token}")
             return 0

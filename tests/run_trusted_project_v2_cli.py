@@ -181,6 +181,16 @@ def main(binary):
                 assert req["effect"] == "ask"
                 api(f"{route}/{req['id']}/reply", {"decision": "always"})
             assert re.search(r"Изменить строку в файле\s+разрешено\s+разрешено", cli(project, "preview", *args))
+            version = subprocess.check_output([str(exe), "--version"], text=True).strip()
+            if version.endswith("2.4.6"):
+                probe = cli(project, "preview", *args, "--check-always")
+                assert "--accept" not in probe and "Дополнительные запросы" in probe
+                assert re.search(r"Изменить строку в файле\s+разрешено\s+разрешено", probe)
+                assert re.search(r"git status --short --branch\s+разрешено\s+запрос", probe)
+                assert config.read_bytes() == contents
+                assert re.search(r"Изменить строку в файле\s+разрешено\s+разрешено", cli(project, "preview", *args))
+            else:
+                cli(project, "preview", *args, "--check-always", expected=2)
             cli(project, "enable", *args, "--accept", token, expected=2)
             assert not receipt.exists()
             local = project / "opencode.json"

@@ -84,7 +84,20 @@ def layers(api, candidate):
     raise ValueError("Не удалось подтвердить загрузку правил агента build и ожидаемых модулей")
 
 
-def decisions(api, root, filename, *, candidate):
+def _check_save_suppressed(api, route):
+    # Только запрос решения. Файл не создаётся, при любом ответе согласия нет.
+    row = api(route + "/permission", {"action": "edit", "agent": "build",
+                                       "resources": ["profile-save-probe.zzz"], "save": ["*"]})["data"]
+    if row["effect"] != "ask" or not re.fullmatch(r"per_[a-zA-Z0-9_-]+", row["id"]):
+        raise ValueError("Не удалось проверить ограничение Always в текущей конфигурации")
+    pending = api(route + "/permission")["data"]
+    matches = [item for item in pending if item["id"] == row["id"]]
+    api(f"{route}/permission/{row['id']}/reply", {"decision": "reject"})
+    if len(matches) != 1 or matches[0].get("save") not in (None, []):
+        raise ValueError("OpenCode не подтвердил отключение сохранения Always для правок")
+
+
+def decisions(api, root, filename, *, candidate, check_save=False):
     stamp = layers(api, candidate)
     session = api("/api/session", {"agent": "build", "title": "toolchainctl permission preview",
                                     "location": {"directory": str(root)}})["data"]["id"]
@@ -106,6 +119,9 @@ def decisions(api, root, filename, *, candidate):
             ("outside", "external_directory", [(root.parent / "*").as_posix()], {}),
             ("compound", "shell", ["git status --short", "echo fixture"], {}),
         ]
+        if check_save:
+            cases.append(("branch_status", "shell", ["git status --short --branch"], {"previewCall": {
+                "tool": "shell", "input": {"command": "git status --short --branch"}}}))
         for step, action, resources, meta in cases:
             if candidate and step in {"search", "edit"} and rows["read"] != "allow":
                 rows[step] = "deny" if rows["read"] == "deny" else "unknown"
@@ -121,6 +137,8 @@ def decisions(api, root, filename, *, candidate):
                 if not re.fullmatch(r"per_[a-zA-Z0-9_-]+", req):
                     raise ValueError("Неизвестный идентификатор разрешения")
                 api(f"{route}/permission/{req}/reply", {"decision": "reject"})
+        if check_save and candidate:
+            _check_save_suppressed(api, route)
         if layers(api, candidate) != stamp:
             raise ValueError("Настройки изменились во время проверки")
         return rows, stamp
@@ -128,7 +146,7 @@ def decisions(api, root, filename, *, candidate):
         api(route, method="DELETE")
 
 
-def inspect(root, filename, package, *, installed=False, through_receipt=False):
+def inspect(root, filename, package, *, installed=False, through_receipt=False, check_save=False):
     # Reuse the launcher transport and backend verification on both OSes.
     from setup_inventory import guarded_opencode_target
     with proxy_tools.project_probe_environment() as env:
@@ -137,6 +155,14 @@ def inspect(root, filename, package, *, installed=False, through_receipt=False):
                                 text=True, timeout=10, check=True)
         version = result.stdout.strip()
         candidate_env = profile.configured_env(env, root, package, version, preview=not installed)
+        if check_save:
+            if installed or through_receipt or profile.version_number(version) != "2.4.6":
+                raise ValueError("Проверка Always доступна только в preview на OpenCode 2.4.6")
+            # Передаём политику только дочернему проверочному серверу.
+            overlay = json.loads(candidate_env["OPENCODE_CONFIG_CONTENT"])
+            overlay["policies"] = [{"action": "experimental.permission.save", "resource": "edit:*",
+                                    "effect": "deny"}]
+            candidate_env = {**candidate_env, "OPENCODE_CONFIG_CONTENT": json.dumps(overlay)}
         if through_receipt:
             candidate_env = profile.for_launch(env, [str(root)], version, verified=True)
             if candidate_env is env:
@@ -146,9 +172,9 @@ def inspect(root, filename, package, *, installed=False, through_receipt=False):
                 current, stamp = decisions(api, root, filename, candidate=True)
             return current, stamp
         with server(command, root, env) as api:
-            before, stamp = decisions(api, root, filename, candidate=False)
+            before, stamp = decisions(api, root, filename, candidate=False, check_save=check_save)
         with server(command, root, candidate_env) as api:
-            after, stamp2 = decisions(api, root, filename, candidate=True)
+            after, stamp2 = decisions(api, root, filename, candidate=True, check_save=check_save)
         if stamp != stamp2 or any(before[k] == "deny" and after[k] != "deny" for k in before):
             raise ValueError("Изменились правила OpenCode или профиль ослабляет действующий запрет")
         if after["protected"] != "deny" or after["destructive"] != "deny" or any(
