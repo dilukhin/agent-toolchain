@@ -163,11 +163,22 @@ def _forecast(result, enabled, check_save):
         if before not in EFFECTS or after not in EFFECTS:
             raise ValueError("Неизвестное решение")
         cases[key] = {"before": before, "after": after}
-    return {"schema": 1, "mode": "preview", "enabled": enabled, "version": version,
+    report = {"schema": 1, "mode": "preview", "enabled": enabled, "version": version,
             "agent": "build", "check_always": check_save, "cases": cases,
             "extra_asks": [k for k, v in cases.items() if v == {"before": "allow", "after": "ask"}],
             "new_allows": [k for k, v in cases.items() if v == {"before": "ask", "after": "allow"}],
             "ui_cards": None, "human": None, "interruptions": None}
+
+    if check_save:
+        middle = result["profile_only"]
+        if set(middle) != set(keys) or any(v not in EFFECTS for v in middle.values()):
+            raise ValueError("Не подтверждены решения профиля без ограничения Always")
+        report.update(
+            profile_only={k: middle[k] for k in keys},
+            profile_extra_asks=[k for k in keys if cases[k]["before"] == "allow" and middle[k] == "ask"],
+            limit_extra_asks=[k for k in keys if middle[k] == "allow" and cases[k]["after"] == "ask"],
+            unknown_cases=[k for k in keys if "unknown" in (cases[k]["before"], middle[k], cases[k]["after"])])
+    return report
 
 
 def run(args):
@@ -212,17 +223,21 @@ def run(args):
             result, token = _review(root, filename, record)
         print(f"OpenCode {result['version']}, агент build, проект {root}, файл {filename}")
         print("Профиль действует на подходящие файлы во всём проекте. Ниже показан результат для выбранного файла.")
-        print(f"{'Действие':40} {'Без профиля':14} С профилем")
+        header = "Только профиль   С ограничением" if check_save else "С профилем"
+        print(f"{'Действие':40} {'Без профиля':14} {header}")
         labels = dict(LABELS)
         if check_save:
             labels["branch_status"] = "git status --short --branch"
         for key, label in labels.items():
-            print(f"{label:40} {EFFECTS[result['before'][key]]:14} {EFFECTS[result['after'][key]]}")
+            middle = f"{EFFECTS[result['profile_only'][key]]:16} " if check_save else ""
+            print(f"{label:40} {EFFECTS[result['before'][key]]:14} {middle}{EFFECTS[result['after'][key]]}")
         if check_save:
             print("Опыт с ограничением Always для правок. Профиль и сохранённые согласия не изменены.")
-            extra = [label for key, label in labels.items()
-                     if result["before"][key] == "allow" and result["after"][key] == "ask"]
-            print("Дополнительные запросы в примерах — " + (", ".join(extra) or "нет"))
+            details = _forecast(result, enabled, True)
+            for title, field in (("Дополнительные запросы при включении профиля", "profile_extra_asks"),
+                                 ("Дополнительные запросы из-за ограничения Always", "limit_extra_asks"),
+                                 ("Не удалось сравнить", "unknown_cases")):
+                print(title + " — " + (", ".join(labels[k] for k in details[field]) or "нет"))
             print("Это прогноз решений для примеров. Число показанных окон неизвестно.")
             return 0
         if action == "preview":

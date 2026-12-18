@@ -199,9 +199,12 @@ def main(binary):
             if version.endswith("2.4.6"):
                 probe = cli(project, "preview", *args, "--check-always")
                 assert "--accept" not in probe and "Дополнительные запросы" in probe
-                assert re.search(r"Изменить строку в файле\s+разрешено\s+разрешено", probe)
-                assert re.search(r"git status --short --branch\s+разрешено\s+запрос", probe)
+                assert re.search(r"Изменить строку в файле\s+разрешено\s+разрешено\s+разрешено", probe)
+                assert re.search(r"git status --short --branch\s+разрешено\s+запрос\s+запрос", probe)
                 report = json.loads(cli(project, "preview", *args, "--check-always", "--json"))
+                assert len(report["profile_only"]) == 10 and report["profile_only"]["branch_status"] == "ask"
+                assert "branch_status" in report["profile_extra_asks"] and not report["limit_extra_asks"]
+                assert not report["unknown_cases"] and "sample.txt" not in json.dumps(report)
                 assert report["check_always"] and "branch_status" in report["extra_asks"]
                 assert len(report["cases"]) == 10 and report["cases"]["edit"]["before"] == "allow"
                 assert not receipt.exists()
