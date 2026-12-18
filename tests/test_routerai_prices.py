@@ -3,11 +3,15 @@ from __future__ import annotations
 import base64
 import copy
 import importlib.util
+import io
 import json
 import sys
+import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from decimal import Decimal
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -153,6 +157,46 @@ class ContractTests(unittest.TestCase):
         endpoints["synthetic/asr"]["data"]["endpoints"][0]["pricing"]["seconds"] = "100"
         with self.assertRaises(prices.PriceError):
             prices.build_candidate(live, endpoints, policy, checked_at=CHECKED)
+
+    def test_only_price_ceiling_allows_catalog_only_refresh(self):
+        live, endpoints, policy = fixture()
+        name = "synthetic/asr"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            payload = root / "models.json"
+            payload.write_text(json.dumps({"data": [{"id": name, **live[name]}]}), encoding="utf-8")
+            routes = root / "endpoints.json"
+            prices_path = root / "prices.json"
+            prices_path.write_bytes(b"previous")
+            snapshot = root / "snapshot.json"
+            args = ["--write", "--prices-output", str(prices_path), "--input", str(payload),
+                    "--endpoint-input", str(routes)]
+            (root / "templates").mkdir()
+            (root / "templates/routerai_prices_policy.json").write_text(json.dumps(policy), encoding="utf-8")
+            repo = ({"models": {}}, {}, {"models": {}}, {"provider": {"routerai": {"models": {}}}})
+            paths = dict(ROOT=root, SNAPSHOT_PATH=snapshot, CONFIG_PATH=root / "config", TEMPLATE_PATH=root / "template")
+            errors = io.StringIO()
+            with mock.patch.multiple(catalog, **paths), mock.patch.object(catalog, "_load_repo", return_value=repo), \
+                    redirect_stderr(errors), redirect_stdout(io.StringIO()):
+                ep = endpoints[name]["data"]["endpoints"][0]
+                ep["pricing"]["seconds"] = "100"
+                routes.write_text(json.dumps(endpoints), encoding="utf-8")
+                self.assertEqual(catalog.main(args), 2)
+                self.assertFalse(snapshot.exists())
+                args.append("--keep-catalog-on-price-ceiling")
+                routes.write_text("{}", encoding="utf-8")
+                self.assertEqual(catalog.main(args), 2)
+                self.assertFalse(snapshot.exists())
+                routes.write_text(json.dumps(endpoints), encoding="utf-8")
+                self.assertEqual(catalog.main(args), 3)
+                self.assertIn("RouterAI prices blocked: price exceeds reviewed publication ceiling "
+                              "(synthetic/asr, test-provider, 'seconds')", errors.getvalue())
+                self.assertIn(name, json.loads(snapshot.read_bytes())["models"])
+                self.assertEqual(prices_path.read_bytes(), b"previous")
+                ep["pricing"]["seconds"] = "0.001"
+                routes.write_text(json.dumps(endpoints), encoding="utf-8")
+                self.assertEqual(catalog.main(args), 0)
+                prices.verify(json.loads(prices_path.read_bytes()), published=False)
 
     def test_normalizer_keeps_units_and_rejects_nonfinite_negative_float_bool(self):
         raw = {"data": [{"id": "synthetic/asr", "pricing": {"s": "0.00000000000000000001", "negative": "-1", "nan": "NaN", "inf": "Infinity", "bool": True, "float": 0.1}, "pricing_units": {"s": "second"}}]}

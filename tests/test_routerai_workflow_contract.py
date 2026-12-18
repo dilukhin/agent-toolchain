@@ -31,6 +31,18 @@ class RouterAiWorkflowContractTests(unittest.TestCase):
         self.assertIn('PRICES_OUTCOME: ${{ steps.prices.outcome }}', text)
         self.assertIn('phase="publish-prices"', text)
 
+    def test_price_ceiling_keeps_catalog_checks_but_forbids_price_publication(self) -> None:
+        text = CATALOG.read_text(encoding="utf-8")
+        refresh = text.split("        id: refresh\n")[1].split("        id: anomalies")[0]
+        self.assertIn("--keep-catalog-on-price-ceiling || rc=$?", refresh)
+        self.assertIn('0) echo "prices=ready"', refresh)
+        self.assertIn('3) echo "prices=over-ceiling"', refresh)
+        self.assertIn('*) exit "$rc"', refresh)
+        self.assertIn("id: prices\n        if: steps.refresh.outputs.prices == 'ready'", text)
+        self.assertIn("PRICE_BUILD: ${{ steps.refresh.outputs.prices }}", text)
+        self.assertIn('elif [[ "$PRICE_BUILD" == "over-ceiling" ]]; then\n            status="failed"', text)
+        self.assertIn('code="price-ceiling"', text)
+
     def test_full_success_requires_status_publication(self) -> None:
         text = CATALOG.read_text(encoding="utf-8")
         self.assertIn("name: Confirm complete RouterAI refresh", text)
