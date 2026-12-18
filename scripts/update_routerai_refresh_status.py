@@ -89,6 +89,7 @@ def _error_advice(code: str | None) -> str:
         ),
         "pull-request": "Проверьте открытый RouterAI PR и повторите штатное обновление.",
         "catalog-anomalies": "Сверьте число моделей и изменения цен с принятым каталогом в main.",
+        "price-ceiling": "Сверьте модель, провайдера и компонент цены из журнала с утверждённым пределом тарифа.",
         "price-publication": "Проверьте ownership, лимиты цен и SHA канала automation/routerai-prices; повторите полный refresh.",
         "full-validation": (
             "Исправьте причину ошибки полного Windows/Linux validate и повторите штатное обновление."

@@ -82,7 +82,14 @@ jobs:
         run: |
           set -euo pipefail
           cp templates/routerai_catalog.generated.json "$RUNNER_TEMP/routerai-before.json"
-          python3 ./scripts/update_routerai_catalog.py --write --prices-output "$RUNNER_TEMP/routerai-prices-candidate.json"
+          rc=0
+          python3 ./scripts/update_routerai_catalog.py --write --prices-output "$RUNNER_TEMP/routerai-prices-candidate.json" \
+            --keep-catalog-on-price-ceiling || rc=$?
+          case "$rc" in
+            0) echo "prices=ready" >> "$GITHUB_OUTPUT" ;;
+            3) echo "prices=over-ceiling" >> "$GITHUB_OUTPUT" ;;
+            *) exit "$rc" ;;
+          esac
           checked_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           changed="$(
             python3 - "$RUNNER_TEMP/routerai-before.json" templates/routerai_catalog.generated.json <<'PY'
@@ -257,6 +264,7 @@ jobs:
 
       - name: Publish checked consumer prices independently of the config PR
         id: prices
+        if: steps.refresh.outputs.prices == 'ready'
         shell: bash
         run: |
           set -euo pipefail
@@ -278,6 +286,7 @@ jobs:
           PR_OUTCOME: ${{ steps.pr.outcome }}
           VALIDATION_OUTCOME: ${{ steps.validation.outcome }}
           CANDIDATE_REQUIRED: ${{ steps.commit.outputs.candidate_required }}
+          PRICE_BUILD: ${{ steps.refresh.outputs.prices }}
           PRICES_OUTCOME: ${{ steps.prices.outcome }}
           SOURCE_CHECK_AT: ${{ steps.refresh.outputs.checked_at }}
           CATALOG_CHANGED: ${{ steps.refresh.outputs.catalog_changed }}
@@ -324,6 +333,11 @@ jobs:
             phase="full-validation"
             code="full-validation"
             summary="Точное состояние RouterAI не имеет подтверждённой успешной Windows/Linux проверки."
+          elif [[ "$PRICE_BUILD" == "over-ceiling" ]]; then
+            status="failed"
+            phase="publish-prices"
+            code="price-ceiling"
+            summary="Каталог моделей проверен. Цена превысила утверждённый предел. Тарифы не опубликованы."
           elif [[ "$PRICES_OUTCOME" != "success" ]]; then
             status="failed"
             phase="publish-prices"

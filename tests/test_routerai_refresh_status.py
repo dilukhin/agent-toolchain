@@ -62,6 +62,17 @@ class RouterAiRefreshStatusTests(unittest.TestCase):
         args.update(overrides)
         return status_mod.build_status(**args)
 
+    def test_price_ceiling_reports_a_checked_catalog_and_failed_tariff_update(self) -> None:
+        result = self._build(attempt_status="failed", phase="publish-prices", error_code="price-ceiling",
+                             error_summary="Тарифы не опубликованы.", catalog_changed=True,
+                             candidate_catalog_observed_at="2026-08-30T02:59:59Z", candidate_sha="a" * 40,
+                             candidate_pr=159, candidate_validation="success")
+        self.assertEqual(result["last_successful_check"]["at"], "2026-08-30T03:00:00Z")
+        self.assertEqual(result["candidate"]["validation"], "success")
+        self.assertEqual(result["last_attempt"]["status"], "failed")
+        self.assertEqual(result["last_attempt"]["error"]["code"], "price-ceiling")
+        self.assertIn("провайдера", result["last_attempt"]["error"]["advice"])
+
     def test_failure_preserves_previous_successful_check(self) -> None:
         result = self._build(
             attempt_status="failed",
