@@ -214,13 +214,15 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def atomic_write(path: Path, data: bytes) -> None:
+def atomic_write(path: Path, data: bytes, *, preserve_mode: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     # Never open an existing sibling (or follow a link) as temporary storage.
     tmp = path.with_name(".toolchain-" + secrets.token_hex(16) + ".tmp")
     stream = tmp.open("xb")
     try:
         with stream:
+            if preserve_mode and os.name != "nt" and path.exists():
+                os.fchmod(stream.fileno(), path.stat().st_mode & 0o777)
             stream.write(data)
         os.replace(tmp, path)
     except BaseException:
@@ -672,6 +674,13 @@ _AGENTS_BOOTSTRAP_SOURCE = "agent-toolchain:global-AGENTS-bootstrap:v1"
 _MANAGED_INSTRUCTIONS_COMPONENT = "OpenCode managed instructions"
 _MANAGED_INSTRUCTIONS_SOURCE = "agent-toolchain:templates/AGENTS.md"
 
+# Exact pre-installation snippet. Keep this version for upgrades if the default changes.
+_PROGRESS_V1 = """## Комментарии о ходе работы
+- Перед первым вызовом инструмента кратко напиши в чате, с чего начнёшь и зачем.
+- Перед каждым значимым действием или группой связанных действий напиши, что собираешься сделать и почему.
+- После важной проверки сообщи, что выяснилось и какой будет следующий шаг. Если план изменился или возникла ошибка, скажи об этом сразу.
+- Пиши эти сообщения по ходу работы, а не только в финальном ответе. Достаточно 1–2 предложений на шаг."""
+
 _PRE_SPLIT_AGENTS = b"""# Global OpenCode instructions
 
 - Never expose secrets, tokens, passwords, API keys, or credential files.
@@ -703,7 +712,9 @@ def _managed_instructions_path(destination: Path) -> Path:
     return destination.parent / "agent-toolchain" / "managed-instructions.md"
 
 
-def _managed_agents_block(managed_path: Path) -> bytes:
+def _managed_agents_block(managed_path: Path, *, progress: bool = True) -> bytes:
+    # This must be visible before the first tool call, including reads of managed_path.
+    progress_section = f"\n{_PROGRESS_V1}\n" if progress else ""
     block = (
         f"{_AGENT_TOOLCHAIN_AGENTS_BLOCK_START}\n"
         "## agent-toolchain bootstrap\n"
@@ -711,6 +722,7 @@ def _managed_agents_block(managed_path: Path) -> bytes:
         f"- Before using managed tools or changing machine state, read and follow `{managed_path}`.\n"
         "- If that file cannot be read, do not perform state-changing actions that depend on agent-toolchain policy; report the problem.\n"
         "- Do not edit this managed block. Put machine-specific or user-specific persistent instructions outside these markers.\n"
+        f"{progress_section}"
         f"{_AGENT_TOOLCHAIN_AGENTS_BLOCK_END}\n"
     )
     return block.encode("utf-8")
@@ -791,25 +803,72 @@ def _locate_block(text: str, start_marker: str, end_marker: str) -> tuple[int, i
 
 def _replace_block(text: str, start: int, end_pos: int, desired_block: bytes) -> bytes:
     desired_text = desired_block.decode("utf-8").rstrip("\n")
-    updated = text[:start] + desired_text + text[end_pos:]
-    if not updated.endswith("\n"):
-        updated += "\n"
-    return updated.encode("utf-8")
+    if "\r\n" in text[start:end_pos]:
+        desired_text = desired_text.replace("\n", "\r\n")
+    return (text[:start] + desired_text + text[end_pos:]).encode("utf-8")
 
 
-def _plan_agents_file(*, destination: Path, desired_block: bytes, previous: dict[str, Any] | None,
+def _manual_progress_end(text: str, end_pos: int) -> int:
+    """Only absorb the exact standalone section immediately after the bootstrap."""
+    for newline in ("\n", "\r\n"):
+        snippet = newline * 2 + _PROGRESS_V1.replace("\n", newline)
+        if text.startswith(snippet, end_pos):
+            end = end_pos + len(snippet)
+            if re.fullmatch(r"(?:\r?\n)*", text[end:]) or re.match(r"(?:\r?\n)+#{1,2} ", text[end:]):
+                return end
+    return end_pos
+
+
+def _has_progress_section(text: str) -> bool:
+    return bool(re.search(r"(?m)^\ufeff? {0,3}##[ \t]+Комментарии о ходе работы[ \t]*\r?$", text))
+
+
+def _plan_bootstrap_update(destination: Path, text: str, block: tuple[int, int, bytes],
+                           previous: dict[str, Any] | None, force: bool) -> _AgentsPlan:
+    start, end_pos, current_block = block
+    managed_path = _managed_instructions_path(destination)
+    bootstrap_only = _managed_agents_block(managed_path, progress=False)
+    with_progress = _managed_agents_block(managed_path)
+    # Validate the original managed range before considering any surrounding text.
+    if previous is None:
+        if _canonical_managed_block(current_block) not in (bootstrap_only, with_progress):
+            return _AgentsPlan(STATE_CONFLICT, "непринадлежащий manifest bootstrap-блок отличается от целевого; файл сохранён")
+    else:
+        previous_hash = previous.get("block_sha256")
+        if not isinstance(previous_hash, str):
+            return _AgentsPlan(STATE_CONFLICT, "manifest bootstrap-блока не содержит block_sha256; автоматическая mutation запрещена")
+        if _managed_block_hash(current_block) != previous_hash and not force:
+            return _AgentsPlan(STATE_CONFLICT, "managed bootstrap-блок изменён локально; пользовательский текст вне блока сохранён")
+
+    replacement_end = _manual_progress_end(text, end_pos)
+    outside = text[:start] + text[replacement_end:]
+    # A local rule wins, even when it was added after the initial installation.
+    desired = bootstrap_only if _has_progress_section(outside) else with_progress
+    entry = _bootstrap_manifest_entry(destination, desired)
+    if replacement_end == end_pos and _managed_blocks_equal(current_block, desired):
+        if previous == entry:
+            return _AgentsPlan(STATE_OK, "bootstrap-блок актуален; пользовательский текст вне блока не управляется и сохранён")
+        return _AgentsPlan(STATE_OUTDATED, "bootstrap-блок актуален; apply обновит только ownership metadata",
+                           manifest_entry=entry)
+    detail = "apply обновит управляемый bootstrap-блок после backup"
+    if replacement_end != end_pos:
+        detail = "apply устранит дублирование прежнего раздела комментариев после backup"
+    return _AgentsPlan(STATE_OUTDATED, detail, updated_data=_replace_block(text, start, replacement_end, desired),
+                       needs_backup=True, manifest_entry=entry)
+
+
+def _plan_agents_file(*, destination: Path, previous: dict[str, Any] | None,
                       force: bool, legacy_hashes: Iterable[str]) -> _AgentsPlan:
-    desired_entry = _bootstrap_manifest_entry(destination, desired_block)
-    fresh_document = _fresh_agents_document(desired_block)
-
+    managed_path = _managed_instructions_path(destination)
     if destination.is_symlink():
         return _AgentsPlan(STATE_CONFLICT, f"глобальный AGENTS.md является symlink; автоматическая migration запрещена: {destination}")
     if not destination.exists():
+        desired_block = _managed_agents_block(managed_path)
         return _AgentsPlan(
             STATE_MISSING,
             f"{destination}; `toolchainctl apply` создаст пользовательский AGENTS.md с маленьким managed bootstrap-блоком",
-            updated_data=fresh_document,
-            manifest_entry=desired_entry,
+            updated_data=_fresh_agents_document(desired_block),
+            manifest_entry=_bootstrap_manifest_entry(destination, desired_block),
         )
     if not destination.is_file():
         return _AgentsPlan(STATE_CONFLICT, f"путь global AGENTS.md существует, но это не обычный файл: {destination}")
@@ -829,6 +888,18 @@ def _plan_agents_file(*, destination: Path, desired_block: bytes, previous: dict
     if new_block is not None and old_block is not None:
         return _AgentsPlan(STATE_CONFLICT, "global AGENTS.md одновременно содержит legacy и current managed markers; файл сохранён")
 
+    if previous is not None and previous.get("path") != str(destination):
+        return _AgentsPlan(STATE_CONFLICT, "ownership manifest для global AGENTS.md указывает на другой путь; файл сохранён")
+    if previous is None or previous.get("mode") == _AGENTS_BOOTSTRAP_MODE:
+        if new_block is not None:
+            return _plan_bootstrap_update(destination, text, new_block, previous, force)
+        if previous is not None:
+            return _AgentsPlan(STATE_CONFLICT, "managed bootstrap-блок отсутствует или повреждён; пользовательский файл сохранён")
+
+    desired_block = _managed_agents_block(managed_path, progress=not _has_progress_section(text))
+    desired_entry = _bootstrap_manifest_entry(destination, desired_block)
+    fresh_document = _fresh_agents_document(desired_block)
+
     if previous is None:
         current_hash = sha256_bytes(current)
         known_hashes = set(_known_legacy_agents_payloads()) | set(legacy_hashes)
@@ -838,15 +909,6 @@ def _plan_agents_file(*, destination: Path, desired_block: bytes, previous: dict
                 "распознан legacy whole-file AGENTS.md; `toolchainctl apply` мигрирует его в bootstrap + отдельный managed-файл с backup",
                 updated_data=fresh_document,
                 needs_backup=True,
-                manifest_entry=desired_entry,
-            )
-        if new_block is not None:
-            _start, _end_pos, current_block = new_block
-            if not _managed_blocks_equal(current_block, desired_block):
-                return _AgentsPlan(STATE_CONFLICT, "непринадлежащий manifest bootstrap-блок отличается от целевого; файл сохранён")
-            return _AgentsPlan(
-                STATE_OUTDATED,
-                "bootstrap-блок уже совпадает с целевым, но ownership ещё не принят; обычный apply примет block ownership",
                 manifest_entry=desired_entry,
             )
         if old_block is not None:
@@ -869,45 +931,7 @@ def _plan_agents_file(*, destination: Path, desired_block: bytes, previous: dict
             manifest_entry=desired_entry,
         )
 
-    if previous.get("path") != str(destination):
-        return _AgentsPlan(STATE_CONFLICT, "ownership manifest для global AGENTS.md указывает на другой путь; файл сохранён")
-
-    mode = previous.get("mode")
-    if mode == _AGENTS_BOOTSTRAP_MODE:
-        if new_block is None:
-            return _AgentsPlan(STATE_CONFLICT, "managed bootstrap-блок отсутствует или повреждён; пользовательский файл сохранён")
-        start, end_pos, current_block = new_block
-        previous_block_hash = previous.get("block_sha256")
-        if not isinstance(previous_block_hash, str):
-            return _AgentsPlan(STATE_CONFLICT, "manifest bootstrap-блока не содержит block_sha256; автоматическая mutation запрещена")
-        current_block_hash = _managed_block_hash(current_block)
-        if current_block_hash != previous_block_hash:
-            if not force:
-                return _AgentsPlan(STATE_CONFLICT, "managed bootstrap-блок изменён локально; пользовательский текст вне блока сохранён")
-            return _AgentsPlan(
-                STATE_OUTDATED,
-                "managed bootstrap-блок изменён локально; явный --force заменит только блок после backup, surrounding user text сохранится",
-                updated_data=_replace_block(text, start, end_pos, desired_block),
-                needs_backup=True,
-                manifest_entry=desired_entry,
-            )
-        if _managed_blocks_equal(current_block, desired_block):
-            if previous != desired_entry:
-                return _AgentsPlan(
-                    STATE_OUTDATED,
-                    "bootstrap-блок актуален, но ownership metadata устарела; обычный apply обновит только metadata",
-                    manifest_entry=desired_entry,
-                )
-            return _AgentsPlan(STATE_OK, "bootstrap-блок актуален; пользовательский текст вне блока не управляется и сохранён")
-        return _AgentsPlan(
-            STATE_OUTDATED,
-            "managed bootstrap-блок устарел; обычный apply обновит только блок и сохранит пользовательский текст вне него",
-            updated_data=_replace_block(text, start, end_pos, desired_block),
-            needs_backup=True,
-            manifest_entry=desired_entry,
-        )
-
-    if mode == "block":
+    if previous.get("mode") == "block":
         if old_block is None:
             return _AgentsPlan(STATE_CONFLICT, "legacy managed block отсутствует или повреждён; surrounding user text сохранён")
         start, end_pos, current_block = old_block
@@ -974,10 +998,8 @@ def reconcile_agents_file(*, destination: Path, template_data: bytes, source_lab
     managed = manifest["managed_files"]
     previous = managed.get("global AGENTS.md")
     managed_path = _managed_instructions_path(destination)
-    desired_block = _managed_agents_block(managed_path)
     plan = _plan_agents_file(
         destination=destination,
-        desired_block=desired_block,
         previous=previous,
         force=force,
         legacy_hashes=legacy_hashes,
@@ -1034,9 +1056,9 @@ def reconcile_agents_file(*, destination: Path, template_data: bytes, source_lab
         backup = None
         if destination.exists() and plan.needs_backup:
             backup = backup_file(destination, state_dir, "global AGENTS.md")
-        atomic_write(destination, plan.updated_data)
+        atomic_write(destination, plan.updated_data, preserve_mode=True)
         changed = True
-        detail = "global AGENTS.md переведён на bootstrap-block ownership; пользовательский текст вне managed payload сохранён"
+        detail = "управляемый блок global AGENTS.md обновлён; локальные правила сохранены"
         if backup is not None:
             detail += f"; backup: {backup}"
         reporter.add("global AGENTS.md", STATE_CONFIGURED, detail)

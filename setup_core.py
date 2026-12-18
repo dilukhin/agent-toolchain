@@ -20,6 +20,8 @@ from setup_lib import (
     STATE_OK,
     STATE_OUTDATED,
     STATE_SKIPPED,
+    atomic_write,
+    backup_file,
     inspect_repo,
     parse_jsonc_object,
     reconcile_agents_file,
@@ -30,6 +32,7 @@ from setup_lib import (
     routerai_provider,
     run,
     sha256_bytes,
+    unique_json_object,
     validate_skill,
 )
 from setup_manifest import MANIFEST_SCHEMA, load_manifest, save_manifest
@@ -225,6 +228,53 @@ def _config_snapshot(path: Path) -> bytes | None:
     return path.read_bytes() if path.exists() else None
 
 
+_CLI_PROGRESS = {"session": ("thinking",), "mini": ("thinking", "tools")}
+_CLI_COMPONENT = "OpenCode cli.json"
+
+
+def _cli_progress_target(current: bytes | None) -> bytes:
+    """Manage just the three visibility switches, never the entire CLI config."""
+    data = ({"$schema": "https://opencode.ai/v2/cli.json"} if current is None else
+            json.loads(current.decode("utf-8-sig"), object_pairs_hook=unique_json_object))
+    if not isinstance(data, dict):
+        raise ValueError("expected an object")
+    changed = False
+    for section, keys in _CLI_PROGRESS.items():
+        settings = data.setdefault(section, {})
+        if not isinstance(settings, dict):
+            raise ValueError("expected a settings object")
+        for key in keys:
+            if key in settings and settings[key] not in ("show", "hide"):
+                raise ValueError("unknown visibility setting")
+            if settings.get(key) != "show":
+                settings[key] = "show"
+                changed = True
+    # Keep already configured files byte-for-byte, including user formatting.
+    rendered = (json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
+    return current if current is not None and not changed else rendered
+
+
+def _reconcile_cli_progress(path: Path, current: bytes | None, target: bytes, *,
+                            state_dir: Path, reporter: Reporter, check: bool) -> None:
+    detail = "session.thinking, mini.thinking, mini.tools → show"
+    if current == target:
+        reporter.add(_CLI_COMPONENT, STATE_OK, detail)
+    elif check:
+        reporter.add(_CLI_COMPONENT, STATE_MISSING if current is None else STATE_OUTDATED, detail)
+    else:
+        try:
+            if _config_snapshot(path) != current:
+                reporter.add(_CLI_COMPONENT, STATE_CONFLICT, "cli.json изменился во время установки; повторите check")
+                return
+            if current is not None:
+                detail += f"; backup: {backup_file(path, state_dir, _CLI_COMPONENT)}"
+            atomic_write(path, target, preserve_mode=True)
+        except OSError:
+            reporter.add(_CLI_COMPONENT, STATE_FAILED, f"не удалось сохранить настройки: {path}")
+            return
+        reporter.add(_CLI_COMPONENT, STATE_CONFIGURED, detail)
+
+
 def main(argv: list[str] | None = None, *, managed_config=None) -> int:
     args = build_parser().parse_args(argv)
     repo_root = Path(args.repo_root).resolve()
@@ -299,6 +349,19 @@ def main(argv: list[str] | None = None, *, managed_config=None) -> int:
                          "установка пакетов и настройка ролей остановлены до устранения конфликта OpenCode")
         reporter.render()
         return 2
+
+    cli_path = config_dir / "cli.json"
+    try:
+        initial_cli = _config_snapshot(cli_path)
+        target_cli = _cli_progress_target(initial_cli)
+    except (OSError, ValueError, RecursionError):
+        reporter.add(_CLI_COMPONENT, STATE_CONFLICT,
+                     f"проверьте обычный JSON-файл без повторяющихся ключей и настройки session/mini: {cli_path}")
+        if not args.check:
+            return stop_before_npm()
+    else:
+        if args.check:
+            _reconcile_cli_progress(cli_path, initial_cli, target_cli, state_dir=state_dir, reporter=reporter, check=True)
 
     try:
         initial_config = _config_snapshot(config_path)
@@ -456,6 +519,7 @@ def main(argv: list[str] | None = None, *, managed_config=None) -> int:
         def unchanged() -> bool:
             try:
                 return (_config_snapshot(config_path) == initial_config and
+                        _config_snapshot(cli_path) == initial_cli and
                         api_key_file.is_file() == key_present and
                         load_manifest(manifest_path) == (initial_manifest, None, manifest_migration_pending))
             except OSError:
@@ -482,6 +546,9 @@ def main(argv: list[str] | None = None, *, managed_config=None) -> int:
         if not args.check and reporter.has_conflict:
             reporter.render()
             return 2
+
+    if not args.check:
+        _reconcile_cli_progress(cli_path, initial_cli, target_cli, state_dir=state_dir, reporter=reporter, check=False)
 
     role_models = desired_role_models(config)
     manifest_changed |= reconcile_adopted_agent_models(
