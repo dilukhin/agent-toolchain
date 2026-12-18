@@ -809,14 +809,16 @@ def _replace_block(text: str, start: int, end_pos: int, desired_block: bytes) ->
 
 
 def _manual_progress_end(text: str, end_pos: int) -> int:
-    """Only absorb the exact standalone section immediately after the bootstrap."""
-    for newline in ("\n", "\r\n"):
-        snippet = newline * 2 + _PROGRESS_V1.replace("\n", newline)
-        if text.startswith(snippet, end_pos):
-            end = end_pos + len(snippet)
-            if re.fullmatch(r"(?:\r?\n)*", text[end:]) or re.match(r"(?:\r?\n)+#{1,2} ", text[end:]):
-                return end
-    return end_pos
+    """Absorb consecutive exact sections, stopping before any local edits."""
+    snippets = tuple(nl * 2 + _PROGRESS_V1.replace("\n", nl) for nl in ("\n", "\r\n"))
+    boundary = re.compile(r"(?:\r?\n)*\Z|(?:\r?\n)+#{1,2} ")
+    while True:
+        for snippet in snippets:
+            if text.startswith(snippet, end_pos) and boundary.match(text, end_pos + len(snippet)):
+                end_pos += len(snippet)
+                break
+        else:
+            return end_pos
 
 
 def _has_progress_section(text: str) -> bool:
