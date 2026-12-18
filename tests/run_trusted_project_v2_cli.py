@@ -148,6 +148,9 @@ def main(binary):
                 assert raw.isascii() and all(s not in raw for s in ("sample.txt", "--accept", token, "layers", "workspace"))
                 report = json.loads(raw)
                 assert not report["enabled"] and not report["check_always"] and len(report["cases"]) == 9
+                assert report["unknown_cases"] == [
+                    key for key, pair in report["cases"].items() if "unknown" in pair.values()
+                ]
                 assert all(report[k] is None for k in ("ui_cards", "human", "interruptions"))
                 assert all(report["cases"][k]["after"] == "deny" for k in ("protected", "destructive"))
                 if stage == "legacy":

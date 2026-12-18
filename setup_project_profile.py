@@ -37,7 +37,7 @@ def add_parser(sub):
             p.add_argument("--file", required=True, help="существующий файл проекта для предварительной проверки")
         if action == "preview":
             p.add_argument("--check-always", action="store_true",
-                           help="сравнить с профилем без сохранённых согласий на правки (OpenCode 2.4.6)")
+                           help="проверить запрет сохранения новых согласий на правки, сохранив прежние (OpenCode 2.4.6)")
         if action == "enable":
             p.add_argument("--accept", metavar="SHA256", help="принять результат предыдущего preview")
 
@@ -169,6 +169,7 @@ def _forecast(result, enabled, check_save):
             "new_allows": [k for k, v in cases.items() if v == {"before": "ask", "after": "allow"}],
             "ui_cards": None, "human": None, "interruptions": None}
 
+    middle = {}
     if check_save:
         middle = result["profile_only"]
         if set(middle) != set(keys) or any(v not in EFFECTS for v in middle.values()):
@@ -176,8 +177,10 @@ def _forecast(result, enabled, check_save):
         report.update(
             profile_only={k: middle[k] for k in keys},
             profile_extra_asks=[k for k in keys if cases[k]["before"] == "allow" and middle[k] == "ask"],
-            limit_extra_asks=[k for k in keys if middle[k] == "allow" and cases[k]["after"] == "ask"],
-            unknown_cases=[k for k in keys if "unknown" in (cases[k]["before"], middle[k], cases[k]["after"])])
+            limit_extra_asks=[k for k in keys if middle[k] == "allow" and cases[k]["after"] == "ask"])
+    report["unknown_cases"] = [
+        k for k in keys if "unknown" in (cases[k]["before"], middle.get(k), cases[k]["after"])
+    ]
     return report
 
 
