@@ -17,11 +17,14 @@ from setup_lib import (
     STATE_CONFIGURED,
     STATE_CONFLICT,
     STATE_FAILED,
+    STATE_INFO,
     STATE_MISSING,
     STATE_OK,
     STATE_OUTDATED,
     STATE_SKIPPED,
     atomic_write,
+    data_root,
+    public_bin_dir,
     run,
 )
 from setup_tools import ToolSpec
@@ -29,31 +32,6 @@ from core_identity import BUNDLED_IDENTITY, read_identity
 
 _RUNTIME_MARKER = ".agent-toolchain-managed-tool.json"
 _ENTRYPOINT_MARKER = "agent-toolchain:managed-entrypoint:v1"
-
-
-def data_root() -> Path:
-    override = os.environ.get("AGENT_TOOLCHAIN_DATA_DIR")
-    if override:
-        return Path(override).expanduser().resolve()
-    if os.name == "nt":
-        base = os.environ.get("LOCALAPPDATA")
-        if base:
-            return (Path(base) / "agent-toolchain").resolve()
-    base = os.environ.get("XDG_DATA_HOME")
-    if base:
-        return (Path(base) / "agent-toolchain").expanduser().resolve()
-    return (Path.home() / ".local" / "share" / "agent-toolchain").resolve()
-
-
-def public_bin_dir() -> Path:
-    override = os.environ.get("AGENT_TOOLCHAIN_BIN_DIR")
-    if override:
-        return Path(override).expanduser().resolve()
-    if os.name == "nt":
-        base = os.environ.get("LOCALAPPDATA")
-        if base:
-            return (Path(base) / "agent-toolchain" / "bin").resolve()
-    return (Path.home() / ".local" / "bin").resolve()
 
 
 def platform_name() -> str:
@@ -121,17 +99,18 @@ def _builtin_payload(spec: ToolSpec) -> dict[str, bytes]:
     source = source_dir / f"{spec.module}.py"
     payload = {f"{spec.module}.py": _canonical_text_payload(source)}
     if spec.name == "proxy-tools":
-        for dependency in ("setup_inventory.py", "setup_external_updates.py", "setup_lib.py", "core_identity.py"):
+        for dependency in ("setup_inventory.py", "setup_external_updates.py", "setup_lib.py", "core_identity.py", "opencode_legacy.py", "opencode_winlock.py",
+                           "project_profile_launch.py", "toolchain_state.py", "setup_workspace_trust.py",
+                           "workspace_trust_contract.py", "setup_manifest.py"):
             payload[dependency] = _canonical_text_payload(source_dir / dependency)
         payload[BUNDLED_IDENTITY] = (json.dumps(read_identity(source_dir), sort_keys=True) + "\n").encode("utf-8")
     for command in spec.entrypoints:
-        script = (
-            "#!/usr/bin/env python3\n"
-            "import sys as _sys\n"
-            "_sys.dont_write_bytecode = True\n"
-            f"from {spec.module} import main\n"
-            f"raise SystemExit(main([\"{command.removesuffix('-proxied')}\", *_sys.argv[1:]]))\n"
+        dispatch = (
+            'from proxy_tools import launch\nraise SystemExit(launch("opencode", _sys.argv[1:], guarded=True))\n'
+            if spec.name == "proxy-tools" and command == "opencode" else
+            f'from {spec.module} import main\nraise SystemExit(main(["{command.removesuffix("-proxied")}", *_sys.argv[1:]]))\n'
         )
+        script = "#!/usr/bin/env python3\nimport sys as _sys\n_sys.dont_write_bytecode = True\n" + dispatch
         payload[f"{command}.py"] = script.encode("utf-8")
     return payload
 
@@ -163,7 +142,7 @@ def _builtin_release_payload_matches(release: Path, spec: ToolSpec) -> bool:
             target = release / relative
             if target.read_bytes() != content:
                 return False
-            if os.name != "nt" and relative.endswith("-proxied.py"):
+            if os.name != "nt" and relative in {f"{cmd}.py" for cmd in spec.entrypoints}:
                 if target.stat().st_mode & required_exec != required_exec:
                     return False
     except OSError:
@@ -615,6 +594,98 @@ def _report_resolution(spec: ToolSpec, command: str, target: Path, reporter: Rep
         )
 
 
+def _check_opencode_guard(spec: ToolSpec, target: Path, reporter: Reporter, check: bool, manifest: dict) -> bool:
+    from opencode_legacy import reconcile_installation
+    from setup_inventory import OpenCodeNotInstalled, raw_opencode_target
+    from opencode_winlock import explain_guard_file_error
+
+    public = _public_entrypoint(spec, "opencode")
+    # Report the inherited command resolution. A change to the registry,
+    # .bashrc, or this process's PATH cannot change the invoking shell.
+    resolved = shutil.which("opencode")
+    vendor = public
+    try:
+        candidate, argv = raw_opencode_target()
+        vendor = Path(argv[-1])
+        if reconcile_installation(vendor, check=check):
+            reporter.add("защита opencode", STATE_CONFIGURED, f"защищён прежний путь запуска: {vendor}")
+    except OpenCodeNotInstalled as exc:
+        from setup_opencode_npm_fresh import locate, reconcile_recorded
+        npm = shutil.which("npm")
+        if npm:
+            try:
+                layout = locate(npm, runner=run)
+            except (OSError, ValueError):
+                layout = None  # The core phase handles eligibility for a fresh install.
+            if layout and os.path.lexists(layout.receipt) and not os.path.lexists(layout.intent):
+                try:
+                    version, changed = reconcile_recorded(layout, check=check)
+                except (OSError, ValueError) as error:
+                    reporter.add("защита opencode", STATE_CONFLICT, str(error))
+                    return False
+                reporter.add("защита opencode", STATE_CONFIGURED if changed else STATE_OK,
+                             f"проверен guard @opencode/cli@{version}: {layout.vendor}")
+                reporter.add("OpenCode PATH", STATE_INFO, f"каталог {layout.command.parent} отсутствует в PATH этой оболочки")
+                return True
+        reporter.add("защита opencode", STATE_MISSING, str(exc))
+        return False
+    except OSError as exc:
+        # On a failed rename Windows supplies the (nonexistent) destination as
+        # filename2. Restart Manager must inspect the existing original image.
+        reporter.add("защита opencode", STATE_CONFLICT, explain_guard_file_error(vendor, exc))
+        return False
+    except ValueError as exc:
+        reporter.add("защита opencode", STATE_CONFLICT, f"защита не готова: {exc}; opencode -> {resolved}; ожидается {public}")
+        return False
+    if not resolved or Path(resolved).resolve() not in {public.resolve(), target.resolve(), candidate}:
+        reporter.add("защита opencode", STATE_CONFLICT,
+                     f"защита не активна: opencode -> {resolved}; ожидается {public}. "
+                     f"До проверки в новом терминале запускайте обёртку по полному пути: {public}.")
+        return False
+    reporter.add("защита opencode", STATE_OK, f"{resolved} через прокси; защищён прежний путь: {vendor}")
+    return True
+
+
+def _npm_owns_public_slot(public: Path) -> bool | str:
+    """Keep a verified npm shim, or reserve npm's empty slot on fresh install.
+
+    An uncertain npm prefix is a conflict, not permission to publish into its slot.
+    """
+    from setup_inventory import OpenCodeNotInstalled, raw_opencode_target
+    try:
+        candidate, argv = raw_opencode_target()
+        return (os.path.lexists(public) and public.resolve() == candidate and
+                any(p.parts[-3:] == ("node_modules", "@opencode", "cli") for p in Path(argv[-1]).parents))
+    except OpenCodeNotInstalled:
+        npm = shutil.which("npm")
+        if npm:
+            try:
+                cp = run([npm, "prefix", "-g"], timeout=15)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                return f"cannot verify npm global prefix for {public}: {exc}"
+            if cp.returncode != 0:
+                return f"cannot verify npm global prefix for {public}: npm prefix -g exited {cp.returncode}: {(cp.stderr or cp.stdout).strip()[-240:]}"
+            raw_prefix = cp.stdout.strip()
+            if not raw_prefix or len(raw_prefix.splitlines()) != 1 or "\x00" in raw_prefix or not Path(raw_prefix).is_absolute():
+                return f"cannot verify npm global prefix for {public}: npm prefix -g returned an invalid absolute path"
+            try:
+                prefix = Path(raw_prefix)
+                if (prefix if os.name == "nt" else prefix / "bin").resolve() != public.parent.resolve():
+                    return False
+                if os.path.lexists(public):
+                    from setup_opencode_npm_fresh import Layout
+                    layout = Layout(prefix)
+                    layout.validate()
+                    if not any(os.path.lexists(p) for p in (layout.receipt, layout.intent)):
+                        return f"не подтверждено владение npm shim вне PATH: {public}"
+                return True
+            except (OSError, ValueError) as exc:
+                return f"cannot verify npm global prefix for {public}: {exc}"
+    except (ValueError, OSError):
+        pass
+    return False
+
+
 def _manifest_record(spec: ToolSpec, release: Path) -> dict[str, object]:
     venv = release / "venv"
     entries: dict[str, dict[str, str]] = {}
@@ -710,13 +781,38 @@ def reconcile_builtin_tool(spec: ToolSpec, reporter: Reporter, *, check: bool, m
             reporter.add(f"{spec.name} health", STATE_CONFLICT, f"health command failed: {cp.stderr.strip()[-240:]}")
             return False
     reporter.add(f"{spec.name} health", STATE_OK, "builtin runtime checks passed")
+    desired = _manifest_record(spec, release)
     for command in spec.entrypoints:
         target = release / f"{command}.py"
-        ok, changed = _reconcile_entrypoint(spec, command, target, manifest.get("managed_tools", {}).get(spec.name), reporter, check)
+        if command == "opencode":
+            npm_slot = _npm_owns_public_slot(_public_entrypoint(spec, command))
+            if isinstance(npm_slot, str):
+                reporter.add("защита opencode", STATE_CONFLICT, npm_slot)
+                del desired["entrypoints"][command]
+                continue
+            if npm_slot:
+                del desired["entrypoints"][command]
+                _check_opencode_guard(spec, target, reporter, check, manifest)
+                continue
+        # A newly published public shim must not shadow an unsupported installation.
+        guarded_first = (command == "opencode" and not os.path.lexists(_public_entrypoint(spec, command))
+                         and bool(shutil.which(command)))
+        if guarded_first and not _check_opencode_guard(spec, target, reporter, check, manifest):
+            del desired["entrypoints"][command]
+            continue
+        ok, _ = _reconcile_entrypoint(spec, command, target, manifest.get("managed_tools", {}).get(spec.name), reporter, check)
         if not ok:
-            return False
-        _report_resolution(spec, command, target, reporter)
-    desired = _manifest_record(spec, release)
+            if command != "opencode":
+                return False
+            reporter.add("защита opencode", STATE_CONFLICT if not check else STATE_OUTDATED,
+                         f"защита не активна; проверьте {_public_entrypoint(spec, command)}")
+            del desired["entrypoints"][command]
+            continue
+        if command == "opencode":
+            if not guarded_first:
+                _check_opencode_guard(spec, target, reporter, check, manifest)
+        else:
+            _report_resolution(spec, command, target, reporter)
     previous = manifest.setdefault("managed_tools", {}).get(spec.name)
     if previous != desired:
         if check:

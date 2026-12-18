@@ -52,30 +52,17 @@ class RouterAiCatalogTests(unittest.TestCase):
         template = json.loads((root / "templates" / "opencode.jsonc").read_text(encoding="utf-8"))
 
         defaults = config["config_defaults"]
-        self.assertEqual(defaults["model"], "openai/gpt-6-sol")
-        self.assertEqual(defaults["small_model"], "openai/gpt-6-luna")
-        self.assertEqual(template["model"], defaults["model"])
-        self.assertEqual(template["small_model"], defaults["small_model"])
-
-        template_agents = {
-            name: spec["model"]
-            for name, spec in template["agent"].items()
-        }
-        self.assertEqual(template_agents, defaults["agent_models"])
-        self.assertEqual(
-            defaults["agent_models"],
-            {
-                "general": "openai/gpt-6-sol",
-                "build": "openai/gpt-6-sol",
-                "plan": "openai/gpt-6-sol",
-                "explore": "openai/gpt-6-luna",
-                "luna": "openai/gpt-6-luna",
-                "luna-safe-worker": "openai/gpt-6-luna",
-                "sol-specialist": "openai/gpt-6-sol",
-                "astra-reviewer": "openai/gpt-6-astra",
-            },
-        )
-        routes = [defaults["model"], defaults["small_model"], *defaults["agent_models"].values()]
+        import setup_core
+        from setup_agent_roles import MANAGED_ROLE_TEMPLATES
+        rendered = json.loads(setup_core.render_config(root / "templates" / "opencode.jsonc", None))
+        self.assertEqual(rendered["model"], defaults["model"])
+        self.assertEqual(rendered["small_model"], defaults["small_model"])
+        self.assertEqual({name: spec["model"] for name, spec in rendered["agent"].items()},
+                         defaults["agent_models"])
+        self.assertEqual(set(defaults["markdown_models"]), set(MANAGED_ROLE_TEMPLATES))
+        self.assertEqual(set(template["agent"]), set(defaults["agent_models"]))
+        routes = [defaults["model"], defaults["small_model"], *defaults["agent_models"].values(),
+                  *defaults["markdown_models"].values()]
         self.assertTrue(all(isinstance(route, str) and not route.startswith("routerai/") for route in routes))
 
     def test_normalize_and_generate_price_label(self) -> None:
@@ -123,6 +110,37 @@ class RouterAiCatalogTests(unittest.TestCase):
         self.assertIn(catalog.STATUS_DOC, snapshot["_managed_notice"])
         self.assertIn(catalog.OFFLINE_SYNC_COMMAND, generated_config["_managed_notice"]["models"])
         self.assertIn(catalog.MANUAL_REFRESH_COMMAND, generated_config["_managed_notice"]["models"])
+
+    def test_cache_lifecycle_and_unchanged_observation(self) -> None:
+        payload = self._payload()
+        pricing = payload["data"][0]["pricing"]
+        snapshot, config, template = {}, {"models": {}}, self._template()
+        for i, (raw, expected) in enumerate([(None, None), ("0.000005", 5), ("0.000009", 9),
+                                               (None, None), (None, None)]):
+            if raw is None:
+                pricing.pop("input_cache_read", None)
+            else:
+                pricing["input_cache_read"] = raw
+            previous = snapshot, config, template
+            snapshot, config, template, _ = catalog.build_outputs(
+                payload, self._policy(), *previous, observed_at=f"2026-10-0{i+1}T00:00:00Z")
+            spec = config["models"]["qwen/qwen3.6-plus"]
+            self.assertEqual(spec.get("cache_read_rub_per_1m"), expected)
+            if expected is None:
+                self.assertNotIn("cache_read_rub_per_1m", spec)
+            if i == 4:
+                self.assertEqual((snapshot, config, template), previous)
+
+    def test_invalid_fetch_never_writes_generated_data(self) -> None:
+        with mock.patch.object(catalog, "MAX_RESPONSE_BYTES", 64), \
+                mock.patch.object(catalog.urllib.request, "urlopen") as request, \
+                mock.patch.object(Path, "write_text") as write, mock.patch.object(catalog, "_emit"):
+            for raw in (b"x" * 65, b"\xff", b"{", b"[]", b"{}", b'{"data":[]}', b'{"data":[{}]}'):
+                request.return_value.__enter__.return_value.read.return_value = raw
+                self.assertEqual(catalog.main(["--write"]), 2)
+            request.side_effect = TimeoutError()
+            self.assertEqual(catalog.main(["--write"]), 2)
+            write.assert_not_called()
 
     def test_missing_policy_model_keeps_model_but_drops_stale_price(self) -> None:
         payload = {"data": [{"id": "other/model", "pricing": {"prompt": "0.1", "completion": "0.2"}}]}

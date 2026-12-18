@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import shutil
@@ -18,6 +19,9 @@ from setup_lib import (
     STATE_MISSING,
     STATE_OK,
     STATE_OUTDATED,
+    STATE_SKIPPED,
+    atomic_write,
+    backup_file,
     inspect_repo,
     parse_jsonc_object,
     reconcile_agents_file,
@@ -28,6 +32,7 @@ from setup_lib import (
     routerai_provider,
     run,
     sha256_bytes,
+    unique_json_object,
     validate_skill,
 )
 from setup_manifest import MANIFEST_SCHEMA, load_manifest, save_manifest
@@ -48,15 +53,24 @@ _ROUTERAI_LEGACY_PLACEHOLDER = b"your-routerai-api-key-here\n"
 _MANAGED_CREDENTIAL_MODES = frozenset({"managed-path", "legacy-managed-path"})
 
 
-def render_config(template_path: Path, api_key_file: Path | None) -> bytes:
+def render_config(template_path: Path, api_key_file: Path | None, *, defaults=None) -> bytes:
     template = template_path.read_text(encoding="utf-8")
+    if defaults is None:
+        defaults = json.loads((template_path.parent.parent / "config_data.json").read_text(
+            encoding="utf-8"))["config_defaults"]
+    data = json.loads(template)
+    for field in ("model", "small_model"):
+        data[field] = defaults[field]
+    for name, spec in data["agent"].items():
+        spec["model"] = defaults["agent_models"][name]
+    options = data["provider"]["routerai"]["options"]
+    if options.get("apiKey") != "{file:__ROUTERAI_API_KEY_FILE__}":
+        raise ValueError("RouterAI credential field is missing or ambiguous in the config template")
     if api_key_file is None:
-        missing_key_field = ',\n        "apiKey": "{file:__ROUTERAI_API_KEY_FILE__}"'
-        if template.count(missing_key_field) != 1:
-            raise ValueError("RouterAI credential field is missing or ambiguous in the config template")
-        return template.replace(missing_key_field, "").encode("utf-8")
-    escaped = str(api_key_file).replace("\\", "\\\\")
-    return template.replace("__ROUTERAI_API_KEY_FILE__", escaped).encode("utf-8")
+        del options["apiKey"]
+    else:
+        options["apiKey"] = "{file:" + str(api_key_file) + "}"
+    return (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -208,7 +222,60 @@ def reconcile_agent_safe_repo(*, component: str, path: Path, url: str, branch: s
     return True, STATE_OK
 
 
-def main(argv: list[str] | None = None) -> int:
+def _config_snapshot(path: Path) -> bytes | None:
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise OSError("not a regular file")
+    return path.read_bytes() if path.exists() else None
+
+
+_CLI_PROGRESS = {"session": ("thinking",), "mini": ("thinking", "tools")}
+_CLI_COMPONENT = "OpenCode cli.json"
+
+
+def _cli_progress_target(current: bytes | None) -> bytes:
+    """Manage just the three visibility switches, never the entire CLI config."""
+    data = ({"$schema": "https://opencode.ai/v2/cli.json"} if current is None else
+            json.loads(current.decode("utf-8-sig"), object_pairs_hook=unique_json_object))
+    if not isinstance(data, dict):
+        raise ValueError("expected an object")
+    changed = False
+    for section, keys in _CLI_PROGRESS.items():
+        settings = data.setdefault(section, {})
+        if not isinstance(settings, dict):
+            raise ValueError("expected a settings object")
+        for key in keys:
+            if key in settings and settings[key] not in ("show", "hide"):
+                raise ValueError("unknown visibility setting")
+            if settings.get(key) != "show":
+                settings[key] = "show"
+                changed = True
+    # Keep already configured files byte-for-byte, including user formatting.
+    rendered = (json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
+    return current if current is not None and not changed else rendered
+
+
+def _reconcile_cli_progress(path: Path, current: bytes | None, target: bytes, *,
+                            state_dir: Path, reporter: Reporter, check: bool) -> None:
+    detail = "session.thinking, mini.thinking, mini.tools → show"
+    if current == target:
+        reporter.add(_CLI_COMPONENT, STATE_OK, detail)
+    elif check:
+        reporter.add(_CLI_COMPONENT, STATE_MISSING if current is None else STATE_OUTDATED, detail)
+    else:
+        try:
+            if _config_snapshot(path) != current:
+                reporter.add(_CLI_COMPONENT, STATE_CONFLICT, "cli.json изменился во время установки; повторите check")
+                return
+            if current is not None:
+                detail += f"; backup: {backup_file(path, state_dir, _CLI_COMPONENT)}"
+            atomic_write(path, target, preserve_mode=True)
+        except OSError:
+            reporter.add(_CLI_COMPONENT, STATE_FAILED, f"не удалось сохранить настройки: {path}")
+            return
+        reporter.add(_CLI_COMPONENT, STATE_CONFIGURED, detail)
+
+
+def main(argv: list[str] | None = None, *, managed_config=None) -> int:
     args = build_parser().parse_args(argv)
     repo_root = Path(args.repo_root).resolve()
     config_dir = Path(args.config_dir).expanduser().resolve()
@@ -220,12 +287,15 @@ def main(argv: list[str] | None = None) -> int:
     projects_dir = Path(args.projects_dir).expanduser().resolve()
     manifest_path = state_dir / "manifest.json"
 
-    config = json.loads((repo_root / "config_data.json").read_text(encoding="utf-8"))
+    config = managed_config
+    if config is None:
+        config = json.loads((repo_root / "config_data.json").read_text(encoding="utf-8"))
     env_cfg = config["managed_environment"]
-    ssh_spec = env_cfg["dependencies"]["ssh_relay"]
-    safe_spec = env_cfg["dependencies"]["agent_safe"]
-    ssh_url = args.ssh_relay_url or os.environ.get("OPENCODE_SETUP_SSH_RELAY_URL") or ssh_spec["repo"]
-    safe_url = args.agent_safe_url or os.environ.get("OPENCODE_SETUP_AGENT_SAFE_URL") or safe_spec["repo"]
+    if managed_config is None:
+        ssh_spec = env_cfg["dependencies"]["ssh_relay"]
+        safe_spec = env_cfg["dependencies"]["agent_safe"]
+        ssh_url = args.ssh_relay_url or os.environ.get("OPENCODE_SETUP_SSH_RELAY_URL") or ssh_spec["repo"]
+        safe_url = args.agent_safe_url or os.environ.get("OPENCODE_SETUP_AGENT_SAFE_URL") or safe_spec["repo"]
 
     reporter = Reporter()
     if env_cfg.get("manifest_schema") != MANIFEST_SCHEMA:
@@ -247,6 +317,7 @@ def main(argv: list[str] | None = None) -> int:
         reporter.add("ownership manifest", STATE_CONFLICT, manifest_error)
         reporter.render()
         return 2
+    initial_manifest = copy.deepcopy(manifest)
     if manifest_migration_pending:
         if args.check:
             reporter.add(
@@ -261,7 +332,8 @@ def main(argv: list[str] | None = None) -> int:
                 "schema 1 мигрирована в памяти в schema 2; результат будет сохранён после reconciliation",
             )
 
-    reconcile_npm(config_dir, config, reporter, args.check, args.skip_package_install)
+    if args.check:
+        reconcile_npm(config_dir, config, reporter, True, args.skip_package_install)
 
     manifest_changed = manifest_migration_pending
     config_path = config_dir / "opencode.jsonc"
@@ -270,8 +342,34 @@ def main(argv: list[str] | None = None) -> int:
     existing_has_jsonc_features = False
     existing_file_ref = None
     existing_nonfile_credential = False
-    if config_path.is_file():
-        existing_config, config_parse_error, existing_has_jsonc_features = parse_jsonc_object(config_path.read_bytes())
+
+    def stop_before_npm() -> int:
+        if not args.check:
+            reporter.add("OpenCode plugin", STATE_SKIPPED,
+                         "установка пакетов и настройка ролей остановлены до устранения конфликта OpenCode")
+        reporter.render()
+        return 2
+
+    cli_path = config_dir / "cli.json"
+    try:
+        initial_cli = _config_snapshot(cli_path)
+        target_cli = _cli_progress_target(initial_cli)
+    except (OSError, ValueError, RecursionError):
+        reporter.add(_CLI_COMPONENT, STATE_CONFLICT,
+                     f"проверьте обычный JSON-файл без повторяющихся ключей и настройки session/mini: {cli_path}")
+        if not args.check:
+            return stop_before_npm()
+    else:
+        if args.check:
+            _reconcile_cli_progress(cli_path, initial_cli, target_cli, state_dir=state_dir, reporter=reporter, check=True)
+
+    try:
+        initial_config = _config_snapshot(config_path)
+    except OSError:
+        reporter.add("OpenCode config", STATE_CONFLICT, "нужен обычный доступный файл opencode.jsonc")
+        return stop_before_npm()
+    if initial_config is not None:
+        existing_config, config_parse_error, existing_has_jsonc_features = parse_jsonc_object(initial_config)
         if existing_config is not None:
             existing_file_ref = routerai_file_credential(existing_config)
             existing_nonfile_credential = _has_nonfile_routerai_credential(existing_config)
@@ -310,6 +408,32 @@ def main(argv: list[str] | None = None) -> int:
         else:
             api_key_file = stash_dir / "api-key.txt"
             credential_mode = "legacy-managed-path"
+
+    if api_key_file is not None:
+        if not args.check:
+            manifest_changed |= _record_credential(manifest, api_key_file, credential_mode or "external-file")
+        key_present = api_key_file.is_file()
+        config_key_file = api_key_file if key_present or credential_mode == "external-file" else None
+        config_data = render_config(repo_root / "templates" / "opencode.jsonc", config_key_file,
+                                    defaults=config["config_defaults"])
+
+        config_args = dict(
+            destination=config_path, desired_data=config_data,
+            source_label="opencode_setup:managed-merge:templates/opencode.jsonc",
+            manifest=manifest, force=args.force, state_dir=state_dir,
+        )
+
+        if not args.check:
+            # Use the same ownership and JSONC rules before chmod, npm and role publication.
+            preview = Reporter()
+            try:
+                reconcile_opencode_config(**config_args, reporter=preview, check=True)
+            except OSError:
+                reporter.add("OpenCode config", STATE_CONFLICT, "не удалось проверить конфигурацию перед установкой")
+                return stop_before_npm()
+            if preview.has_conflict:
+                reporter.results.extend(preview.results)
+                return stop_before_npm()
 
     if api_key_file is None:
         if existing_nonfile_credential:
@@ -386,22 +510,45 @@ def main(argv: list[str] | None = None) -> int:
                 f"{api_key_file}",
             )
 
-    if api_key_file is not None and not args.check:
-        manifest_changed |= _record_credential(manifest, api_key_file, credential_mode or "external-file")
-
-    if api_key_file is not None:
-        config_key_file = (
-            api_key_file if api_key_file.is_file() or credential_mode == "external-file" else None
-        )
-        config_data = render_config(repo_root / "templates" / "opencode.jsonc", config_key_file)
-        manifest_changed |= reconcile_opencode_config(
-            destination=config_path,
-            desired_data=config_data,
-            source_label="opencode_setup:managed-merge:templates/opencode.jsonc",
-            manifest=manifest, reporter=reporter, check=args.check, force=args.force, state_dir=state_dir,
-        )
-    else:
+    if api_key_file is None:
         reporter.add("OpenCode config", STATE_CONFLICT, "preserved because RouterAI credential path is unresolved")
+    if not args.check:
+        if reporter.has_conflict:
+            return stop_before_npm()
+
+        def unchanged() -> bool:
+            try:
+                return (_config_snapshot(config_path) == initial_config and
+                        _config_snapshot(cli_path) == initial_cli and
+                        api_key_file.is_file() == key_present and
+                        load_manifest(manifest_path) == (initial_manifest, None, manifest_migration_pending))
+            except OSError:
+                return False
+
+        if not unchanged():
+            reporter.add("OpenCode config", STATE_CONFLICT, "исходные данные изменились перед установкой")
+            return stop_before_npm()
+        reconcile_npm(config_dir, config, reporter, False, args.skip_package_install)
+        if not unchanged():
+            reporter.add("OpenCode config", STATE_CONFLICT,
+                         "исходные данные изменились во время установки пакетов. Выполните toolchainctl check")
+            reporter.render()
+            return 2
+        if reporter.has_conflict:
+            reporter.add("OpenCode config", STATE_SKIPPED, "сначала устраните ошибку установки пакетов")
+            reporter.render()
+            return 2
+    if api_key_file is not None:
+        try:
+            manifest_changed |= reconcile_opencode_config(**config_args, reporter=reporter, check=args.check)
+        except OSError:
+            reporter.add("OpenCode config", STATE_CONFLICT, "не удалось сверить файл конфигурации")
+        if not args.check and reporter.has_conflict:
+            reporter.render()
+            return 2
+
+    if not args.check:
+        _reconcile_cli_progress(cli_path, initial_cli, target_cli, state_dir=state_dir, reporter=reporter, check=False)
 
     role_models = desired_role_models(config)
     manifest_changed |= reconcile_adopted_agent_models(
@@ -415,6 +562,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     manifest_changed |= reconcile_managed_role_templates(
         repo_root=repo_root,
+        policy=config["config_defaults"]["markdown_models"],
         config_dir=config_dir,
         manifest=manifest,
         reporter=reporter,
@@ -444,7 +592,9 @@ def main(argv: list[str] | None = None) -> int:
             manifest=manifest, reporter=reporter, check=args.check, force=args.force, state_dir=state_dir,
         )
 
-    if not shutil.which("git"):
+    # Only standalone setup uses legacy checkouts. A failed managed source
+    # check must not fall back to a developer checkout.
+    if managed_config is None and not shutil.which("git"):
         reporter.add(
             "dependency repositories",
             STATE_CONFLICT,
@@ -453,7 +603,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         ssh_usable = safe_usable = False
         ssh_repo_state = safe_repo_state = STATE_CONFLICT
-    else:
+    elif managed_config is None:
         ssh_repo = projects_dir / ssh_spec["directory"]
         safe_repo = projects_dir / safe_spec["directory"]
         ssh_usable, ssh_repo_state = reconcile_repo(
@@ -535,6 +685,12 @@ def main(argv: list[str] | None = None) -> int:
         existed_before = manifest_path.exists()
         try:
             state_dir.mkdir(parents=True, exist_ok=True)
+            current, error, pending = load_manifest(manifest_path)
+            record = manifest["managed_files"].get("OpenCode config")
+            if error or current != initial_manifest or pending != manifest_migration_pending:
+                raise OSError("manifest changed during apply")
+            if record != previous_config and record["sha256"] != sha256_bytes(config_path.read_bytes()):
+                raise OSError("OpenCode config changed before manifest publication")
             save_manifest(manifest_path, manifest)
         except OSError as exc:
             reporter.add("ownership manifest", STATE_FAILED,

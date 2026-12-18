@@ -18,7 +18,7 @@ from setup_lib import parse_jsonc_object
 INVENTORY_SCHEMA = 1
 MAX_PARSE_BYTES = 512 * 1024
 _CONFIG_NAMES = ("opencode.json", "opencode.jsonc")
-_SAFE_MODEL_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._:@/+\\-]+$")
+_SAFE_MODEL_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._:@/+~-]+(?:#[A-Za-z0-9._-]+)?$")
 _SAFE_MODES = {"primary", "subagent", "all"}
 
 
@@ -38,6 +38,15 @@ def _sha256_file(path: Path) -> str:
 
 
 def _safe_model(value: object) -> str | None:
+    if isinstance(value, dict):
+        provider = value.get("providerID")
+        model = value.get("model")
+        variant = value.get("variant")
+        if not isinstance(provider, str) or not isinstance(model, str):
+            return None
+        if variant is not None and not isinstance(variant, str):
+            return None
+        value = f"{provider}/{model}" + (f"#{variant}" if variant else "")
     if not isinstance(value, str):
         return None
     value = value.strip()
@@ -54,13 +63,13 @@ def _safe_mode(value: object) -> str | None:
 
 
 def _agent_mapping(data: dict[str, Any]) -> dict[str, Any]:
-    # OpenCode v1 uses "agent". Accept "agents" as read-only forward-compatible
-    # inventory input, but do not claim which schema is active.
+    # Show V2 entries even in a mixed file. This is not a session resolver.
+    merged = {}
     for key in ("agent", "agents"):
         value = data.get(key)
         if isinstance(value, dict):
-            return value
-    return {}
+            merged.update(value)
+    return merged
 
 
 def _summarize_agent_spec(name: str, spec: object) -> dict[str, Any]:

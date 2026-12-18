@@ -12,9 +12,8 @@ import sys
 import tempfile
 import time
 import uuid
+from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
-
-from core_identity import emit_identity, read_identity
 
 SOURCE_ROOT = Path(__file__).resolve().parent
 CORE_MARKER = ".agent-toolchain-managed-core.json"
@@ -58,6 +57,10 @@ REQUIRED_FILES = (
     "setup_inventory.py",
     "setup_agent_inventory.py",
     "setup_agent_roles.py",
+    "setup_models.py",
+    "setup_profiles.py",
+    "setup_model_catalog.py",
+    "setup_model_advice.py",
     "setup_external_updates.py",
     "setup_tools.py",
     "setup_yc_transitional_guard.py",
@@ -68,9 +71,15 @@ REQUIRED_FILES = (
     "yc_transitional_entry.py",
     "bootstrap_core.py",
     "proxy_tools.py",
+    "opencode_legacy.py",
+    "opencode_winlock.py",
+    "setup_opencode_npm_fresh.py",
     "core_identity.py",
     "toolchain_state.py",
     "setup_workspace_trust.py",
+    "project_profile_launch.py",
+    "setup_project_profile.py",
+    "setup_project_preview.py",
     "setup_opencode_permissions_pilot_metrics.py",
     "setup_opencode_permissions_pilot.py",
     "setup_opencode_permissions_pilot_impl.py",
@@ -476,7 +485,18 @@ def _report_resolution() -> None:
         )
 
 
-def main() -> int:
+def main(argv: Sequence[str] = ()) -> int:
+    if argv:
+        if len(argv) == 1 and argv[0] in ("-h", "--help"):
+            print("Usage: bootstrap_core.py [-h | --help]")
+            print("Run without arguments to install or update the agent-toolchain core.")
+            return 0
+        print("Unexpected bootstrap arguments. Use --help for usage.", file=sys.stderr)
+        return 2
+
+    # Keep help and argument errors from creating a bytecode cache in the checkout.
+    from core_identity import emit_identity, read_identity
+
     emit_identity("agent-toolchain-bootstrap", read_identity(SOURCE_ROOT))
     if sys.version_info < (3, 10):
         print("agent-toolchain requires Python 3.10+ for its stdlib-only core.", file=sys.stderr)
@@ -509,4 +529,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

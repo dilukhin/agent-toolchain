@@ -35,13 +35,7 @@ _module_origin = _legacy._module_origin
 _legacy_resolve_npm_target = _legacy._resolve_npm_target
 _external_latest = _external_updates._latest
 
-_NPM_METADATA_TIMEOUT_SECONDS = 30.0
-_NPM_METADATA_ENV = {
-    "npm_config_fetch_timeout": "10000",
-    "npm_config_fetch_retries": "1",
-    "npm_config_fetch_retry_mintimeout": "1000",
-    "npm_config_fetch_retry_maxtimeout": "5000",
-}
+_NPM_METADATA_TIMEOUT_SECONDS = _external_updates.NPM_METADATA_TIMEOUT_SECONDS
 _EXTERNAL_UPDATE_TIMEOUT_SECONDS = 5.0
 _last_npm_metadata_error: str | None = None
 _plugin_target_error: str | None = None
@@ -311,16 +305,7 @@ def _tldr_actions(results) -> list[str]:
             action = f"«{result.component}»: выполнить `toolchainctl apply`; {result.detail}"
         elif result.state == STATE_FAILED and "npm metadata lookup:" in result.detail:
             reason = result.detail.split("npm metadata lookup:", 1)[1].strip()
-            reasons = {
-                "network timeout": "истекло время ожидания ответа npm",
-                "DNS/network lookup failed": "не удалось найти адрес сервера npm",
-                "TLS/SSL failure": "не удалось проверить защищённое соединение с npm",
-                "network connection failed": "соединение с npm прервано",
-                "registry authentication/authorization failed": "npm отказал в доступе; проверьте настройки реестра и авторизации",
-                "package version not published": "запрошенная версия отсутствует в реестре npm",
-                "npm returned an empty metadata response": "npm вернул пустой ответ",
-            }
-            reason = reasons.get(reason, "истекло время ожидания ответа npm" if reason.startswith("timeout after ") else "npm не подтвердил версию")
+            reason = _external_updates.npm_error_message(reason)
             if "package version not published" in result.detail:
                 action = f"«{result.component}»: {reason}; {result.detail.split('; npm metadata lookup:', 1)[0]}"
             else:
@@ -344,10 +329,15 @@ def _tldr_actions(results) -> list[str]:
 
 
 def _format_tldr(results) -> str:
+    results = list(results)
     actions = _tldr_actions(results)
     if not actions:
         return "Итог: дополнительных действий не требуется."
-    lines = ["Итог: требуются действия:"]
+    incomplete = sys.argv[1:2] == ["check"] and any(
+        item.component.startswith("Источник ") and item.state in {STATE_FAILED, STATE_CONFLICT}
+        for item in results
+    )
+    lines = ["Итог: проверка неполная." if incomplete else "Итог: требуются действия:"]
     lines.extend(f"  - {action}" for action in actions)
     return "\n".join(lines)
 
@@ -396,33 +386,13 @@ def _call_runtime_run(cmd, *, cwd=None, env=None, timeout=None):
     return run(cmd, **kwargs)
 
 
-def _safe_npm_metadata_error(cp) -> str:
-    text = f"{cp.stdout}\n{cp.stderr}".lower()
-    if any(token in text for token in ("etimedout", "timeout", "timed out")):
-        return "network timeout"
-    if any(token in text for token in ("eai_again", "enotfound", "getaddrinfo", "dns")):
-        return "DNS/network lookup failed"
-    if any(token in text for token in ("ssl", "tls", "certificate", "cert_")):
-        return "TLS/SSL failure"
-    if any(token in text for token in ("econnreset", "econnrefused", "socket hang up")):
-        return "network connection failed"
-    if any(token in text for token in ("e404", "etarget")):
-        return "package version not published"
-    if any(token in text for token in ("e401", "e403", "unauthorized", "forbidden")):
-        return "registry authentication/authorization failed"
-    return f"npm view failed with exit code {cp.returncode}"
-
-
 def _bounded_legacy_run(cmd, cwd=None, env=None, timeout=None):
     global _last_npm_metadata_error
     is_npm_metadata = len(cmd) >= 2 and str(cmd[1]).lower() == "view"
     if not is_npm_metadata:
         return _call_runtime_run(cmd, cwd=cwd, env=env, timeout=timeout)
 
-    bounded_env = dict(os.environ)
-    if env is not None:
-        bounded_env.update(env)
-    bounded_env.update(_NPM_METADATA_ENV)
+    bounded_env = _external_updates.npm_metadata_env(env)
     effective_timeout = _NPM_METADATA_TIMEOUT_SECONDS
     if timeout is not None:
         effective_timeout = min(float(timeout), _NPM_METADATA_TIMEOUT_SECONDS)
@@ -434,7 +404,7 @@ def _bounded_legacy_run(cmd, cwd=None, env=None, timeout=None):
         return subprocess.CompletedProcess(cmd, 124, "", _last_npm_metadata_error)
 
     if cp.returncode != 0:
-        _last_npm_metadata_error = _safe_npm_metadata_error(cp)
+        _last_npm_metadata_error = _external_updates.npm_metadata_error(cp)
     elif not cp.stdout.strip():
         _last_npm_metadata_error = "npm returned an empty metadata response"
     else:
@@ -452,7 +422,7 @@ def _standalone_opencode_version() -> str | None:
     return _legacy._version_number(active.version)
 
 
-def _resolve_npm_target(npm: str, package: str, configured: object) -> str | None:
+def _resolve_npm_target(npm: str, package: str, configured: object, *, installed_version: str | None = None) -> str | None:
     global _plugin_target_error
     policy = str(configured or "latest").strip()
     if package not in {"@opencode-ai/plugin", "@opencode/plugin"}:
@@ -476,11 +446,11 @@ def _resolve_npm_target(npm: str, package: str, configured: object) -> str | Non
         return target
 
     active = active_instance(items)
-    opencode_version = _legacy._version_number(active.version) if active else None
+    opencode_version = _legacy._version_number(active.version) if active else installed_version
     if opencode_version is None:
         _plugin_target_error = (
             "для match-opencode не удалось определить версию активного OpenCode; "
-            "проверьте `opencode --version` и `toolchainctl check`; установка плагина остановлена"
+            "выполните `toolchainctl check`; не запускайте непроверенный `opencode --version`; установка плагина остановлена"
         )
         return None
 

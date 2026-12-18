@@ -11,10 +11,12 @@ import tempfile
 import unittest
 from unittest import mock
 
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 import bootstrap_core as bootstrap
 import toolchainctl
-
-ROOT = Path(__file__).resolve().parents[1]
 
 
 class PublishedAccessTests(unittest.TestCase):
@@ -124,6 +126,9 @@ class PublishedAccessTests(unittest.TestCase):
             probe = run([str(root / 'bin/toolchainctl'), '--bootstrap-access-check'])
             self.assertEqual(probe.returncode, 0, probe.stderr)
             self.assertTrue(json.loads(probe.stdout)['non_elevated'])
+            profile = run([str(root / 'bin/toolchainctl'), 'profile', 'check', '--profile', 'generic'])
+            self.assertEqual(profile.returncode, 0, profile.stderr)
+            self.assertNotIn(b'ssh_relay', profile.stdout)
             self.assertEqual(snapshot, {p.relative_to(root): (p.read_bytes(), p.stat().st_mtime_ns)
                                        for p in root.rglob('*') if p.is_file()})
             self.assertFalse((root / 'state').exists())

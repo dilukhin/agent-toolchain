@@ -1,8 +1,8 @@
 """Toolchain-only adapter that suppresses legacy helper checkout management.
 
 The monolithic legacy setup_core still owns OpenCode/npm/config reconciliation. When
-called by toolchainctl, helper runtimes and skills have already been reconciled from
-exact-ref execution ToolSpecs, so tracking checkouts must not become production dependencies.
+called by toolchainctl, helper runtimes and skills belong to the separate
+ToolSpec phase even if a source is unavailable, so tracking checkouts must not become production dependencies.
 """
 from __future__ import annotations
 
@@ -44,7 +44,10 @@ def _projects_dir(argv: list[str] | None) -> Path | None:
     return Path(argv[index + 1]).expanduser().resolve()
 
 
-def _toolchain_main(argv: list[str] | None = None) -> int:
+def _toolchain_main(argv: list[str] | None = None, *, managed_config=None) -> int:
+    # Modern callers skip legacy checkouts directly, without patching global functions.
+    if managed_config is not None:
+        return int(_ORIGINAL_MAIN(argv, managed_config=managed_config))
     if os.environ.get(_ENV) != "1":
         return int(_ORIGINAL_MAIN(argv))
 
@@ -68,7 +71,7 @@ def _toolchain_main(argv: list[str] | None = None) -> int:
         reporter.add(
             component,
             STATE_SKIPPED,
-            "tracking checkout is not a production dependency; managed ToolSpec phase already reconciled this tool from an exact ref",
+            "Локальная копия репозитория не используется. Источник инструмента проверяется отдельно.",
         )
         return True, STATE_OK
 
@@ -80,12 +83,7 @@ def _toolchain_main(argv: list[str] | None = None) -> int:
     def reconcile_file(**kwargs: Any) -> bool:
         component = kwargs.get("component")
         if component in _EXTERNAL_SKILL_COMPONENTS:
-            reporter = kwargs["reporter"]
-            reporter.add(
-                component,
-                STATE_SKIPPED,
-                "managed from the same exact ToolSpec ref as the installed runtime",
-            )
+            # A second "skipped" row would hide the real skill result in the summary.
             return False
         return bool(original_reconcile_file(**kwargs))
 

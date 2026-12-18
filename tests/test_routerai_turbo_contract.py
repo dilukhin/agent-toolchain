@@ -113,6 +113,27 @@ class TurboContractTests(unittest.TestCase):
         self.assertEqual(prices.approve(new, old, candidate_sha="b" * 40, run_id=2,
                                        at="2026-11-02T11:01:00Z")["schema"], 2)
 
+    def test_scoped_contract_contains_exactly_the_remaining_route(self):
+        for allowed, blocked in (("groq", "deepinfra"), ("deepinfra", "groq")):
+            with self.subTest(allowed=allowed):
+                parts = scoped_parts()
+                endpoints = parts[1][billing.MODEL]["data"]["endpoints"]
+                for ep in endpoints:
+                    if ep["tag"] == blocked:
+                        ep["pricing"].update(prompt="0.00131", seconds="0.00131")
+                new = prices.verify(candidate(parts), published=False)
+                model = new["content"]["models"][billing.MODEL]
+                self.assertEqual(model["excluded_routes"], {
+                    blocked: "price-over-ceiling", "primeintellect": "unreviewed-provider",
+                })
+                self.assertEqual([ep["provider"] for ep in model["endpoints"]], [allowed])
+                routes = model["billing_contract"]["routes"]
+                self.assertEqual([route["provider"] for route in routes], [allowed])
+                routes.append({**routes[0], "provider": blocked})
+                new["snapshot_id"] = prices.digest(new["content"])
+                with self.assertRaisesRegex(prices.PriceError, "invalid documented billing contract"):
+                    prices.verify(new, published=False)
+
     def test_scoped_profile_cannot_be_forged_or_stripped(self):
         for mutation in ("provider", "overlap", "profile", "missing-model"):
             new = candidate(scoped_parts())

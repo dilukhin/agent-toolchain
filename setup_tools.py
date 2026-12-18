@@ -98,6 +98,10 @@ def _github_repo_parts(repo: str) -> tuple[str, str] | None:
     return owner, name
 
 
+class BranchUnavailable(ValueError):
+    """No branch information was obtained. This says nothing about local file ownership."""
+
+
 def _resolve_github_branch(repo: str, branch: str) -> str:
     if _github_repo_parts(repo) is None:
         raise ValueError("follow-branch currently requires an https://github.com/OWNER/REPO(.git) source")
@@ -105,47 +109,40 @@ def _resolve_github_branch(repo: str, branch: str) -> str:
         raise ValueError(f"invalid production branch name: {branch!r}")
     git = shutil.which("git")
     if not git:
-        raise ValueError("git is required to resolve a git-sourced production branch")
+        raise BranchUnavailable("Git не найден в PATH. Проверьте установку Git.")
     remote_ref = f"refs/heads/{branch}"
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    timeout = 15
     try:
         completed = subprocess.run(
             [git, "ls-remote", "--refs", repo, remote_ref],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             check=False,
-            timeout=15,
+            timeout=timeout,
             env=env,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise ValueError(f"git ls-remote failed: {exc}") from exc
+    except (subprocess.TimeoutExpired, TimeoutError):
+        raise BranchUnavailable(f"Тайм-аут запроса Git к GitHub ({timeout} с).") from None
+    except OSError:
+        raise BranchUnavailable("Не удалось запустить Git. Проверьте установку Git.") from None
     if completed.returncode != 0:
-        raise ValueError(f"git ls-remote failed with exit code {completed.returncode}")
+        raise BranchUnavailable(f"Git завершился с кодом {completed.returncode}. Проверьте доступ к репозиторию.")
     try:
         output = completed.stdout.decode("ascii").strip().splitlines()
-    except UnicodeDecodeError as exc:
-        raise ValueError("git ls-remote returned non-ASCII output") from exc
+    except UnicodeDecodeError:
+        raise ValueError("Git вернул ответ в неизвестной кодировке.") from None
+    if not output:
+        raise ValueError("Git не нашёл указанную ветку.")
     if len(output) != 1:
-        raise ValueError(f"production branch resolved to {len(output)} refs instead of exactly one")
+        raise ValueError("Git вернул несколько ссылок на ветку.")
     fields = output[0].split()
     if len(fields) != 2 or fields[1] != remote_ref:
-        raise ValueError("git ls-remote returned an unexpected ref")
+        raise ValueError("Ответ Git не соответствует запрошенной ветке.")
     sha = fields[0]
     if _SHA_RE.fullmatch(sha) is None:
-        raise ValueError(f"git ls-remote returned an invalid commit SHA: {sha!r}")
+        raise ValueError("Git вернул некорректный идентификатор коммита.")
     return sha.lower()
-
-
-def _resolve_follow_branch(spec: ToolSpec) -> tuple[ToolSpec | None, str | None]:
-    assert spec.repo is not None and spec.tracking_branch is not None
-    try:
-        sha = _resolve_github_branch(spec.repo, spec.tracking_branch)
-    except ValueError as exc:
-        return None, f"ToolSpec {spec.name!r}: cannot resolve production branch {spec.tracking_branch!r}: {exc}"
-    # Product policy selects the moving production branch. The existing deployer then
-    # consumes an exact immutable snapshot; this is execution identity, not a second
-    # approval gate. Runtime and bound skills receive this same resolved SHA.
-    return replace(spec, update_policy="pinned-tested", ref=sha), None
 
 
 def parse_tool_spec(name: str, raw: Any) -> tuple[ToolSpec | None, str | None]:
@@ -157,11 +154,11 @@ def parse_tool_spec(name: str, raw: Any) -> tuple[ToolSpec | None, str | None]:
     source = raw.get("source")
     runtime = raw.get("runtime")
     update_policy = raw.get("update_policy")
-    if source not in VALID_SOURCES:
+    if not isinstance(source, str) or source not in VALID_SOURCES:
         return None, f"ToolSpec {name!r}: unsupported source {source!r}"
-    if runtime not in VALID_RUNTIMES:
+    if not isinstance(runtime, str) or runtime not in VALID_RUNTIMES:
         return None, f"ToolSpec {name!r}: unsupported runtime {runtime!r}"
-    if update_policy not in VALID_UPDATE_POLICIES:
+    if not isinstance(update_policy, str) or update_policy not in VALID_UPDATE_POLICIES:
         return None, f"ToolSpec {name!r}: unsupported update_policy {update_policy!r}"
 
     entrypoints, error = _parse_string_list(raw.get("entrypoints"), "entrypoints")
@@ -229,19 +226,36 @@ def parse_tool_spec(name: str, raw: Any) -> tuple[ToolSpec | None, str | None]:
     return spec, None
 
 
-def resolve_tool_specs(specs: dict[str, ToolSpec]) -> tuple[dict[str, ToolSpec], str | None]:
-    """Resolve moving production branches once into immutable execution specs."""
+def resolve_tool_sources(
+    specs: dict[str, ToolSpec], *, check: bool,
+) -> tuple[dict[str, ToolSpec], dict[str, ValueError]]:
+    """Only read-only checks can proceed with a partial set of confirmed sources."""
     resolved: dict[str, ToolSpec] = {}
+    failures: dict[str, ValueError] = {}
     for name in sorted(specs):
         spec = specs[name]
         if spec.update_policy != "follow-branch":
             resolved[name] = spec
             continue
-        execution_spec, error = _resolve_follow_branch(spec)
-        if error:
-            return {}, error
-        assert execution_spec is not None
-        resolved[name] = execution_spec
+        assert spec.repo is not None and spec.tracking_branch is not None
+        try:
+            sha = _resolve_github_branch(spec.repo, spec.tracking_branch)
+        except ValueError as exc:
+            failures[name] = exc
+            if not check:
+                return {}, failures
+            continue
+        # The runtime and its skills share one immutable snapshot for this run.
+        resolved[name] = replace(spec, update_policy="pinned-tested", ref=sha)
+    return resolved, failures
+
+
+def resolve_tool_specs(specs: dict[str, ToolSpec]) -> tuple[dict[str, ToolSpec], str | None]:
+    """Compatibility entry point for callers requiring a complete execution plan."""
+    resolved, failures = resolve_tool_sources(specs, check=False)
+    if failures:
+        name, error = next(iter(failures.items()))
+        return {}, f"{name}, ветка {specs[name].tracking_branch}. {error}"
     return resolved, None
 
 
@@ -249,7 +263,7 @@ def parse_tool_specs(managed_environment: Any) -> tuple[dict[str, ToolSpec], str
     if not isinstance(managed_environment, dict):
         return {}, "managed_environment must be an object"
     schema = managed_environment.get("tool_spec_schema")
-    if schema != TOOL_SPEC_SCHEMA:
+    if type(schema) is not int or schema != TOOL_SPEC_SCHEMA:
         return {}, f"unsupported ToolSpec schema: {schema!r}"
     raw_tools = managed_environment.get("tools")
     if not isinstance(raw_tools, dict):

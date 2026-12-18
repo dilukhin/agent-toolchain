@@ -1,0 +1,148 @@
+name: Watch RouterAI catalog refresh
+
+on:
+  workflow_run:
+    workflows:
+      - Refresh RouterAI catalog
+    branches: [main]
+    types:
+      - completed
+  schedule:
+    - cron: "43 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+  issues: write
+
+concurrency:
+  group: routerai-operational-watchdog
+  cancel-in-progress: false
+
+jobs:
+  reconcile:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      STALE_HOURS: "72"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+
+      - name: Collect bounded operational evidence
+        id: evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          since="$(python3 - <<'PY'
+          from datetime import datetime, timedelta, timezone
+          print((datetime.now(timezone.utc) - timedelta(days=14)).date().isoformat())
+          PY
+          )"
+
+          gh api --method GET --paginate --slurp \
+            -f branch=main \
+            -f status=completed \
+            -f created=">=$since" \
+            -f per_page=100 \
+            "repos/$GITHUB_REPOSITORY/actions/workflows/routerai_catalog.yml/runs" \
+            > "$RUNNER_TEMP/routerai-runs.json"
+
+          if gh api \
+            -H "Accept: application/vnd.github+json" \
+            "repos/$GITHUB_REPOSITORY/contents/routerai-refresh-status.json?ref=automation/routerai-status" \
+            --jq '.content' > "$RUNNER_TEMP/routerai-status.b64" 2>/dev/null; then
+            base64 --decode "$RUNNER_TEMP/routerai-status.b64" > "$RUNNER_TEMP/routerai-status.json"
+          else
+            printf 'null\n' > "$RUNNER_TEMP/routerai-status.json"
+          fi
+
+          gh api --method GET --paginate --slurp \
+            -f state=all \
+            -f per_page=100 \
+            "repos/$GITHUB_REPOSITORY/issues" \
+            > "$RUNNER_TEMP/routerai-issues.json"
+
+          now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "now=$now" >> "$GITHUB_OUTPUT"
+
+      - name: Evaluate operational state
+        id: decision
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/routerai_operational_watchdog.py \
+            --runs "$RUNNER_TEMP/routerai-runs.json" \
+            --status "$RUNNER_TEMP/routerai-status.json" \
+            --issues "$RUNNER_TEMP/routerai-issues.json" \
+            --now "${{ steps.evidence.outputs.now }}" \
+            --stale-hours "$STALE_HOURS" \
+            --decision-output "$RUNNER_TEMP/routerai-decision.json"
+          cat "$RUNNER_TEMP/routerai-decision.json" >> "$GITHUB_STEP_SUMMARY"
+          echo "action=$(jq -r '.action' "$RUNNER_TEMP/routerai-decision.json")" >> "$GITHUB_OUTPUT"
+
+      - name: Reconcile owned operational issue
+        if: steps.decision.outputs.action != 'noop'
+        shell: bash
+        run: |
+          set -euo pipefail
+          action="${{ steps.decision.outputs.action }}"
+          number="$(jq -r '.number // empty' "$RUNNER_TEMP/routerai-decision.json")"
+          endpoint="repos/$GITHUB_REPOSITORY/issues"
+          method=PATCH
+          if [[ "$action" == create ]]; then
+            method=POST
+          else
+            [[ "$number" =~ ^[1-9][0-9]*$ ]] || exit 2
+            endpoint="$endpoint/$number"
+          fi
+          # Reopen and update together. A lost response must not trigger a retry.
+          jq 'if .action == "close" then {state:"closed", state_reason:"completed"}
+              elif .action == "reopen" then {title,body,state:"open"}
+              elif .action == "update" or .action == "create" then {title,body}
+              else error("unexpected decision") end' \
+            "$RUNNER_TEMP/routerai-decision.json" > "$RUNNER_TEMP/routerai-write.json"
+          if written="$(gh api --method "$method" "$endpoint" --input "$RUNNER_TEMP/routerai-write.json" --jq '.number')"; then
+            [[ "$written" =~ ^[1-9][0-9]*$ ]] || exit 2
+            [[ -z "$number" || "$written" == "$number" ]] || exit 2
+            number="$written"
+          else
+            echo "RouterAI issue write returned non-zero; verifying actual state by read-back." >&2
+          fi
+          echo "$number" > "$RUNNER_TEMP/routerai-expected-number"
+
+      - name: Verify issue reconciliation by read-back
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The issues list may lag behind a successful write. Retry only reads.
+          expected=""
+          if [[ -f "$RUNNER_TEMP/routerai-expected-number" ]]; then
+            expected="$(cat "$RUNNER_TEMP/routerai-expected-number")"
+          fi
+          for delay in 0 2 5 10 20; do
+            sleep "$delay"
+            gh api --method GET --paginate --slurp \
+              -f state=all \
+              -f per_page=100 \
+              "repos/$GITHUB_REPOSITORY/issues" \
+              > "$RUNNER_TEMP/routerai-issues-after.json"
+
+            python3 scripts/routerai_operational_watchdog.py \
+              --runs "$RUNNER_TEMP/routerai-runs.json" \
+              --status "$RUNNER_TEMP/routerai-status.json" \
+              --issues "$RUNNER_TEMP/routerai-issues-after.json" \
+              --now "${{ steps.evidence.outputs.now }}" \
+              --stale-hours "$STALE_HOURS" \
+              --decision-output "$RUNNER_TEMP/routerai-decision-after.json"
+
+            action="$(jq -r '.action' "$RUNNER_TEMP/routerai-decision-after.json")"
+            actual="$(jq -r '.number // empty' "$RUNNER_TEMP/routerai-decision-after.json")"
+            if [[ "$action" == noop && ( -z "$expected" || "$actual" == "$expected" ) ]]; then
+              exit 0
+            fi
+          done
+          echo "RouterAI issue read-back did not converge: action=$action expected=$expected actual=$actual" >&2
+          exit 3

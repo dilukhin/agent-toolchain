@@ -67,7 +67,7 @@ class WindowsNpmLayeredInventoryTests(unittest.TestCase):
         path = Path("/home/test/.local/bin/opencode")
         self.assertEqual(infer_manager(path, command="opencode"), "local")
 
-    def test_v2_npm_update_advisory_uses_v2_package(self) -> None:
+    def test_v2_npm_package_recognized_without_floating_install(self) -> None:
         from unittest import mock
         for path in (
             Path("C:/Users/Dima/AppData/Roaming/npm/opencode.cmd"),
@@ -78,7 +78,7 @@ class WindowsNpmLayeredInventoryTests(unittest.TestCase):
             ]):
                 result = external_cli_inventory(ExternalCliSpec("opencode", "OpenCode"))
             self.assertEqual(result.active.package, "@opencode/cli")
-            self.assertEqual(result.update_advice, "npm install -g @opencode/cli@latest")
+            self.assertIsNone(result.update_advice)
 
     def test_unknown_npm_opencode_version_has_no_update_advice(self) -> None:
         from unittest import mock

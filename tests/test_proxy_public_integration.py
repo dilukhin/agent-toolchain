@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 from urllib.parse import urlsplit
@@ -86,7 +87,9 @@ class PublicProxyIntegrationTests(unittest.TestCase):
     def test_builtin_payload_identity_ignores_checkout_line_endings(self) -> None:
         with tempfile.TemporaryDirectory(prefix="agent-toolchain-builtin-newlines-") as td:
             root = Path(td)
-            files = ("proxy_tools.py", "setup_inventory.py", "setup_external_updates.py", "setup_lib.py", "core_identity.py")
+            files = ("proxy_tools.py", "setup_inventory.py", "setup_external_updates.py", "setup_lib.py",
+                     "core_identity.py", "opencode_legacy.py", "opencode_winlock.py", "project_profile_launch.py",
+                     "toolchain_state.py", "setup_workspace_trust.py", "workspace_trust_contract.py", "setup_manifest.py")
             for name in files:
                 (root / name).write_bytes((f"# {name}\nprint('ok')\n").encode("utf-8"))
             spec = ToolSpec(
@@ -151,7 +154,7 @@ class PublicProxyIntegrationTests(unittest.TestCase):
                 "    print(os.environ.get('FAKE_VERSION', 'fake-cli 1.0'))\n"
                 "    raise SystemExit(0)\n"
                 "json.dump({'argv': sys.argv[1:], 'cwd': os.getcwd(), 'http': os.environ.get('HTTP_PROXY'), 'all': os.environ.get('ALL_PROXY')}, open(os.environ['FAKE_RESULT'], 'w'))\n"
-                "raise SystemExit(37)\n"
+                "raise SystemExit(int(os.environ.get('FAKE_EXIT', '37')))\n"
             )
             (fakebin / "fake.py").write_text(fake, encoding="utf-8")
             if os.name == "nt":
@@ -170,13 +173,20 @@ class PublicProxyIntegrationTests(unittest.TestCase):
             thread.start()
             old_env = os.environ.copy()
             try:
+                cache = root / "routerai-status.json"
+                cache.write_text(json.dumps({
+                    "schema": 1, "fetched_at": time.time(),
+                    "status": {"schema": 1, "_managed_notice": "test fixture"},
+                }), encoding="utf-8")
                 os.environ.update({
+                    "AGENT_TOOLCHAIN_ROUTERAI_STATUS_CACHE": str(cache),
+                    "PYTHONIOENCODING": "utf-8",
                     "AGENT_TOOLCHAIN_DATA_DIR": str(data),
                     "AGENT_TOOLCHAIN_BIN_DIR": str(bindir),
                     "AGENT_TOOLCHAIN_SOCKS_HOST": "127.0.0.1",
                     "AGENT_TOOLCHAIN_SOCKS_PORT": str(socks.server_address[1]),
                     "FAKE_RESULT": str(result),
-                    "PATH": str(bindir) + os.pathsep + str(fakebin) + os.pathsep + old_env.get("PATH", ""),
+                    "PATH": os.pathsep.join((str(bindir), str(fakebin), str(Path(sys.executable).parent), os.defpath)),
                 })
                 spec = ToolSpec(
                     name="proxy-tools", source="builtin", runtime="python-builtin",
@@ -196,10 +206,10 @@ class PublicProxyIntegrationTests(unittest.TestCase):
                     child_version = subprocess.run([str(public), "--version"], cwd=root, env=os.environ, capture_output=True)
                     self.assertEqual(child_version.returncode, 0)
                     self.assertEqual(child_version.stdout.decode().strip(), "fake-cli 1.0")
-                    self.assertEqual(child_version.stderr.decode().count(command + " 0.3.0."), 1)
+                    self.assertEqual(child_version.stderr.decode().count(command + " 0.3.9."), 1)
                     wrapper_version = subprocess.run([str(public), "--wrapper-version"], cwd=root, env=os.environ, capture_output=True)
                     self.assertEqual(wrapper_version.returncode, 0)
-                    self.assertTrue(wrapper_version.stdout.decode().startswith(command + " 0.3.0."))
+                    self.assertTrue(wrapper_version.stdout.decode().startswith(command + " 0.3.9."))
                     self.assertEqual(wrapper_version.stderr, b"")
                     completed = subprocess.run([str(public), "--help", "--test"], cwd=root, env=os.environ, check=False)
                     self.assertEqual(completed.returncode, 37)
@@ -229,6 +239,26 @@ class PublicProxyIntegrationTests(unittest.TestCase):
                     bridge = urlsplit(payload["http"])
                     with self.assertRaises(OSError):
                         socket.create_connection((bridge.hostname, bridge.port), timeout=0.25)
+                # The child may have switched sessions. Its final banner supplies
+                # the ID, so the wrapper must never replay the incoming -s value.
+                os.environ["FAKE_EXIT"] = "0"
+                for cmd, args, expect_hint in (
+                    (public, ["-s", "ses_initial"], True),
+                    (public, ["--standalone", "-c"], True),
+                    (public, ["--server", "http://localhost:4096", "-c"], False),
+                    (public, ["machine", "list"], False),
+                    (public, ["login"], False),
+                    (public, ["--version"], False),
+                    (public, ["--help"], False),
+                    (public_paths[1], [], False),
+                ):
+                    with self.subTest(cmd=cmd, args=args):
+                        done = subprocess.run([str(cmd), *args], cwd=root, env=os.environ, capture_output=True)
+                        self.assertEqual(done.returncode, 0, done.stderr)
+                        self.assertEqual(b"Continue" in done.stderr, expect_hint)
+                        self.assertNotIn(b"Continue", done.stdout)
+                        self.assertNotIn(b"ses_initial", done.stderr)
+                os.environ.pop("FAKE_EXIT")
                 os.environ.pop("FAKE_VERSION")
 
                 interactive = subprocess.run([str(public_paths[1]), "-m", "gpt-test"], cwd=root, env=os.environ, check=False)
@@ -243,7 +273,7 @@ class PublicProxyIntegrationTests(unittest.TestCase):
                         completed = subprocess.run([str(public), "--missing-socks"], cwd=root, env=os.environ, check=False, capture_output=True)
                         self.assertEqual(completed.returncode, 78)
                         self.assertEqual(completed.stdout, b"")
-                        self.assertEqual(completed.stderr.decode().count(public.stem + " 0.3.0."), 1)
+                        self.assertEqual(completed.stderr.decode().count(public.stem + " 0.3.9."), 1)
                         self.assertFalse(result.exists())
             finally:
                 os.environ.clear()

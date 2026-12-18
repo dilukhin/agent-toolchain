@@ -37,6 +37,10 @@ class PriceError(ValueError):
     pass
 
 
+class PriceCeilingError(PriceError):
+    """The catalog can still be checked, but no price document may be published."""
+
+
 def timestamp(value: Any) -> datetime:
     if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", value):
         raise PriceError("invalid UTC timestamp")
@@ -202,7 +206,9 @@ def _model(model_id: str, live: dict | None, payload: dict | None, spec: dict | 
             elif amount(price) > amount(ceiling["rub"]):
                 # This monetary publication gate is deliberately narrower than #28:
                 # no statistical thresholds, watchdogs, alerts or curated model edits.
-                raise PriceError("price exceeds reviewed publication ceiling")
+                raise PriceCeilingError(
+                    f"price exceeds reviewed publication ceiling ({model_id}, {tag}, {ascii(component)})"
+                )
     out["endpoints"].sort(key=lambda x: x["provider"])
     if scoped:
         for tag in sorted(billing_review.REVIEWED_PROVIDERS - tags):

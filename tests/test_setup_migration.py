@@ -196,6 +196,64 @@ class CoreMigrationTests(unittest.TestCase):
             self.assertIn("ключ RouterAI не настроен", cp.stdout)
             generated = json.loads((config_dir / "opencode.jsonc").read_text(encoding="utf-8"))
             self.assertNotIn("apiKey", generated["provider"]["routerai"]["options"])
+            cli = json.loads((config_dir / "cli.json").read_bytes())
+            self.assertEqual(cli["session"]["thinking"], "show")
+            self.assertEqual(cli["mini"], {"thinking": "show", "tools": "show"})
+            agents = (config_dir / "AGENTS.md").read_text(encoding="utf-8")
+            self.assertIn("Перед первым вызовом инструмента", agents.split("<!-- agent-toolchain:managed:end:v1 -->")[0])
+
+    def test_cli_progress_merge_is_read_only_on_check_and_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            config = home / ".config" / "opencode"
+            config.mkdir(parents=True)
+            args = home, config, home / "stash", config / "credentials"
+            cli = config / "cli.json"
+            original = {
+                "plugins": ["./extensions/openfile"],
+                "session": {"sidebar": "auto", "thinking": "hide"},
+                "mini": {"tools": "hide", "thinking": "show", "work_spinner": "block-squeeze"},
+            }
+            before = json.dumps(original).encode()
+            cli.write_bytes(before)
+            if os.name != "nt":
+                cli.chmod(0o600)
+            checked = self._run_core(*args, check=True)
+            self.assertRegex(checked.stdout, r"outdated\s+OpenCode cli\.json")
+            self.assertEqual(cli.read_bytes(), before)
+            self.assertFalse((home / "state").exists())
+
+            applied = self._run_core(*args)
+            self.assertRegex(applied.stdout, r"configured\s+OpenCode cli\.json")
+            original["session"]["thinking"] = original["mini"]["tools"] = "show"
+            self.assertEqual(json.loads(cli.read_bytes()), original)
+            if os.name != "nt":
+                self.assertEqual(cli.stat().st_mode & 0o777, 0o600)
+            # Local formatting and unrelated changes must survive later upgrades.
+            original["theme"] = {"mode": "dark"}
+            edited = json.dumps(original).encode()
+            cli.write_bytes(edited)
+            again = self._run_core(*args)
+            self.assertRegex(again.stdout, r"up-to-date\s+OpenCode cli\.json")
+            self.assertEqual(cli.read_bytes(), edited)
+            self.assertEqual([p.read_bytes() for p in (home / "state").rglob("cli.json")], [before])
+
+    def test_ambiguous_cli_config_stops_before_writes(self) -> None:
+        for data in (b'{', b'{"mini":[]}', b'{"session":{}, "session":{}}',
+                     b'{"mini":{"tools":"unknown-user-value"}}'):
+            with self.subTest(data=data), tempfile.TemporaryDirectory() as td:
+                home = Path(td) / "home"
+                config = home / ".config" / "opencode"
+                config.mkdir(parents=True)
+                cli = config / "cli.json"
+                cli.write_bytes(data)
+                result = self._run_core(home, config, home / "stash", config / "credentials")
+                self.assertEqual(result.returncode, 2)
+                self.assertRegex(result.stdout, r"modified/conflict\s+OpenCode cli\.json")
+                self.assertNotIn("unknown-user-value", result.stdout + result.stderr)
+                self.assertEqual(cli.read_bytes(), data)
+                self.assertEqual(list(config.iterdir()), [cli])
+                self.assertFalse((home / "state").exists())
 
     def test_missing_managed_key_is_repaired_without_placeholder(self) -> None:
         with tempfile.TemporaryDirectory() as td:

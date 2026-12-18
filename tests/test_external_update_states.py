@@ -90,7 +90,7 @@ class ExternalUpdateStateTests(unittest.TestCase):
         run.assert_not_called()
         self.assertEqual(record["status"], "ok")
         self.assertEqual(record["latest_version"], "2.0.23")
-        self.assertEqual(record["advice"], "opencode upgrade")
+        self.assertIsNone(record["advice"])
 
     def test_invalid_metadata_and_network_failures_are_not_current(self):
         payloads = [b"bad", b"\xff", b"[]", b"{}",
@@ -145,8 +145,11 @@ class ExternalUpdateStateTests(unittest.TestCase):
         self.assertIsNone(updates.advisory(item, dict(record, latest_version="2.0.21")))
         self.assertIsNone(updates.advisory(item, dict(record, latest_version="2.0.22+build.2")))
         message = updates.advisory(item, dict(record, latest_version="v2.0.23"))
-        self.assertIn("2.0.22 -> 2.0.23", message)
-        self.assertIn("opencode upgrade", message)
+        self.assertIn("2.0.23", message)
+        self.assertIn("Обновление необязательно", message)
+        self.assertNotIn("opencode upgrade", message)
+        old = dict(record, provider="npm", latest_version="2.5.1", advice="npm install -g @opencode/cli@2")
+        self.assertNotIn("npm install", updates.advisory(inventory(provider="npm"), old))
         self.assertIn("refresh", updates.advisory(inventory(version="2.0.23"), record))
         self.assertIn("refresh", updates.advisory(item, dict(record, provider="npm")))
         self.assertNotIn("upgrade", updates.advisory(inventory(conflict=True), record))
@@ -160,7 +163,7 @@ class ExternalUpdateStateTests(unittest.TestCase):
         import argparse
         import toolchainctl
         item = inventory("codex", missing=True)
-        with mock.patch.object(toolchainctl, "refresh", return_value={"tools": {
+        with mock.patch.object(toolchainctl.setup_model_catalog, "refresh_models"), mock.patch.object(toolchainctl, "refresh", return_value={"tools": {
             "codex": {"status": "not_installed", "reason": "Программа не найдена в PATH."},
         }}), mock.patch.object(toolchainctl, "common_external_cli_inventory", return_value={"opencode": inventory(), "codex": item}), \
              contextlib.redirect_stdout(io.StringIO()) as output:

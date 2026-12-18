@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from setup_lib import atomic_write
+from setup_lib import atomic_write, unique_json_object
 
 MANIFEST_SCHEMA = 2
 LEGACY_MANIFEST_SCHEMA = 1
@@ -67,16 +67,20 @@ def load_manifest(path: Path) -> tuple[dict[str, Any], str | None, bool]:
     callers can preserve strict read-only check semantics and decide when to persist a
     successful migration.
     """
+    if path.is_symlink():
+        return empty_manifest(), "manifest must not be a symlink", False
     if not path.exists():
         return empty_manifest(), None, False
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_json_object)
     except Exception as exc:
         return empty_manifest(), f"manifest is unreadable: {exc}", False
     if not isinstance(data, dict):
         return empty_manifest(), "manifest root must be an object", False
 
     schema = data.get("schema")
+    if type(schema) is not int:
+        return empty_manifest(), "manifest schema must be an integer", False
     if schema == MANIFEST_SCHEMA:
         error = _validate_v2(data)
         return (data, error, False) if error else (data, None, False)
