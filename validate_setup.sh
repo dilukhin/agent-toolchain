@@ -145,7 +145,7 @@ for skill in ssh-relay remote-long-running recovery-mode risk-gate safe-cli unkn
   [[ -f "$skills_dir/$skill/SKILL.md" ]]
 done
 node -e 'const fs=require("node:fs"); const d=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); const p=JSON.parse(fs.readFileSync(process.argv[2],"utf8")); const actual=Object.keys(d.provider.routerai.models).sort(); const expected=Object.keys(p.models).sort(); if(JSON.stringify(actual)!==JSON.stringify(expected)) { console.error("Installed RouterAI models differ from policy"); process.exit(1); }' "$config_dir/opencode.jsonc" "$SCRIPT_DIR/templates/routerai_model_policy.json"
-[[ "$(wc -l < "$config_dir/AGENTS.md")" -le 12 ]]
+[[ "$(wc -l < "$config_dir/AGENTS.md")" -le 15 ]]
 grep -q '^configured.*OpenCode config' "$test_root/install.out"
 grep -q '^configured.*ownership manifest' "$test_root/install.out"
 echo "PASS clean isolated install + unknown/BMAD/API-key preservation"

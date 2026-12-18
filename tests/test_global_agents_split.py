@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import tempfile
 import unittest
 from pathlib import Path
@@ -35,6 +36,23 @@ ILUKHIN_LOCAL_RULE = (
     b"`/home/dilukhin/.agents/memory/host-safety.md` and follow its mandatory prevention rules.\n"
 )
 
+MANUAL_PROGRESS = """## Комментарии о ходе работы
+- Перед первым вызовом инструмента кратко напиши в чате, с чего начнёшь и зачем.
+- Перед каждым значимым действием или группой связанных действий напиши, что собираешься сделать и почему.
+- После важной проверки сообщи, что выяснилось и какой будет следующий шаг. Если план изменился или возникла ошибка, скажи об этом сразу.
+- Пиши эти сообщения по ходу работы, а не только в финальном ответе. Достаточно 1–2 предложений на шаг."""
+
+
+def _previous_bootstrap(managed: Path) -> bytes:
+    return f"""<!-- agent-toolchain:managed:start:v1 -->
+## agent-toolchain bootstrap
+- Never expose secrets, tokens, passwords, API keys, or credential files.
+- Before using managed tools or changing machine state, read and follow `{managed}`.
+- If that file cannot be read, do not perform state-changing actions that depend on agent-toolchain policy; report the problem.
+- Do not edit this managed block. Put machine-specific or user-specific persistent instructions outside these markers.
+<!-- agent-toolchain:managed:end:v1 -->
+""".encode()
+
 
 def _result(reporter: lib.Reporter, component: str):
     return [item for item in reporter.results if item.component == component][-1]
@@ -51,6 +69,102 @@ def _old_block() -> bytes:
 
 
 class GlobalAgentsSplitTests(unittest.TestCase):
+    def test_upgrade_moves_exact_manual_progress_into_owned_block_once(self) -> None:
+        cases = ((True, b"\n", 1), (True, b"\r\n", 1), (False, b"\n", 1),
+                 (True, b"\n", 2), (True, b"\r\n", 2), (False, b"\r\n", 3))
+        for owned, newline, copies in cases:
+            with self.subTest(owned=owned, newline=newline, copies=copies), tempfile.TemporaryDirectory() as tmp:
+                agents, managed, state = self._paths(Path(tmp))
+                agents.parent.mkdir()
+                old = _previous_bootstrap(managed)
+                manifest = {"managed_files": {}}
+                if owned:
+                    manifest["managed_files"]["global AGENTS.md"] = {
+                        "path": str(agents), "mode": "bootstrap-block-v1", "block_sha256": lib.sha256_bytes(old),
+                    }
+                prefix = b"\xef\xbb\xbf# My rules\n\n"
+                suffix = b"\n\n## Local notes\n" + ILUKHIN_LOCAL_RULE.rstrip()
+                sections = b"\n\n".join([MANUAL_PROGRESS.encode()] * copies)
+                original = (prefix + old + b"\n" + sections + suffix).replace(b"\n", newline)
+                agents.write_bytes(original)
+                before = copy.deepcopy(manifest)
+                checked = self._check(agents=agents, state=state, manifest=manifest)
+                self.assertEqual(_result(checked, "global AGENTS.md").state, lib.STATE_OUTDATED)
+                self.assertEqual(agents.read_bytes(), original)
+                self.assertEqual(manifest, before)
+                self.assertFalse(state.exists())
+
+                self._apply(agents=agents, state=state, manifest=manifest)
+                migrated = agents.read_bytes()
+                self.assertTrue(migrated.startswith(prefix.replace(b"\n", newline)))
+                self.assertTrue(migrated.endswith(suffix.replace(b"\n", newline)))
+                self.assertEqual(migrated.count("## Комментарии о ходе работы".encode()), 1)
+                block, _ = migrated.split(b"<!-- agent-toolchain:managed:end:v1 -->")
+                self.assertIn(MANUAL_PROGRESS.encode().replace(b"\n", newline), block)
+                after = copy.deepcopy(manifest)
+                for operation in (self._check, self._apply, self._check):
+                    report = operation(agents=agents, state=state, manifest=manifest)
+                    self.assertEqual(_result(report, "global AGENTS.md").state, lib.STATE_OK)
+                    self.assertEqual(agents.read_bytes(), migrated)
+                    self.assertEqual(manifest, after)
+                self.assertEqual([p.read_bytes() for p in state.rglob("AGENTS.md")], [original])
+
+    def test_fresh_progress_is_compact_and_inside_managed_block(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            agents, _, state = self._paths(Path(tmp))
+            self._apply(agents=agents, state=state, manifest={"managed_files": {}})
+            text = agents.read_text(encoding="utf-8")
+            self.assertLessEqual(len(text.splitlines()), 15)
+            self.assertEqual(text.count("## Комментарии о ходе работы"), 1)
+            block = text.split("<!-- agent-toolchain:managed:start:v1 -->")[1]
+            self.assertIn(MANUAL_PROGRESS, block.split("<!-- agent-toolchain:managed:end:v1 -->")[0])
+
+    def test_exact_copies_before_custom_section_preserve_user_text(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            agents, managed, state = self._paths(Path(tmp))
+            agents.parent.mkdir()
+            old = _previous_bootstrap(managed)
+            section = b"\n" + MANUAL_PROGRESS.encode() + b"\n"
+            custom = section + "- Моё дополнение.\n".encode()
+            original = old + section * 2 + custom
+            agents.write_bytes(original)
+            manifest = {"managed_files": {}}
+            self._apply(agents=agents, state=state, manifest=manifest)
+            self.assertEqual(agents.read_bytes(), old + custom)
+            report = self._check(agents=agents, state=state, manifest=manifest)
+            self.assertEqual(_result(report, "global AGENTS.md").state, lib.STATE_OK)
+            self.assertEqual([p.read_bytes() for p in state.rglob("AGENTS.md")], [original])
+
+    def test_custom_progress_wins_before_and_after_install(self) -> None:
+        for installed in (False, True):
+            with self.subTest(installed=installed), tempfile.TemporaryDirectory() as tmp:
+                agents, managed, state = self._paths(Path(tmp))
+                manifest = {"managed_files": {}}
+                if installed:
+                    self._apply(agents=agents, state=state, manifest=manifest)
+                else:
+                    agents.parent.mkdir()
+                    agents.write_bytes(_previous_bootstrap(managed))
+                local = ("\n" + MANUAL_PROGRESS + "\n- Особое правило пользователя.\n").encode()
+                agents.write_bytes(agents.read_bytes() + local)
+                self._apply(agents=agents, state=state, manifest=manifest)
+                self.assertEqual(agents.read_bytes(), b"# Global OpenCode instructions\n\n" * installed
+                                 + _previous_bootstrap(managed) + local)
+                self.assertEqual(_result(self._check(agents=agents, state=state, manifest=manifest),
+                                         "global AGENTS.md").state, lib.STATE_OK)
+
+    def test_unknown_bootstrap_is_not_replaced_during_progress_upgrade(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            agents, managed, state = self._paths(Path(tmp))
+            agents.parent.mkdir()
+            old = _previous_bootstrap(managed).replace(b"Never expose", b"Never log")
+            original = old + b"\n" + MANUAL_PROGRESS.encode()
+            agents.write_bytes(original)
+            reported = self._apply(agents=agents, state=state, manifest={"managed_files": {}}, force=True)
+            self.assertEqual(_result(reported, "global AGENTS.md").state, lib.STATE_CONFLICT)
+            self.assertEqual(agents.read_bytes(), original)
+            self.assertFalse(managed.exists())
+
     def test_current_template_updates_owned_instructions_without_touching_user_agents(self) -> None:
         template = (Path(__file__).resolve().parents[1] / "templates" / "AGENTS.md").read_bytes()
         with tempfile.TemporaryDirectory() as tmp:
