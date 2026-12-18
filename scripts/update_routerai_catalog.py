@@ -383,12 +383,17 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--verify-generated", action="store_true")
     parser.add_argument("--input", type=Path)
     parser.add_argument("--prices-output", type=Path, help="Build an unpublished consumer candidate from this same fetch")
+    parser.add_argument("--keep-catalog-on-price-ceiling", action="store_true",
+                        help="Write only the model catalog and exit 3 if a reviewed tariff limit is exceeded")
     parser.add_argument("--endpoint-input", type=Path, help="Offline endpoint fixtures; requires --input")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.keep_catalog_on_price_ceiling and not args.prices_output:
+        _emit("--keep-catalog-on-price-ceiling requires --prices-output", stream=sys.stderr)
+        return 2
     if args.prices_output and (not args.write or bool(args.input) != bool(args.endpoint_input)):
         _emit("--prices-output requires --write; offline use requires both --input and --endpoint-input", stream=sys.stderr)
         return 2
@@ -410,14 +415,21 @@ def main(argv: list[str] | None = None) -> int:
             payload, policy, old_snapshot, config, template, observed_at=observed_at
         )
         prices_candidate = None
+        price_ceiling_exceeded = False
         if args.prices_output:
             try:
-                from scripts.routerai_prices import build_candidate, collect_endpoints
+                from scripts.routerai_prices import PriceCeilingError, build_candidate, collect_endpoints
             except ModuleNotFoundError:
-                from routerai_prices import build_candidate, collect_endpoints
+                from routerai_prices import PriceCeilingError, build_candidate, collect_endpoints
             export_policy = _load(ROOT / "templates/routerai_prices_policy.json")
             endpoints = _load(args.endpoint_input) if args.endpoint_input else collect_endpoints(export_policy, _fetch, live=snapshot["models"])
-            prices_candidate = build_candidate(snapshot["models"], endpoints, export_policy, checked_at=observed_at)
+            try:
+                prices_candidate = build_candidate(snapshot["models"], endpoints, export_policy, checked_at=observed_at)
+            except PriceCeilingError as exc:
+                if not args.keep_catalog_on_price_ceiling:
+                    raise
+                price_ceiling_exceeded = True
+                _emit(f"RouterAI prices blocked: {exc}", stream=sys.stderr)
     except (CatalogError, ValueError) as exc:
         _emit(f"RouterAI catalog update failed: {exc}", stream=sys.stderr)
         return 2
@@ -438,6 +450,8 @@ def main(argv: list[str] | None = None) -> int:
     for path in changed:
         path.write_text(outputs[path], encoding="utf-8", newline="\n")
         _emit(f"updated: {_label(path)}")
+    if price_ceiling_exceeded:
+        return 3
     if prices_candidate is not None:
         args.prices_output.write_text(_render(prices_candidate), encoding="utf-8", newline="\n")
     return 0
