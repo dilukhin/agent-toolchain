@@ -189,11 +189,18 @@ def exercise(api, host, root, index, mode):
     gate = host.current = Gate(session, spec, mode)
     prompts = 0
     try:
-        if mode == "shell":
+        if mode in ("shell", "windows_shell"):
             (root / "input.txt").write_bytes(stdin.encode())
             # Контроль для одной и той же подготовленной строки POSIX. Не исправляем её после ошибки.
             argv = [PY.as_posix(), "-I", WITNESS.as_posix(), *args]
             command = shlex.join(argv) + " < input.txt"
+            if mode == "windows_shell":
+                # Другой контроль с кавычками PowerShell и командной строкой Windows.
+                def literal(word):
+                    return "'" + word.replace("'", "''") + "'"
+                args_text = subprocess.list2cmdline(["-I", str(WITNESS), *args])
+                command = ("Start-Process -Wait -NoNewWindow -FilePath " + literal(str(PY))
+                           + " -ArgumentList " + literal(args_text) + " -RedirectStandardInput input.txt")
             CALLS[:] = [("shell", {"command": command})]
         else:
             value = {**spec, "timeout_seconds": 6} if mode == "tamper" else spec
@@ -203,8 +210,8 @@ def exercise(api, host, root, index, mode):
         while time.monotonic() < deadline:
             for req in api(route + "/permission")["data"]:
                 prompts += 1
-                if mode == "shell":
-                    check(req["action"] == "shell" and prompts == 1, "неожиданный контрольный запрос")
+                if mode in ("shell", "windows_shell"):
+                    check(req["action"] == "shell" and prompts == 1 and req["resources"] == [command], "неожиданный контрольный запрос")
                     api(route + "/permission/" + req["id"] + "/reply", {"decision": "once"})
                 else:
                     gate.decision(api, route, req)
@@ -236,7 +243,7 @@ def exercise(api, host, root, index, mode):
                 check(exc.code == "CONTINUATION_CONSUMED", "повтор")
             else:
                 raise RuntimeError("повтор разрешён")
-        elif mode != "shell":
+        elif mode not in ("shell", "windows_shell"):
             check(count == 0 and not exact and prompts == int(mode != "tamper"), "защита")
             if mode == "revoke":
                 check(gate.used, "отзыв не проверен")
@@ -297,6 +304,8 @@ def main(binary):
                     exercise(api, host, project, 0, mode)
                 for index in range(len(CASES)):
                     exercise(api, host, project, index, "shell")
+                    if os.name == "nt":
+                        exercise(api, host, project, index, "windows_shell")
             with server(command, project, proxied) as api:
                 from setup_project_preview import layers
                 layers(api, False)
