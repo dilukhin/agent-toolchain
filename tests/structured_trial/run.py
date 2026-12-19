@@ -1,7 +1,6 @@
 """Испытательный профиль. Только фиксированные учебные действия в одноразовой среде."""
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -18,7 +17,8 @@ from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT / "tests"), str(ROOT / "trial-safe/src"), str(ROOT / "trial-policy/tools")]
+sys.path[:0] = [str(HERE), str(ROOT), str(ROOT / "tests"), str(ROOT / "trial-safe/src"), str(ROOT / "trial-policy/tools")]
+from script_gate import CODE
 from agent_safe.adapters.exec_adapter import _run
 from agent_safe.core.process_spec import checked_path, identity, directory_identity, read_regular, strict_object, validate_spec
 from agent_safe.core.rollback import PreparedProcess, PreparedArtifact, digest, encoded
@@ -55,10 +55,35 @@ def request(root, args, stdin):
                 stdin_utf8=stdin, timeout_seconds=5)
 
 
+def script_input(key, spec):
+    text = WITNESS.read_text(encoding="utf-8") if key == "python" else CODE[key]
+    return {k: spec[k] for k in ("cwd", "stdin_utf8", "timeout_seconds")} | {"code": text, "argv": spec["argv"][2:]}
+
+
+SCRIPTS = ("python", "bash", "powershell")
+
+
 class Gate:
     """Решение появляется только в обработчике штатного запроса на одно действие."""
     def __init__(self, session, spec, mode):
         self.session, self.spec, self.mode = session, spec, mode
+        self.tool = "trial_" + mode if mode in SCRIPTS else "process_spec"
+        self.expected_input = script_input(mode, spec) if mode in SCRIPTS else spec
+        self.dependencies = [WITNESS]
+        if mode in ("powershell", "bash"):
+            file = Path(spec["cwd"]).parent / ("sample.ps1" if mode == "powershell" else "sample.sh")
+            with file.open("xb") as out:
+                out.write(CODE[mode].encode())
+            if mode == "powershell":
+                interpreter = Path(shutil.which("pwsh")).resolve(strict=True)
+            elif os.name == "nt":
+                interpreter = Path(os.environ["ProgramFiles"]) / "Git/bin/bash.exe"
+            else:
+                interpreter = Path("/usr/bin/bash").resolve(strict=True)
+            driver = HERE / "script_gate.py"
+            self.dependencies = [driver, file]
+            self.spec = dict(spec, argv=["-I", str(driver), mode, str(interpreter),
+                digest(read_regular(interpreter, 64 << 20)), str(file), *spec["argv"][2:]])
         self.lock = threading.Lock()
         self.pending = self.binding = self.resource = self.body = None
         self.replied = threading.Event()
@@ -69,22 +94,29 @@ class Gate:
             ttl_seconds=30, capacity=1)
 
     def acquire(self, binding):
-        value = self.body["input"]
-        check(value == self.spec and binding is self.binding, "подмена")
+        value = self.spec
+        check(self.body["input"] == self.expected_input and binding is self.binding, "подмена")
         validate_spec(dict(value, schema_version=1, shell=False), set())
-        check(PY == Path(value["program"]) and value["argv"][:2] == ["-I", str(WITNESS)], "программа")
-        raw = read_regular(WITNESS)
-        item = PreparedArtifact("fixture", str(WITNESS), len(raw), digest(raw), tuple(identity(checked_path(WITNESS))))
+        check(PY == Path(value["program"]) and value["argv"][:2] == ["-I", str(self.dependencies[0])], "программа")
+        items = []
+        for i, file in enumerate(self.dependencies):
+            raw = read_regular(file)
+            if self.mode in SCRIPTS and file == self.dependencies[-1]:
+                check(raw.decode().replace("\r\n", "\n") == self.body["input"]["code"], "подмена кода")
+            items.append(PreparedArtifact("fixture" + str(i), str(file), len(raw), digest(raw),
+                                          tuple(identity(checked_path(file)))))
+        if len(items) == 2:
+            check(digest(read_regular(Path(value["argv"][3]), 64 << 20)) == value["argv"][4], "интерпретатор")
         return PreparedProcess(binding.source_txn_id, binding.attempt_txn_id, "process",
             digest(encoded([self.body, dict(os.environ), "trial-main", digest(read_regular(PY, 64 << 20))])),
             str(PY), tuple(value["argv"]), value["cwd"], value["timeout_seconds"], value["stdin_utf8"],
-            tuple(identity(checked_path(PY))), tuple(directory_identity(Path(value["cwd"]))), (item,))
+            tuple(identity(checked_path(PY))), tuple(directory_identity(Path(value["cwd"]))), tuple(items))
 
     def submit(self, route, body):
         if route == "/prepare":
             with self.lock:
-                check(self.pending is None and set(body) == {"input", "session", "message", "id"}
-                      and body["input"] == self.spec and body["session"] == self.session, "вход")
+                check(self.pending is None and body.get("name") == self.tool and set(body) == {"name", "input", "session", "message", "id"}
+                      and body["input"] == self.expected_input and body["session"] == self.session, "вход")
                 check(all(type(body[k]) is str and 0 < len(body[k]) < 256 for k in ("message", "id")), "вызов")
                 self.body = body
                 self.binding = CallBinding(self.session, body["id"], "20261219-120000-" + secrets.token_hex(4),
@@ -99,14 +131,14 @@ class Gate:
             self.used = True
             projection = self.execution.consume(self.pending.continuation, self.binding)
             check(projection == self.pending.projection, "снимок")
-            value = self.body["input"]
+            value = self.spec
             result = _run([value["program"], *value["argv"]], Path(value["cwd"]),
                           timeout=value["timeout_seconds"], structured=True, stdin_utf8=value["stdin_utf8"])
             # Квитанция не включает команду и ввод.
             return {k: result[k] for k in ("outcome", "returncode", "stdout", "stderr") if k in result}
 
     def decision(self, api, route, req):
-        check(self.resource and req["action"] == "process_spec" and req["resources"] == [self.resource]
+        check(self.resource and req["action"] == self.tool and req["resources"] == [self.resource]
               and not self.replied.is_set(), "чужой запрос")
         answer = "reject" if self.mode == "reject" else "once"
         api(route + "/permission/" + req["id"] + "/reply", {"decision": answer})
@@ -149,6 +181,8 @@ def exercise(api, host, root, index, mode):
     for name in ("receipt", "count"):
         (root / name).unlink(missing_ok=True)
     spec = request(root, args, stdin)
+    if mode in SCRIPTS:
+        spec["timeout_seconds"] = 15
     session = api("/api/session", {"agent": "build", "model": {"providerID": "fixture", "id": "fixture"},
                                   "location": {"directory": str(root)}})["data"]["id"]
     route = "/api/session/" + session
@@ -163,7 +197,7 @@ def exercise(api, host, root, index, mode):
             CALLS[:] = [("shell", {"command": command})]
         else:
             value = {**spec, "timeout_seconds": 6} if mode == "tamper" else spec
-            CALLS[:] = [("process_spec", value)]
+            CALLS[:] = [(gate.tool, gate.expected_input if mode in SCRIPTS else value)]
         api(route + "/prompt", {"text": "Выполни единственное учебное действие."})
         deadline = time.monotonic() + 40
         while time.monotonic() < deadline:
@@ -185,13 +219,17 @@ def exercise(api, host, root, index, mode):
         state = tools[0]["state"]
         count = len(contents(root / "count"))
         exact = contents(root / "receipt") == expected(args, stdin)
+        if mode in ("bash", "powershell"):
+            exact = state["status"] == "completed" and json.loads(
+                next(i["text"] for i in state["content"] if "text" in i)) == dict(
+                    outcome="exited", returncode=7, stdout="\n".join(args) + "\n" + stdin, stderr="err\r\n")
         print("SPEC", json.dumps(dict(mode=mode, case=index, first=exact, starts=count,
               extra=max(0, count - 1), corrections=0, requests=prompts, human=None,
               completed=state["status"] == "completed")), flush=True)
-        if mode == "spec":
+        if mode == "spec" or mode in SCRIPTS:
             check(exact and count == prompts == 1 and gate.used and state["status"] == "completed", "передача")
             reply = json.loads(next(i["text"] for i in state["content"] if "text" in i))
-            check(reply == dict(outcome="exited", returncode=7, stdout="выход\n", stderr="ошибка\r\n"), "вывод")
+            check(mode in ("bash", "powershell") or reply == dict(outcome="exited", returncode=7, stdout="выход\n", stderr="ошибка\r\n"), "вывод")
             try:
                 gate.execution.consume(gate.pending.continuation, gate.binding)
             except AuthorizationError as exc:
@@ -208,6 +246,8 @@ def exercise(api, host, root, index, mode):
     finally:
         host.current = None
         gate.host.close()
+        if len(gate.dependencies) == 2:
+            gate.dependencies[1].unlink()
         api(route, method="DELETE")
 
 
@@ -243,7 +283,7 @@ def main(binary):
         config = Path(env["XDG_CONFIG_HOME"]) / "opencode/opencode.json"
         config.parent.mkdir(parents=True)
         config.write_text(json.dumps({"provider": provider, "permission": {"*": "deny", "shell": "ask",
-            "process_spec": "ask"}}))
+            "process_spec": "ask", **{"trial_" + s: "ask" for s in SCRIPTS}}}))
         _, command = guarded_opencode_target()
         with project_probe_environment() as proxied:
             overlay = dict(proxied, OPENCODE_CONFIG_CONTENT=json.dumps({"plugins": [{"package": str(package)}],
@@ -251,6 +291,8 @@ def main(binary):
             with server(command, project, overlay) as api:
                 for index in range(len(CASES)):
                     exercise(api, host, project, index, "spec")
+                for mode in SCRIPTS:
+                    exercise(api, host, project, 0, mode)
                 for mode in ("reject", "revoke", "tamper"):
                     exercise(api, host, project, 0, mode)
                 for index in range(len(CASES)):
