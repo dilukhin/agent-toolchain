@@ -172,27 +172,86 @@ def git_plan(root, expected=0):
     return plan
 
 
-def check_planned_task(api, root, plan):
+def seed_project_answers(api, root):
+    # Только в одноразовой установке, в отдельном сеансе между двумя сериями.
+    session = api("/api/session", {"agent": "build", "location": {"directory": str(root)}})["data"]["id"]
+    route = f"/api/session/{session}"
+    try:
+        for action, resource in (("grep", "sample"), ("edit", "sample.txt")):
+            row = api(route + "/permission", {"agent": "build", "action": action,
+                                              "resources": [resource], "save": [resource]})["data"]
+            assert row["effect"] == "ask" and re.fullmatch(r"per_[a-zA-Z0-9_-]+", row["id"])
+            pending = api(route + "/permission")["data"]
+            assert len(pending) == 1 and pending[0]["id"] == row["id"]
+            assert pending[0]["action"] == action and pending[0]["resources"] == [resource]
+            assert pending[0]["save"] == [resource]
+            api(f"{route}/permission/{row['id']}/reply", {"decision": "always"})
+            assert not api(route + "/permission")["data"]
+    finally:
+        api(route, method="DELETE")
+
+
+def check_planned_task(api, root, plan, *, active, repeated):
     from opencode_v2_fixture_task import CALLS
     from setup_project_preview import decisions
 
     sample = root / "sample.txt"
     original = sample.read_bytes()
-    direct, _ = decisions(api, root, sample.name, candidate=True)
-    assert direct["git_status"] == plan["direct_shell"]["short"] == "ask"
-    assert direct["branch_status"] == plan["direct_shell"]["branch"] == "ask"
+    assert original == b"sample\n"
+    direct, _ = decisions(api, root, sample.name, candidate=active)
+    side = "proposed" if active else "current"
+    if active:
+        assert direct["git_status"] == plan["direct_shell"]["short"] == "ask"
+        assert direct["branch_status"] == plan["direct_shell"]["branch"] == "ask"
     for key in ("protected", "destructive", "outside", "compound"):
-        assert direct[key] == plan["cases"][key]["proposed"]
+        assert direct[key] == plan["cases"][key][side]
+    expected = [] if active or repeated else ["grep", "edit"]
     saved = CALLS[2]
+    counts = {}
     try:
         for key, mode in (("git_status", "short"), ("branch_status", "branch")):
-            assert all(plan["cases"][k]["proposed"] == "allow" for k in ("read", "search", key, "edit", "verify"))
-            CALLS[2] = ("git_status", {"mode": mode})
-            run_task(api, root, "git-plan-" + mode)
+            assert all(plan["cases"][k][side] == "allow" for k in ("read", key, "verify"))
+            assert all(plan["cases"][k][side] == ("ask" if expected else "allow") for k in ("search", "edit"))
+            command = "git status --short" + (" --branch" if mode == "branch" else "")
+            CALLS[2] = ("git_status", {"mode": mode}) if active else ("shell", {"command": command})
+            phase = "saved" if repeated else "first"
+            counts[mode] = run_task(api, root, f"git-plan-{phase}-{side}-{mode}", git_mode=mode, expected=expected)
             sample.write_bytes(original)
     finally:
         CALLS[2] = saved
         sample.write_bytes(original)
+    return counts
+
+
+def compare_git_tasks(command, root, env, overlay, registry, plan):
+    from setup_project_preview import layers, server
+
+    original = registry.read_bytes()
+    for repeated in (False, True):
+        if repeated:
+            with server(command, root, env) as api:
+                layers(api, False)
+                seed_project_answers(api, root)
+            plan = git_plan(root)
+            assert not plan["new_allows"] and not plan["extra_asks"]
+        assert plan["git_read_confirmed"] and not plan["profile_enabled"]
+        with server(command, root, env) as api:
+            stamp = layers(api, False)
+            check_registry_rules(api, root, registry, active=False)
+            baseline = check_planned_task(api, root, plan, active=False, repeated=repeated)
+            assert layers(api, False) == stamp
+        with server(command, root, overlay) as api:
+            assert layers(api, True) == stamp
+            check_registry_rules(api, root, registry, active=True)
+            candidate = check_planned_task(api, root, plan, active=True, repeated=repeated)
+            assert layers(api, True) == stamp
+        # Возвращаемся к исходным правилам с новым процессом и тем же хранилищем.
+        assert git_plan(root) == plan and registry.read_bytes() == original and not location(root)[1].exists()
+        for mode in ("short", "branch"):
+            assert candidate[mode] <= baseline[mode]
+            print(json.dumps({"paired_git": mode, "prior_answers": repeated, "tools_per_task": 5,
+                              "replies_before": baseline[mode], "replies_after": candidate[mode],
+                              "restored": True, "ui_cards": None, "human": None, "interruptions": None}), flush=True)
 
 
 def check_installed_status(core, root, registry, report):
@@ -216,17 +275,14 @@ def check_installed_status(core, root, registry, report):
         subprocess.run([sys.executable, "-I", "-B", "-S", "-c", PREPARE_STATUS, str(core), str(root), package],
                        cwd=core, check=True, timeout=30)
         _, command = guarded_opencode_target()
-        with server(command, root, env) as api:
-            layers(api, False)
-            check_registry_rules(api, root, registry, active=False)
-        env["OPENCODE_CONFIG_CONTENT"] = json.dumps({
+        overlay = env.copy()
+        overlay["OPENCODE_CONFIG_CONTENT"] = json.dumps({
             "plugins": [{"package": package, "options": {"root": str(root), "agent": "build"}}],
             "policies": [{"action": "experimental.permission.save", "resource": name, "effect": "deny"}
                          for name in ("git_status:*", "shell:git status*", "edit:*")]})
-        with server(command, root, env) as api:
+        compare_git_tasks(command, root, env, overlay, registry, plan)
+        with server(command, root, overlay) as api:
             stamp = layers(api, True)
-            check_registry_rules(api, root, registry, active=True)
-            check_planned_task(api, root, plan)
             for mode in before["cases"]:
                 check_status_call(api, root, mode, allowed=True)
             assert registry.read_bytes() == saved
