@@ -10,7 +10,7 @@ from run_opencode_v2_permissions import LEGACY, wait_for_agent
 import proxy_tools
 from project_profile_launch import location
 from setup_inventory import guarded_opencode_target
-from setup_project_git import COMMANDS, permissions
+from setup_project_git import COMMANDS, permissions, rule_shape
 from setup_project_preview import decisions, layers, server
 from setup_workspace_trust import _change, observe_workspace, WorkspaceTrustProvider
 
@@ -28,17 +28,7 @@ def exact_rules(root, consent, rules, original, limited):
     trust = WorkspaceTrustProvider().lookup(workspace)
     if not trust or "git_read" not in trust["scopes"]:
         return []
-    if not rules or not any(r == {"action": "*", "resource": "*", "effect": "ask"} for r in rules):
-        return []
-    for rule in rules:
-        action = rule["action"]
-        if action == "*":
-            if rule["resource"] != "*" or rule["effect"] not in ("ask", "allow"):
-                return []
-        elif not re.fullmatch(r"[a-zA-Z0-9_.-]+", action) or action.lower() == "git_status":
-            return []
-    expected = {mode: {"shell": "allow", "git_status": "ask"} for mode in COMMANDS}
-    if original != expected or limited != expected:
+    if rule_shape(rules, original, limited) != "general_candidate":
         return []
     return [{"action": "git_status", "resource": mode, "effect": "allow"} for mode in COMMANDS]
 
@@ -96,7 +86,18 @@ def exercise_consent(core, parent, registry, config, provider, prepare, git_plan
     config.write_bytes(fixture)
     try:
         # Воспроизводим только наблюдаемые решения. Рабочие настройки не копируются.
-        initial = git_plan(root)
+        initial = git_plan(root, check_source=True)
+        assert initial.pop("git_rule_shape") == "general_candidate"
+        assert initial == git_plan(root)
+        for effect in ("ask", "deny"):
+            targeted = json.loads(fixture)
+            targeted["permission"]["git_status"] = effect
+            config.write_text(json.dumps(targeted), encoding="utf-8")
+            probe = git_plan(root, check_source=True)
+            assert probe["git_rule_shape"] == "tool_rule"
+            assert all(row["permissions"] == effect for row in probe["git_checks"].values())
+        config.write_bytes(fixture)
+        print("Отдельные правила запроса и запрета git_status распознаны", flush=True)
         assert not initial["git_read_confirmed"] and not initial["profile_enabled"]
         assert initial["extra_asks"] == ["git_status", "branch_status"] and initial["new_allows"] == ["edit"]
         assert not initial["two_checks_ask"] and initial["restored_allows"] == initial["extra_asks"]

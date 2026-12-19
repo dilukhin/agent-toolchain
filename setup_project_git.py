@@ -174,7 +174,54 @@ def transition(git, baseline, ordinary, limited):
     }
 
 
-def inspect(root, *, filename=None):
+RULE_LABELS = {
+    "tool_rule": "Есть отдельное правило git_status. Не заменяйте его общим согласием.",
+    "general_candidate": "Оба запроса согласуются с общим правилом. Отдельных правил git_status не обнаружено.",
+    "different_decisions": "Решения отличаются от случая с двумя запросами и разрешённой оболочкой.",
+    "unknown": "Не удалось однозначно определить вид правил.",
+}
+
+
+def rule_shape(rules, original, limited):
+    """Только признак для диагностики. Не вычисляет разрешение и не возвращает исходные строки."""
+    if not isinstance(rules, list):
+        return "unknown"
+    fallback = specific = False
+    for rule in rules:
+        if (not isinstance(rule, dict) or set(rule) != {"action", "resource", "effect"}
+                or not isinstance(rule["action"], str) or not isinstance(rule["resource"], str)
+                or not rule["resource"] or rule["effect"] not in ("allow", "ask", "deny")):
+            return "unknown"
+        action = rule["action"]
+        if action == "*":
+            if rule["resource"] != "*" or rule["effect"] == "deny":
+                return "unknown"
+            fallback = rule["effect"] == "ask"
+        elif not re.fullmatch(r"[a-zA-Z0-9_.-]+", action):
+            return "unknown"
+        elif action.lower() == "git_status":
+            specific = True
+    if specific:
+        return "tool_rule"
+    expected = {mode: {"shell": "allow", "git_status": "ask"} for mode in COMMANDS}
+    if original != expected or limited != expected:
+        return "different_decisions"
+    return "general_candidate" if fallback else "unknown"
+
+
+def checked_rules(api, stamp):
+    # Сверяем именно те правила и сохранённые решения, по которым получен прогноз.
+    agents = api("/api/agent")["data"]
+    matches = [a["permissions"] for a in agents if a["id"] == "build"]
+    require(len(matches) == 1)
+    rules = matches[0]
+    saved = api("/api/permission/saved")["data"]
+    require(hashlib.sha256(json.dumps([rules, saved], sort_keys=True).encode()).hexdigest() == stamp)
+    return rules
+
+
+def inspect(root, *, filename=None, check_source=False):
+    require(not check_source or filename is not None)
     require(sys.platform in ("win32", "linux") and platform.machine().lower() in ("amd64", "x86_64"))
     initial = conditions(root)
     if filename is not None:
@@ -188,6 +235,8 @@ def inspect(root, *, filename=None):
         require(profile.version_number(version) == "2.4.6")
         with server(command, root, env) as api:
             original, stamp = permissions(api, root)
+            if check_source:
+                rules = checked_rules(api, stamp)
             if filename is not None:
                 baseline, same = decisions(api, root, sample[0], candidate=False)
                 require(same == stamp)
@@ -213,7 +262,10 @@ def inspect(root, *, filename=None):
             proposed, same = decisions(api, root, sample[0], candidate=True, check_save=True)
             require(same == stamp)
         require(conditions(root) == initial and sample_file(root, filename) == sample)
-        return transition(git, baseline, ordinary, proposed)
+        report = transition(git, baseline, ordinary, proposed)
+        if check_source:
+            report["git_rule_shape"] = rule_shape(rules, original, limited)
+        return report
 
 
 def print_plan(report):
@@ -224,6 +276,9 @@ def print_plan(report):
     print("Прогноз для отдельного запуска OpenCode 2.4.6 с профилем и ограничением Always.")
     if not report["git_read_confirmed"]:
         print("Доверие git_read не подтверждено. Чтение Git недоступно. Прогноз условный.")
+    if "git_rule_shape" in report:
+        print(RULE_LABELS[report["git_rule_shape"]])
+        print("Проверены видимые правила агента build. Источник конкретного ответа не установлен.")
     print("В двух строках Git сравниваем команду оболочки с отдельным инструментом git_status.")
     print(f"{'Действие':42} {'Сейчас':14} {'Прогноз'}")
     for key, row in report["cases"].items():
@@ -241,10 +296,10 @@ def print_plan(report):
     print("Настройки не изменены. Инструмент не подключён. Команда enable включает обычный профиль.")
 
 
-def run_preview(workspace, as_json, filename=None):
+def run_preview(workspace, as_json, filename=None, *, check_source=False):
     mode = "git-preview" if filename is None else "git-plan"
     try:
-        report = inspect(workspace.resolve(strict=True), filename=filename)
+        report = inspect(workspace.resolve(strict=True), filename=filename, check_source=check_source)
     except (OSError, ValueError, TypeError, LookupError, AttributeError, RuntimeError,
             http.client.HTTPException, subprocess.SubprocessError):
         if as_json:

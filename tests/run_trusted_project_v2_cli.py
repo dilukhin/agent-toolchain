@@ -160,8 +160,9 @@ def check_status_call(api, root, mode, *, allowed):
         api(route, method="DELETE")
 
 
-def git_plan(root, expected=0):
-    raw = cli(root, "git-plan", "--file", "sample.txt", "--json", expected=expected)
+def git_plan(root, expected=0, *, check_source=False):
+    flags = ["--check-source"] if check_source else []
+    raw = cli(root, "git-plan", "--file", "sample.txt", "--json", *flags, expected=expected)
     assert raw.isascii() and all(item not in raw for item in ("sample.txt", "--accept", "binding", "sha256", "layers"))
     plan = json.loads(raw)
     if expected:
@@ -169,6 +170,7 @@ def git_plan(root, expected=0):
     else:
         assert plan["mode"] == "git-plan" and not plan["tool_enabled"] and plan["ui_prompts"] is None
         assert len(plan["cases"]) == 10 and not plan["unknown_cases"]
+        assert ("git_rule_shape" in plan) == check_source
     return plan
 
 
