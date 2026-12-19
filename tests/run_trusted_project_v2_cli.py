@@ -140,6 +140,22 @@ def main(binary):
                 sample.write_bytes(b"sample\n")
                 before = cli(project, "preview", *args)
                 token = re.search(r"--accept ([0-9a-f]{64})", before)[1]
+                assert json.loads(cli(project, "status", "--json")) == {
+                    "schema": 1, "mode": "status", "enabled": False}
+                failed = cli(project, "preview", "--file", "missing-private.txt", "--json", expected=2)
+                assert json.loads(failed) == {"schema": 1, "mode": "preview", "error": "unverified"}
+                raw = cli(project, "preview", *args, "--json")
+                assert raw.isascii() and all(s not in raw for s in ("sample.txt", "--accept", token, "layers", "workspace"))
+                report = json.loads(raw)
+                assert not report["enabled"] and not report["check_always"] and len(report["cases"]) == 9
+                assert report["unknown_cases"] == [
+                    key for key, pair in report["cases"].items() if "unknown" in pair.values()
+                ]
+                assert all(report[k] is None for k in ("ui_cards", "human", "interruptions"))
+                assert all(report["cases"][k]["after"] == "deny" for k in ("protected", "destructive"))
+                if stage == "legacy":
+                    assert report["cases"]["edit"] == {"before": "ask", "after": "allow"}
+                    assert "edit" in report["new_allows"]
                 assert not receipt.exists()
                 if stage == "clean":
                     entry = public / ("opencode-proxied.cmd" if os.name == "nt" else "opencode-proxied")
@@ -150,6 +166,7 @@ def main(binary):
                     old.rename(entry)
                 cli(project, "enable", *args, "--accept", token)
                 stamp = (receipt.read_bytes(), receipt.stat().st_mtime_ns)
+                assert json.loads(cli(project, "status", "--json"))["enabled"] is True
                 assert "включён" in cli(project, "enable", *args, "--accept", token)
                 assert (receipt.read_bytes(), receipt.stat().st_mtime_ns) == stamp
                 assert "выключен" in cli(sibling, "status")
@@ -181,6 +198,23 @@ def main(binary):
                 assert req["effect"] == "ask"
                 api(f"{route}/{req['id']}/reply", {"decision": "always"})
             assert re.search(r"Изменить строку в файле\s+разрешено\s+разрешено", cli(project, "preview", *args))
+            version = subprocess.check_output([str(exe), "--version"], text=True).strip()
+            if version.endswith("2.4.6"):
+                probe = cli(project, "preview", *args, "--check-always")
+                assert "--accept" not in probe and "Дополнительные запросы" in probe
+                assert re.search(r"Изменить строку в файле\s+разрешено\s+разрешено\s+разрешено", probe)
+                assert re.search(r"git status --short --branch\s+разрешено\s+запрос\s+запрос", probe)
+                report = json.loads(cli(project, "preview", *args, "--check-always", "--json"))
+                assert len(report["profile_only"]) == 10 and report["profile_only"]["branch_status"] == "ask"
+                assert "branch_status" in report["profile_extra_asks"] and not report["limit_extra_asks"]
+                assert not report["unknown_cases"] and "sample.txt" not in json.dumps(report)
+                assert report["check_always"] and "branch_status" in report["extra_asks"]
+                assert len(report["cases"]) == 10 and report["cases"]["edit"]["before"] == "allow"
+                assert not receipt.exists()
+                assert config.read_bytes() == contents
+                assert re.search(r"Изменить строку в файле\s+разрешено\s+разрешено", cli(project, "preview", *args))
+            else:
+                cli(project, "preview", *args, "--check-always", expected=2)
             cli(project, "enable", *args, "--accept", token, expected=2)
             assert not receipt.exists()
             local = project / "opencode.json"
