@@ -78,7 +78,7 @@ def run_task(api, project: Path, stage: str, *, git_mode=None, expected=None) ->
     if expected is None:
         expected = ["grep", "edit"] if stage == "legacy" else []
     allowed = {"grep": ["sample"], "edit": ["sample.txt"]}
-    if expected not in ([], ["grep", "edit"]) or git_mode not in (None, "short", "branch"):
+    if expected not in ([], ["edit"], ["grep", "edit"]) or git_mode not in (None, "short", "branch"):
         raise AssertionError("Неизвестный сценарий проверки")
     session = api("/api/session", {
         "agent": "build", "model": {"providerID": "fixture", "id": "fixture"},

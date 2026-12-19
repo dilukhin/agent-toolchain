@@ -5,6 +5,7 @@ on:
       - '.github/workflows/opencode_v2_project_permissions.yml'
       - 'tests/run_opencode_v2_permissions.py'
       - 'tests/opencode_v2_fixture_task.py'
+      - 'tests/opencode_v2_status_consent.py'
       - 'tests/fixtures/opencode_v2_legacy_bootstrap.json'
       - 'tests/run_trusted_project_v2_cli.py'
       - 'setup_project_*.py'
