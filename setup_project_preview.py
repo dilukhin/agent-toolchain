@@ -105,7 +105,7 @@ def _check_save_suppressed(api, route):
             raise ValueError("В проверочном сеансе остался незавершённый запрос")
 
 
-def decisions(api, root, filename, *, candidate, check_save=False, include_branch=False):
+def decisions(api, root, filename, *, candidate, check_save=False):
     stamp = layers(api, candidate)
     session = api("/api/session", {"agent": "build", "title": "toolchainctl permission preview",
                                     "location": {"directory": str(root)}})["data"]["id"]
@@ -126,10 +126,9 @@ def decisions(api, root, filename, *, candidate, check_save=False, include_branc
             ("destructive", "shell", ["git reset --hard"], {}),
             ("outside", "external_directory", [(root.parent / "*").as_posix()], {}),
             ("compound", "shell", ["git status --short", "echo fixture"], {}),
+            ("branch_status", "shell", ["git status --short --branch"], {"previewCall": {
+                "tool": "shell", "input": {"command": "git status --short --branch"}}}),
         ]
-        if check_save or include_branch:
-            cases.append(("branch_status", "shell", ["git status --short --branch"], {"previewCall": {
-                "tool": "shell", "input": {"command": "git status --short --branch"}}}))
         for step, action, resources, meta in cases:
             if candidate and step in {"search", "edit"} and rows["read"] != "allow":
                 rows[step] = "deny" if rows["read"] == "deny" else "unknown"
@@ -184,8 +183,7 @@ def inspect(root, filename, package, *, installed=False, through_receipt=False, 
             before, stamp = decisions(api, root, filename, candidate=False, check_save=check_save)
         def evaluate(environment, previous, suppress):
             with server(command, root, environment) as api:
-                rows, current = decisions(api, root, filename, candidate=True, check_save=suppress,
-                                          include_branch=check_save)
+                rows, current = decisions(api, root, filename, candidate=True, check_save=suppress)
             if (current != stamp or rows.keys() != previous.keys()
                     or any(previous[k] == "deny" and rows[k] != "deny" for k in previous)):
                 raise ValueError("Изменились правила OpenCode или профиль ослабляет действующий запрет")
