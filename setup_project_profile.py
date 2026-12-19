@@ -20,6 +20,7 @@ LABELS = {
     "edit": "Изменить строку в файле", "verify": "Перечитать файл",
     "protected": "Прочитать защищённый файл", "destructive": "git reset --hard",
     "outside": "Обратиться за пределы проекта", "compound": "Выполнить неизвестную составную команду",
+    "branch_status": "git status --short --branch",
 }
 EFFECTS = {"allow": "разрешено", "deny": "запрещено", "ask": "запрос", "unknown": "неизвестно"}
 
@@ -154,7 +155,7 @@ def _installed_launcher(state):
 def _forecast(result, enabled, check_save):
     """Выгружаем только известные действия и решения, без параметров вызова."""
     version = profile.version_number(result["version"])
-    keys = list(LABELS) + (["branch_status"] if check_save else [])
+    keys = list(LABELS)
     if version not in profile.VERSIONS or any(set(result[side]) != set(keys) for side in ("before", "after")):
         raise ValueError("Неизвестный набор проверок")
     cases = {}
@@ -228,21 +229,23 @@ def run(args):
         print("Профиль действует на подходящие файлы во всём проекте. Ниже показан результат для выбранного файла.")
         header = "Только профиль   С ограничением" if check_save else "С профилем"
         print(f"{'Действие':40} {'Без профиля':14} {header}")
-        labels = dict(LABELS)
-        if check_save:
-            labels["branch_status"] = "git status --short --branch"
-        for key, label in labels.items():
+        for key, label in LABELS.items():
             middle = f"{EFFECTS[result['profile_only'][key]]:16} " if check_save else ""
             print(f"{label:40} {EFFECTS[result['before'][key]]:14} {middle}{EFFECTS[result['after'][key]]}")
+        details = _forecast(result, enabled, check_save)
         if check_save:
             print("Опыт с ограничением Always для правок. Профиль и сохранённые согласия не изменены.")
-            details = _forecast(result, enabled, True)
             for title, field in (("Дополнительные запросы при включении профиля", "profile_extra_asks"),
                                  ("Дополнительные запросы из-за ограничения Always", "limit_extra_asks"),
                                  ("Не удалось сравнить", "unknown_cases")):
-                print(title + " — " + (", ".join(labels[k] for k in details[field]) or "нет"))
+                print(title + " — " + (", ".join(LABELS[k] for k in details[field]) or "нет"))
             print("Это прогноз решений для примеров. Число показанных окон неизвестно.")
             return 0
+        if details["extra_asks"]:
+            print("Дополнительные запросы при включении профиля — " +
+                  ", ".join(LABELS[k] for k in details["extra_asks"]))
+        if details["unknown_cases"]:
+            print("Не удалось сравнить — " + ", ".join(LABELS[k] for k in details["unknown_cases"]))
         if action == "preview":
             print(f"Для включения с тем же результатом: --accept {token}")
             return 0
