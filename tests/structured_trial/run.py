@@ -7,6 +7,7 @@ from pathlib import Path
 import secrets
 import shlex
 import shutil
+import socket
 import socketserver
 import subprocess
 import sys
@@ -30,6 +31,7 @@ from run_opencode_v2_permissions import isolated_env
 from test_proxy_public_integration import _SocksProbe
 from opencode_v2_fixture_task import local_model, CALLS
 
+COORDINATOR = None
 PY = Path(sys.executable).resolve()
 WITNESS = HERE / "witness.py"
 CASES = [(["alpha", "два слова", ""], "строка\n"),
@@ -141,6 +143,16 @@ class Gate:
         check(self.resource and req["action"] == self.tool and req["resources"] == [self.resource]
               and not self.replied.is_set(), "чужой запрос")
         answer = "reject" if self.mode == "reject" else "once"
+        if COORDINATOR is not None:
+            COORDINATOR.sendall(encoded([self.mode, self.resource]))
+            raw = COORDINATOR.recv(512)
+            observed = json.loads(raw) if raw else None
+            if observed != [self.resource, answer]:
+                answer = "reject"
+            if self.mode == "swap":
+                check(observed and observed[0] != self.resource and observed[1] == "once", "нет подмены")
+            if self.mode == "disconnect":
+                check(not raw, "нет обрыва")
         api(route + "/permission/" + req["id"] + "/reply", {"decision": answer})
         if answer == "once":
             self.host.approve_once(self.pending.continuation, self.binding,
@@ -245,6 +257,8 @@ def exercise(api, host, root, index, mode):
                 raise RuntimeError("повтор разрешён")
         elif mode not in ("shell", "windows_shell"):
             check(count == 0 and not exact and prompts == int(mode != "tamper"), "защита")
+            if mode in ("swap", "disconnect"):
+                check(not gate.used and gate.replied.is_set(), "отсутствие решения")
             if mode == "revoke":
                 check(gate.used, "отзыв не проверен")
         else:
@@ -258,10 +272,17 @@ def exercise(api, host, root, index, mode):
         api(route, method="DELETE")
 
 
-def main(binary):
+def main(binary, isolated):
+    global COORDINATOR
     check(os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted" and os.getenv("GITHUB_ACTIONS") == "true",
           "требуется одноразовая среда")
     with tempfile.TemporaryDirectory() as temp, local_model() as provider, ExitStack() as stack:
+        if isolated:
+            check(not os.access(ROOT, os.W_OK) and not Path(os.environ["TRIAL_OWNER_MARKER"]).exists()
+                  and not os.access(binary, os.W_OK), "граница среды")
+            COORDINATOR = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET))
+            COORDINATOR.settimeout(20)
+            COORDINATOR.connect("/decision/control")
         root = Path(temp).resolve()
         project, home, package = root / "trial project", root / "home", root / "package"
         package.mkdir()
@@ -269,7 +290,13 @@ def main(binary):
         env = isolated_env(home)
         exe = home / ".opencode/bin" / binary.name
         exe.parent.mkdir(parents=True)
-        shutil.copy2(binary, exe)
+        if isolated:
+            # Один файл программы смонтирован для чтения. Точка входа хранится внутри HOME.
+            exe.parent.rmdir()
+            exe.parent.symlink_to(binary.parent, target_is_directory=True)
+            check(exe.samefile(binary), "образ программы")
+        else:
+            shutil.copy2(binary, exe)
         host = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         host.prefix, host.current = "/" + secrets.token_hex(32), None
         socks = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _SocksProbe)
@@ -302,6 +329,9 @@ def main(binary):
                     exercise(api, host, project, 0, mode)
                 for mode in ("reject", "revoke", "tamper"):
                     exercise(api, host, project, 0, mode)
+                if isolated:
+                    for mode in ("swap", "disconnect"):
+                        exercise(api, host, project, 0, mode)
                 for index in range(len(CASES)):
                     exercise(api, host, project, index, "shell")
                     if os.name == "nt":
@@ -317,4 +347,5 @@ def main(binary):
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]).resolve())
+    check(sys.argv[2:] in ([], ["--isolated-trial"]), "вариант запуска")
+    main(Path(sys.argv[1]).resolve(), bool(sys.argv[2:]))

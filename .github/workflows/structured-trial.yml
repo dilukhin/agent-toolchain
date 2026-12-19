@@ -12,7 +12,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2022]
+        include:
+          - {os: ubuntu-24.04, mode: plain}
+          - {os: windows-2022, mode: plain}
+          - {os: ubuntu-22.04, mode: owner}
+          - {os: ubuntu-22.04, mode: service}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
@@ -34,10 +38,20 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+      - name: Подготовить одноразовый стенд Bubblewrap
+        if: matrix.mode != 'plain'
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          if ! test -x /usr/bin/bwrap; then
+            sudo -n apt-get update -qq
+            sudo -n apt-get install -y --no-install-recommends bubblewrap
+          fi
+          /usr/bin/bwrap --version
       - name: Проверить защищённую поставку OpenCode и локальные инструменты
         shell: bash
         env:
           PYTHONUTF8: '1'
+          MODE: ${{ matrix.mode }}
           VERSION: '2.4.6'
         run: |
           set -eu
@@ -61,4 +75,8 @@ jobs:
           curl --fail --location --retry 2 -o "$archive" "https://github.com/anomalyco/opencode/releases/download/v$VERSION/$archive"
           echo "$digest  $archive" | sha256sum --check
           if [[ "$RUNNER_OS" == Windows ]]; then python -m zipfile -e "$archive" .; else tar -xzf "$archive"; fi
-          python -I -B "$GITHUB_WORKSPACE/tests/structured_trial/run.py" "./$binary"
+          if [[ "$MODE" == plain ]]; then
+            python -I -B "$GITHUB_WORKSPACE/tests/structured_trial/run.py" "./$binary"
+          else
+            python -I -B "$GITHUB_WORKSPACE/tests/structured_trial/bubblewrap_trial.py" "./$binary" "$MODE"
+          fi
