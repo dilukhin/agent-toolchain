@@ -44,7 +44,8 @@ def identity(path, *, directory=False):
     require((stat.S_ISDIR if directory else stat.S_ISREG)(info.st_mode)
             and info.st_ino and not getattr(info, "st_file_attributes", 0) & 0x400
             and path.resolve(strict=True) == path)
-    return [info.st_dev, info.st_ino]
+    # JavaScript теряет точность для некоторых 64-битных номеров файлов.
+    return f"{info.st_dev}:{info.st_ino}"
 
 
 def executable():

@@ -52,6 +52,16 @@ class Status(unittest.TestCase):
                 self.invoke(mode)
             run.assert_not_called()
 
+    def test_identity_roundtrip(self):
+        for name in ("meta", "objects", "git"):
+            self.assertRegex(self.record[name], r"^\d+:\d+$")
+        with patch.object(Path, "lstat") as probe, patch.object(Path, "resolve", return_value=self.root):
+            probe.return_value.st_file_attributes = 0
+            probe.return_value.st_mode = 0o040755
+            probe.return_value.st_ino = 2**63 + 1
+            probe.return_value.st_dev = 1
+            self.assertEqual(reader.identity(self.root, directory=True), "1:9223372036854775809")
+
     def test_isolated_process(self):
         index = (self.root / ".git/index").read_bytes()
         for mode, prefix in (("short", ""), ("branch", "## sample-branch\n")):
