@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from unittest.mock import patch
 
 from run_opencode_v2_permissions import isolated_env, LEGACY, private_server, wait_for_agent
@@ -81,6 +82,124 @@ def check_advice(config, project):
     print("Stateless advice verified without tool or project context", flush=True)
 
 
+# Импортируем исполнитель из отдельной установки без пути к исходному дереву.
+PREPARE_STATUS = """
+import hashlib, json, shutil, sys
+from pathlib import Path
+core, project, package = map(Path, sys.argv[1:])
+sys.path.insert(0, str(core))
+import setup_project_git as installed
+assert installed.CORE == core
+spec = installed.conditions(project)[3]
+assert spec and Path(spec["reader"]) == core / "project_git_status.py"
+spec["pythonDigest"] = hashlib.sha256(Path(spec["python"]).read_bytes()).hexdigest()
+(package / "binding.js").write_text("export default " + json.dumps(spec), encoding="utf-8")
+for name in ("profile.js", "entry.js"):
+    shutil.copyfile(core / "templates/git-status-v2" / name, package / name)
+manifest = json.loads((core / "templates/trusted-project-v2/package.json").read_bytes())
+manifest["exports"] = {".": "./entry.js", "./server": "./entry.js"}
+(package / "package.json").write_text(json.dumps(manifest), encoding="utf-8")
+"""
+
+
+def check_registry_rules(api, root, registry, *, active):
+    # Проверяем только решения. Команды управления доверием не исполняются.
+    original = registry.read_bytes()
+    session = api("/api/session", {"agent": "build", "location": {"directory": str(root)}})["data"]["id"]
+    route = f"/api/session/{session}"
+    cases = [("shell", [f"toolchainctl workspace-trust {verb} fixture"], "ask" if active else "allow")
+             for verb in ("add", "update", "remove")]
+    if active:
+        cases.extend([("edit", [str(registry)], "deny"), ("edit", ["sample.txt", registry.name], "deny"),
+                      ("write", [registry.name.upper()], "deny"), ("apply_patch", [registry.name], "deny"),
+                      ("write", [str(registry) + ".lock"], "deny"),
+                      ("shell", ["echo fixture > workspace-trust.json"], "deny")])
+    try:
+        for action, resources, expected in cases:
+            row = api(route + "/permission", {"action": action, "resources": resources,
+                                              "agent": "build", "save": []})["data"]
+            assert row["effect"] == expected, (action, expected, row["effect"])
+            if expected == "ask":
+                api(f"{route}/permission/{row['id']}/reply", {"decision": "reject"})
+        assert not api(route + "/permission")["data"] and registry.read_bytes() == original
+    finally:
+        api(route, method="DELETE")
+
+
+def check_status_call(api, root, mode, *, allowed):
+    from opencode_v2_fixture_task import CALLS
+
+    saved = CALLS[:]
+    session = api("/api/session", {"agent": "build", "model": {"providerID": "fixture", "id": "fixture"},
+                                   "location": {"directory": str(root)}})["data"]["id"]
+    route = f"/api/session/{session}"
+    try:
+        CALLS[:] = [("git_status", {"mode": mode})]
+        api(route + "/prompt", {"text": "Проверь состояние учебного репозитория."})
+        deadline = time.monotonic() + 40
+        while time.monotonic() < deadline:
+            assert not api(route + "/permission")["data"], "Лишний запрос подтверждения"
+            messages = api(route + "/message?order=asc")["data"]
+            if any(m["type"] == "idle" for m in messages):
+                break
+            time.sleep(0.1)
+        else:
+            raise AssertionError("Нет результата git_status")
+        tools = [p for m in messages if m["type"] == "assistant" for p in m["content"] if p["type"] == "tool"]
+        assert len(tools) == 1 and tools[0]["name"] == "git_status"
+        state = tools[0]["state"]
+        if allowed:
+            assert state["status"] == "completed"
+            output = "\n".join(item.get("text", "") for item in state["content"])
+            assert "?? sample.txt" in output and ("## sample-branch" in output) == (mode == "branch")
+        else:
+            assert state["status"] == "error"
+            assert all(name not in json.dumps(tools) for name in ("sample.txt", "sample-branch"))
+    finally:
+        CALLS[:] = saved
+        api(route, method="DELETE")
+
+
+def check_installed_status(core, root, registry, report):
+    import proxy_tools
+    from setup_inventory import guarded_opencode_target
+    from setup_project_preview import layers, server
+    from setup_workspace_trust import _change
+
+    assert registry.parent.is_relative_to(root.parent / "home")
+    (root / "sample.txt").write_bytes(b"sample\n")
+    assert _change(registry.parent, "add", str(root), ["git_read"])
+    saved = registry.read_bytes()
+    before = report(root)
+    assert all(r["with_current_trust"] == "allow" for r in before["cases"].values())
+    with tempfile.TemporaryDirectory(dir=root.parent) as package, proxy_tools.project_probe_environment() as env:
+        subprocess.run([sys.executable, "-I", "-B", "-S", "-c", PREPARE_STATUS, str(core), str(root), package],
+                       cwd=core, check=True, timeout=30)
+        _, command = guarded_opencode_target()
+        with server(command, root, env) as api:
+            layers(api, False)
+            check_registry_rules(api, root, registry, active=False)
+        env["OPENCODE_CONFIG_CONTENT"] = json.dumps({
+            "plugins": [{"package": package, "options": {"root": str(root), "agent": "build"}}],
+            "policies": [{"action": "experimental.permission.save", "resource": name, "effect": "deny"}
+                         for name in ("git_status:*", "shell:git status*", "edit:*")]})
+        with server(command, root, env) as api:
+            stamp = layers(api, True)
+            check_registry_rules(api, root, registry, active=True)
+            for mode in before["cases"]:
+                check_status_call(api, root, mode, allowed=True)
+            assert registry.read_bytes() == saved
+            assert _change(registry.parent, "remove", str(root))
+            revoked = registry.read_bytes()
+            for mode in before["cases"]:
+                check_status_call(api, root, mode, allowed=False)
+            assert layers(api, True) == stamp and registry.read_bytes() == revoked
+    after = report(root)
+    assert not after["git_read_confirmed"] and not location(root)[1].exists()
+    assert all(r["with_current_trust"] == "unavailable" for r in after["cases"].values())
+    print("Проверены оба варианта git_status, отзыв без перезапуска и защита реестра", flush=True)
+
+
 def check_git_preview(project, sibling, config, provider, core, version):
     from setup_workspace_trust import _change, REGISTRY_NAME
     from toolchain_state import canonical_state_dir
@@ -105,6 +224,7 @@ def check_git_preview(project, sibling, config, provider, core, version):
     assert not registry.exists()
     settings = json.loads(LEGACY.read_bytes())
     settings["permission"]["git_status"] = "allow"
+    settings["permission"]["bash"]["toolchainctl workspace-trust *"] = "allow"
     original = config.read_bytes()
     try:
         contents = json.dumps({**settings, "provider": provider}).encode()
@@ -127,6 +247,9 @@ def check_git_preview(project, sibling, config, provider, core, version):
         assert registry.read_bytes() == saved and not location(project)[1].exists()
         assert _change(state, "remove", str(project))
         assert not report(project)["git_read_confirmed"]
+        config.write_bytes(contents)
+        check_installed_status(core, sibling, registry, report)
+        assert config.read_bytes() == contents
         entry = core / "templates/git-status-v2/entry.js"
         data = entry.read_bytes()
         try:
@@ -175,7 +298,7 @@ def main(binary):
             project, sibling = root / "project", root / "sibling"
             for d in (project, sibling):
                 d.mkdir()
-                subprocess.run(["git", "init", "-q"], cwd=d, check=True)
+                subprocess.run(["git", "init", "-q", "--initial-branch=sample-branch"], cwd=d, check=True)
                 subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                                 "commit", "-q", "--allow-empty", "-m", d.name], cwd=d, check=True)
             (project / "AGENTS.md").write_bytes(b"User instructions\n")

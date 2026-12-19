@@ -20,9 +20,9 @@ from setup_workspace_trust import WorkspaceTrustProvider, _outside_workspace, _p
 from toolchain_state import canonical_state_dir
 
 CORE = Path(__file__).resolve().parent
-# Совместимая пара из opencode_permissions 9c1104fa и agent-toolchain ab3c9e02.
+# Совместимая пара из opencode_permissions ef51e695 и agent-toolchain ab3c9e02.
 PINS = {
-    "templates/git-status-v2/profile.js": "3a7c0f933d8b43ce3d3a58315ffe727f346e604a8a7d2184f327813e8e8b4edb",
+    "templates/git-status-v2/profile.js": "38f78817d0a050c9aa1b5026a0e600af0ef3d3eff6dbb37de38159e186fc070c",
     "templates/git-status-v2/entry.js": "56fde69c821199902e454dc21153ab46374b7cb9eb7a62299ed08070f9916e9d",
     "project_git_status.py": "1bda355050ac59eb947a3895b992f2dfdd2782252a684c8b50f961a16ff168a7",
 }

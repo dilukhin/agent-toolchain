@@ -27,6 +27,34 @@ function ordinaryFile(root, name) {
 
 function key(session, message, id) { return JSON.stringify([session, message, id]) }
 
+// В отдельном режиме Git имя реестра и его блокировки зарезервированы в любом каталоге.
+// Совпадение имени может только ограничить действие. Оно не подтверждает безопасность команды.
+const trustFile = /(?:^|[\\/])workspace-trust\.json(?:\.lock)?[ .]*(?::[^\\/]*)?$/i
+const writeActions = new Set(["edit", "write", "apply_patch", "apply-patch"])
+function guardTrust(e, call) {
+  const resources = Array.isArray(e.resources) ? e.resources : []
+  const shell = e.action === "shell"
+  if (!shell && !writeActions.has(e.action)) return false
+  const input = call?.input
+  const paths = shell ? [input?.command] : [input?.path, input?.filePath, e.metadata?.path]
+  const values = [...resources, ...paths].filter(v => typeof v === "string")
+  if (values.some(v => shell ? /workspace-trust\.json/i.test(v) : trustFile.test(v))) {
+    e.effect = "deny"
+    return true
+  }
+  if ((shell && values.some(v => destructive.test(v))) ||
+      (e.action === "edit" && values.some(v => v.split(/[\\/]/).some(part => protectedName.test(part))))) {
+    e.effect = "deny"
+    return true
+  }
+  if ((shell && values.some(v => /\bworkspace-trust\b/i.test(v))) ||
+      !resources.length || resources.some(v => typeof v !== "string" || !v)) {
+    e.effect = "ask"
+    return true
+  }
+  return false
+}
+
 // Второй режим собирается только доверенным запускателем. Параметры проекта его не включают.
 export function createProfile(installStatus) {
   async function setup(ctx) {
@@ -42,14 +70,19 @@ export function createProfile(installStatus) {
     const calls = new Map()
     await ctx.tool.hook("execute.before", e => {
       if (e.agent !== agent || e.codemode || (structured && e.automation)) return
-      if (!["edit", "grep", "shell"].includes(e.tool) && !(structured && e.tool === "git_status")) return
-      calls.set(key(e.sessionID, e.messageID, e.id), {tool: e.tool, input: structuredClone(e.input)})
+      if (!["edit", "grep", "shell"].includes(e.tool) &&
+          !(structured && (e.tool === "git_status" || writeActions.has(e.tool)))) return
+      const input = structured && writeActions.has(e.tool)
+        ? {path: e.input?.path, filePath: e.input?.filePath} : structuredClone(e.input)
+      calls.set(key(e.sessionID, e.messageID, e.id), {tool: e.tool, input})
     })
     await ctx.tool.hook("execute.after", e => { calls.delete(key(e.sessionID, e.messageID, e.id)) })
     await ctx.permission.hook("evaluate", async e => {
-      if (e.effect === "deny" || e.agent !== agent) return
+      if (e.effect === "deny") return
       const call = e.source ? calls.get(key(e.sessionID, e.source.messageID, e.source.id)) :
         preview === true ? e.metadata?.previewCall : undefined
+      if (structured && guardTrust(e, call)) return
+      if (e.agent !== agent) return
       const only = e.resources.length === 1 ? e.resources[0] : undefined
       if (e.action === "external_directory") { e.effect = "ask"; return }
       if (e.action === "read" || e.action === "edit") {
