@@ -81,6 +81,64 @@ def check_advice(config, project):
     print("Stateless advice verified without tool or project context", flush=True)
 
 
+def check_git_preview(project, sibling, config, provider, core, version):
+    from setup_workspace_trust import _change, REGISTRY_NAME
+    from toolchain_state import canonical_state_dir
+
+    def report(where, expected=0):
+        raw = cli(where, "git-preview", "--json", expected=expected)
+        assert raw.isascii() and all(item not in raw for item in ("sample.txt", "--accept", "binding", "sha256"))
+        row = json.loads(raw)
+        if expected:
+            assert row == {"schema": 1, "mode": "git-preview", "error": "unverified"}
+        else:
+            assert row["mode"] == "git-preview" and not row["tool_enabled"] and not row["profile_enabled"]
+            assert row["ui_prompts"] is None and set(row["cases"]) == {"short", "branch"}
+        return row
+
+    if not version.endswith("2.4.6"):
+        report(project, 2)
+        return
+    state = canonical_state_dir()
+    assert state.is_relative_to(project.parent / "home")
+    registry = state / REGISTRY_NAME
+    assert not registry.exists()
+    settings = json.loads(LEGACY.read_bytes())
+    settings["permission"]["git_status"] = "allow"
+    original = config.read_bytes()
+    try:
+        contents = json.dumps({**settings, "provider": provider}).encode()
+        config.write_bytes(contents)
+        missing = report(project)
+        assert not missing["git_read_confirmed"] and not registry.exists()
+        assert all(r["with_current_trust"] == "unavailable" for r in missing["cases"].values())
+        assert _change(state, "add", str(project), ["git_read"])
+        saved = registry.read_bytes()
+        assert not report(sibling)["git_read_confirmed"]
+        allowed = report(project)
+        assert allowed["git_read_confirmed"] and config.read_bytes() == contents
+        assert all(r["with_current_trust"] == "allow" for r in allowed["cases"].values())
+        for action, effect in (("git_status", "ask"), ("shell", "deny")):
+            settings["permission"]["git_status"] = effect if action == "git_status" else "allow"
+            settings["permission"]["bash"]["git status*"] = effect if action == "shell" else "allow"
+            config.write_text(json.dumps({**settings, "provider": provider}), encoding="utf-8")
+            checked = report(project)
+            assert all(r["with_current_trust"] == effect for r in checked["cases"].values())
+        assert registry.read_bytes() == saved and not location(project)[1].exists()
+        assert _change(state, "remove", str(project))
+        assert not report(project)["git_read_confirmed"]
+        entry = core / "templates/git-status-v2/entry.js"
+        data = entry.read_bytes()
+        try:
+            entry.write_bytes(data + b" ")
+            report(project, 2)
+        finally:
+            entry.write_bytes(data)
+        print("Проверены установка, отзыв, запрет, запрос и сохранность разрешений Git", flush=True)
+    finally:
+        config.write_bytes(original)
+
+
 def main(binary):
     with tempfile.TemporaryDirectory() as temp, local_model() as provider, socketserver.ThreadingTCPServer(
             ("127.0.0.1", 0), _SocksProbe) as socks, ExitStack() as cleanup:
@@ -222,6 +280,7 @@ def main(binary):
                 cli(project, "preview", *args, "--check-always", expected=2)
             cli(project, "enable", *args, "--accept", token, expected=2)
             assert not receipt.exists()
+            check_git_preview(project, sibling, config, provider, core, version)
             local = project / "opencode.json"
             local.write_text(json.dumps({"agents": {"build": {"permissions": [
                 {"action": "edit", "resource": "sample.txt", "effect": "deny"}]}}}), encoding="utf-8")
