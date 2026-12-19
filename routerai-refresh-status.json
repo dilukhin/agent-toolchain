@@ -3,19 +3,19 @@
   "schema": 1,
   "owner": "agent-toolchain:routerai-status:v1",
   "completion_contract": 1,
-  "updated_at": "2026-12-18T13:46:23Z",
+  "updated_at": "2026-12-19T09:24:44Z",
   "published": {
     "catalog_observed_at": "2026-12-18T13:23:24Z",
     "main_sha": "6f089c1ba9459cc5c14d62ee8f2a00399901290f"
   },
   "last_successful_check": {
-    "at": "2026-12-18T13:34:48Z",
-    "catalog_changed": false
+    "at": "2026-12-19T09:12:13Z",
+    "catalog_changed": true
   },
   "last_attempt": {
-    "at": "2026-12-18T13:46:23Z",
-    "trigger": "push",
-    "run_id": 50306143773,
+    "at": "2026-12-19T09:24:44Z",
+    "trigger": "schedule",
+    "run_id": 50469312759,
     "run_attempt": 1,
     "status": "failed",
     "phase": "publish-prices",
@@ -25,5 +25,10 @@
       "advice": "Сверьте модель, провайдера и компонент цены из журнала с утверждённым пределом тарифа."
     }
   },
-  "candidate": null
+  "candidate": {
+    "catalog_observed_at": "2026-12-19T09:12:11Z",
+    "branch_sha": "a909a4c652ca6a46b70d5b2164d70a7c198902f4",
+    "pr_number": 163,
+    "validation": "success"
+  }
 }
