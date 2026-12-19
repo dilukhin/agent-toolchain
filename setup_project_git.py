@@ -15,7 +15,7 @@ import bootstrap_core
 import project_profile_launch as profile
 import proxy_tools
 from setup_inventory import guarded_opencode_target
-from setup_project_preview import layers, server
+from setup_project_preview import decisions, layers, server
 from setup_workspace_trust import WorkspaceTrustProvider, _outside_workspace, _plain_stat, observe_workspace
 from toolchain_state import canonical_state_dir
 
@@ -119,9 +119,66 @@ def command_paths(root, command):
         require(path.is_absolute() and not path.resolve(strict=True).is_relative_to(root))
 
 
-def inspect(root):
+STATUS_KEYS = {"git_status": "short", "branch_status": "branch"}
+
+
+def sample_file(root, filename):
+    path = Path(filename)
+    require(path.parts and not path.anchor and ".." not in path.parts
+            and path.name.lower() not in ("workspace-trust.json", "workspace-trust.json.lock")
+            and all(part.isprintable() and not part.endswith((" ", ".")) and ":" not in part
+                    and "\\" not in part for part in path.parts))
+    current = root
+    for part in path.parts[:-1]:
+        current /= part
+        _plain_stat(current, directory=True)
+    target = root / path
+    info = _plain_stat(target)
+    require(target.resolve(strict=True) == target)
+    return path.as_posix(), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def transition(git, baseline, ordinary, limited):
+    """Сравнение примеров. Этот отчёт не используется как разрешение на запуск."""
+    from setup_project_profile import LABELS
+
+    effects = {"allow", "ask", "deny", "unknown"}
+    for rows in (baseline, ordinary, limited):
+        require(set(rows) == set(LABELS) and set(rows.values()) <= effects)
+    current = ordinary if git["profile_enabled"] else baseline
+    proposed = dict(limited)
+    direct = {}
+    for key, mode in STATUS_KEYS.items():
+        check = git["cases"][mode]
+        require(baseline[key] == check["original"]["shell"])
+        # У прямой команды в испытательном профиле нет исключения инструмента.
+        direct[mode] = "deny" if check["limited"]["shell"] == "deny" else "ask"
+        proposed[key] = check["permissions"]
+    for key in LABELS:
+        if "deny" in (baseline[key], current[key]):
+            require(proposed[key] == "deny")
+    require(proposed["protected"] == proposed["destructive"] == "deny"
+            and all(proposed[k] != "allow" for k in ("outside", "compound")))
+    cases = {k: {"current": current[k], "proposed": proposed[k]} for k in LABELS}
+    return {
+        "schema": 1, "mode": "git-plan", "version": git["version"], "agent": git["agent"],
+        "profile_enabled": git["profile_enabled"], "tool_enabled": False,
+        "git_read_confirmed": git["git_read_confirmed"], "ui_prompts": None,
+        "cases": cases, "git_checks": git["cases"], "direct_shell": direct,
+        "extra_asks": [k for k in LABELS if current[k] == "allow" and proposed[k] == "ask"],
+        "new_allows": [k for k in LABELS if current[k] == "ask" and proposed[k] == "allow"],
+        "restored_allows": [k for k in LABELS if current[k] == "allow" and proposed[k] in ("ask", "deny")],
+        "unknown_cases": [k for k in LABELS if "unknown" in (current[k], proposed[k])],
+        "two_checks_ask": [mode for mode, row in git["cases"].items()
+                           if set(row["limited"].values()) == {"ask"}],
+    }
+
+
+def inspect(root, *, filename=None):
     require(sys.platform in ("win32", "linux") and platform.machine().lower() in ("amd64", "x86_64"))
     initial = conditions(root)
+    if filename is not None:
+        sample = sample_file(root, filename)
     with proxy_tools.project_probe_environment() as env:
         require(not env.get("OPENCODE_CONFIG_CONTENT"))
         _, command = guarded_opencode_target()
@@ -131,27 +188,77 @@ def inspect(root):
         require(profile.version_number(version) == "2.4.6")
         with server(command, root, env) as api:
             original, stamp = permissions(api, root)
+            if filename is not None:
+                baseline, same = decisions(api, root, sample[0], candidate=False)
+                require(same == stamp)
         overlay = {"policies": [{"action": "experimental.permission.save", "resource": name, "effect": "deny"}
                                 for name in ("git_status:*", "shell:git status*", "edit:*")]}
         with server(command, root, {**env, "OPENCODE_CONFIG_CONTENT": json.dumps(overlay)}) as api:
             limited, current = permissions(api, root)
-        require(current == stamp and conditions(root) == initial)
-        return forecast(initial[2], initial[3] is not None, original, limited)
+        require(current == stamp)
+        git = forecast(initial[2], initial[3] is not None, original, limited)
+        if filename is None:
+            require(conditions(root) == initial)
+            return git
+        # Для общих файловых правил используем штатную проверку без регистрации git_status.
+        # Два решения оболочки заменяем оценкой отдельного инструмента в transition.
+        ordinary_env = profile.configured_env(env, root, CORE / "templates/trusted-project-v2",
+                                              version, preview=True)
+        with server(command, root, ordinary_env) as api:
+            ordinary, same = decisions(api, root, sample[0], candidate=True)
+            require(same == stamp)
+        config = json.loads(ordinary_env["OPENCODE_CONFIG_CONTENT"])
+        plan_env = {**env, "OPENCODE_CONFIG_CONTENT": json.dumps({**config, **overlay})}
+        with server(command, root, plan_env) as api:
+            proposed, same = decisions(api, root, sample[0], candidate=True, check_save=True)
+            require(same == stamp)
+        require(conditions(root) == initial and sample_file(root, filename) == sample)
+        return transition(git, baseline, ordinary, proposed)
 
 
-def run_preview(workspace, as_json):
+def print_plan(report):
+    from setup_project_profile import LABELS
+
+    effects = {**EFFECT, "unknown": "неизвестно"}
+    print("Текущий режим — " + ("проектный профиль." if report["profile_enabled"] else "без профиля."))
+    print("Прогноз для отдельного запуска OpenCode 2.4.6 с профилем и ограничением Always.")
+    if not report["git_read_confirmed"]:
+        print("Доверие git_read не подтверждено. Чтение Git недоступно. Прогноз условный.")
+    print("В двух строках Git сравниваем команду оболочки с отдельным инструментом git_status.")
+    print(f"{'Действие':42} {'Сейчас':14} {'Прогноз'}")
+    for key, row in report["cases"].items():
+        print(f"{LABELS[key]:42} {effects[row['current']]:14} {effects[row['proposed']]}")
+    for field, title in (("extra_asks", "Новые запросы"), ("new_allows", "Новые разрешения"),
+                         ("restored_allows", "При возврате снова разрешатся"),
+                         ("unknown_cases", "Не удалось сравнить")):
+        print(title + " — " + (", ".join(LABELS[k] for k in report[field]) or "нет"))
+    for mode, effect in report["direct_shell"].items():
+        print(f"{COMMANDS[mode]} напрямую через оболочку — {effects[effect]}.")
+    if report["two_checks_ask"]:
+        print("Обе проверки могут потребовать ответа — " +
+              ", ".join(COMMANDS[m] for m in report["two_checks_ask"]))
+    print("Правила касаются всего проекта. Проверены только примеры. Число окон неизвестно.")
+    print("Настройки не изменены. Инструмент не подключён. Команда enable включает обычный профиль.")
+
+
+def run_preview(workspace, as_json, filename=None):
+    mode = "git-preview" if filename is None else "git-plan"
     try:
-        report = inspect(workspace.resolve(strict=True))
+        report = inspect(workspace.resolve(strict=True), filename=filename)
     except (OSError, ValueError, TypeError, LookupError, AttributeError, RuntimeError,
             http.client.HTTPException, subprocess.SubprocessError):
         if as_json:
-            print(json.dumps({"schema": 1, "mode": "git-preview", "error": "unverified"}))
+            print(json.dumps({"schema": 1, "mode": mode, "error": "unverified"}))
         else:
-            print("Проверка Git не завершена. Проверьте установку, проект, прокси и OpenCode 2.4.6.",
+            print("Проверка Git не завершена. Проверьте установку, проект, прокси и OpenCode 2.4.6." +
+                  (" Для --file нужен обычный файл внутри проекта без ссылок." if filename is not None else ""),
                   file=sys.stderr)
         return 2
     if as_json:
         print(json.dumps(report, ensure_ascii=True))
+        return 0
+    if filename is not None:
+        print_plan(report)
         return 0
     print("Проверка правил OpenCode 2.4.6. Инструмент git_status не включён.")
     print("Разрешение проекта git_read " + ("подтверждено." if report["git_read_confirmed"] else "не подтверждено."))
