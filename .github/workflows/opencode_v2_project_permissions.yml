@@ -9,6 +9,8 @@ on:
       - 'tests/run_trusted_project_v2_cli.py'
       - 'setup_project_*.py'
       - 'project_profile_launch.py'
+      - 'project_git_status.py'
+      - 'tests/test_project_git_status.py'
       - 'templates/trusted-project-v2/**'
       - 'proxy_tools.py'
       - 'toolchainctl.py'
@@ -33,6 +35,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Проверка отдельного чтения Git
+        if: matrix.version == '2.4.6'
+        run: python tests/test_project_git_status.py -v
       - name: Verify the release archive and exercise the private server
         shell: bash
         env:
