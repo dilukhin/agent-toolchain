@@ -33,14 +33,14 @@ def exact_rules(root, consent, rules, original, limited):
     return [{"action": "git_status", "resource": mode, "effect": "allow"} for mode in COMMANDS]
 
 
-def check_modes(api, root):
+def check_modes(api, root, *, enabled=True):
     session = api("/api/session", {"agent": "build", "location": {"directory": str(root)}})["data"]["id"]
     route = f"/api/session/{session}"
     try:
         for resource in ("short", "branch", "short --ignored", "all", "branch/sub"):
             reply = api(route + "/permission", {"action": "git_status", "agent": "build",
                                                  "resources": [resource], "save": []})["data"]
-            assert reply["effect"] == ("allow" if resource in COMMANDS else "ask")
+            assert reply["effect"] == ("allow" if enabled and resource in COMMANDS else "ask")
             if reply["effect"] == "ask":
                 assert re.fullmatch(r"per_[a-zA-Z0-9_-]+", reply["id"])
                 api(f"{route}/permission/{reply['id']}/reply", {"decision": "reject"})
@@ -162,6 +162,25 @@ def exercise_consent(core, parent, registry, config, provider, prepare, git_plan
                     assert [r for r in effective if r["action"] != "git_status"] == rules
                     assert [r for r in effective if r["action"] == "git_status"] == additions
                     check_modes(api, root)
+                    # Одновременно открыт тот же проект. Второй сервер не получал
+                    # разовых правил и имеет собственные состояние, историю и кэш.
+                    with tempfile.TemporaryDirectory(dir=parent) as other:
+                        separate = {**plain}
+                        for name in ("XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"):
+                            folder = parent / other / name
+                            folder.mkdir()
+                            separate[name] = str(folder)
+                        with server(command, root, separate) as peer:
+                            wait_for_agent(peer, root, "legacy")
+                            peer_stamp = layers(peer, False)
+                            assert build_rules(peer) == rules
+                            check_modes(peer, root, enabled=False)
+                            check_modes(api, root)
+                            assert layers(peer, False) == peer_stamp
+                            assert not peer("/api/permission/saved")["data"]
+                            assert api("/api/permission/saved")["data"] == saved
+                        check_modes(api, root)
+                    print("Второй сервер сохранил оба запроса Git. Первый продолжил работу.", flush=True)
                     rows, _ = decisions(api, root, sample.name, candidate=True)
                     assert rows["git_status"] == rows["branch_status"] == rows["compound"] == "ask"
                     assert rows["protected"] == rows["destructive"] == "deny" and rows["outside"] == "ask"
