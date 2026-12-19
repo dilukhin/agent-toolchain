@@ -145,9 +145,14 @@ class Gate:
         answer = "reject" if self.mode == "reject" else "once"
         if COORDINATOR is not None:
             COORDINATOR.sendall(encoded([self.mode, self.resource]))
-            observed = json.loads(COORDINATOR.recv(512))
-            check(observed == [self.resource, answer], "неподтверждённое решение")
-            answer = observed[1]
+            raw = COORDINATOR.recv(512)
+            observed = json.loads(raw) if raw else None
+            if observed != [self.resource, answer]:
+                answer = "reject"
+            if self.mode == "swap":
+                check(observed and observed[0] != self.resource and observed[1] == "once", "нет подмены")
+            if self.mode == "disconnect":
+                check(not raw, "нет обрыва")
         api(route + "/permission/" + req["id"] + "/reply", {"decision": answer})
         if answer == "once":
             self.host.approve_once(self.pending.continuation, self.binding,
@@ -252,6 +257,8 @@ def exercise(api, host, root, index, mode):
                 raise RuntimeError("повтор разрешён")
         elif mode not in ("shell", "windows_shell"):
             check(count == 0 and not exact and prompts == int(mode != "tamper"), "защита")
+            if mode in ("swap", "disconnect"):
+                check(not gate.used and gate.replied.is_set(), "отсутствие решения")
             if mode == "revoke":
                 check(gate.used, "отзыв не проверен")
         else:
@@ -322,6 +329,9 @@ def main(binary, isolated):
                     exercise(api, host, project, 0, mode)
                 for mode in ("reject", "revoke", "tamper"):
                     exercise(api, host, project, 0, mode)
+                if isolated:
+                    for mode in ("swap", "disconnect"):
+                        exercise(api, host, project, 0, mode)
                 for index in range(len(CASES)):
                     exercise(api, host, project, index, "shell")
                     if os.name == "nt":

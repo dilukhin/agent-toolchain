@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import pwd
 import re
+import select
 import shutil
 import socket
 import struct
@@ -46,6 +47,7 @@ class Slot:
         self.endpoint = directory / name
         self.endpoint.mkdir()
         self.server = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.server.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         self.server.bind(str(self.endpoint / "control"))
         (self.endpoint / "control").chmod(0o666)
         self.server.listen(1)
@@ -91,13 +93,20 @@ class Slot:
         self.server.close()
         self.sock.settimeout(45)
         self.pid, uid, _ = struct.unpack("3i", self.sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        self.pidfd = os.pidfd_open(self.pid)
         check(self.uid == uid and self.member(), "источник")
 
     def member(self):
-        return str(self.pid) in (self.group / "cgroup.procs").read_text().split()
+        return (not select.select([self.pidfd], [], [], 0)[0]
+                and str(self.pid) in (self.group / "cgroup.procs").read_text().split())
 
     def request(self, mode):
-        data = json.loads(self.sock.recv(512))
+        raw, extra, flags, _ = self.sock.recvmsg(512, socket.CMSG_SPACE(12))
+        check(not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) and len(extra) == 1, "границы пакета")
+        level, kind, credentials = extra[0]
+        check((level, kind) == (socket.SOL_SOCKET, socket.SCM_CREDENTIALS)
+              and struct.unpack("3i", credentials)[:2] == (self.pid, self.uid), "отправитель")
+        data = json.loads(raw)
         check(self.member() and type(data) is list and len(data) == 2 and data[0] == mode
               and re.fullmatch("trial-[0-9a-f]{64}", data[1]), "запрос")
         return data[1]
@@ -113,6 +122,8 @@ class Slot:
         self.server.close()
         if hasattr(self, "sock"):
             self.sock.close()
+        if hasattr(self, "pidfd"):
+            os.close(self.pidfd)
 
 
 def compare(directory, user):
@@ -123,7 +134,8 @@ def compare(directory, user):
         for slot in slots:
             slot.accept()
         issued = set()
-        for index, mode in enumerate(("spec", "spec", "spec", "python", "bash", "powershell", "reject", "revoke")):
+        for index, mode in enumerate(("spec", "spec", "spec", "python", "bash", "powershell", "reject", "revoke",
+                                     "swap", "disconnect")):
             # Ответы только после того, как оба настоящих OpenCode дошли до запроса.
             pair = [(slot, slot.request(mode)) for slot in slots]
             check(pair[0][1] != pair[1][1], "совпали снимки")
@@ -135,12 +147,18 @@ def compare(directory, user):
             for slot, resource in pair:
                 check(resource not in issued, "повтор")
                 issued.add(resource)
+                if mode == "disconnect":
+                    slot.sock.shutdown(socket.SHUT_WR)
+                    continue
+                if mode == "swap":
+                    # Доставляем подлинный снимок соседа вместо ожидаемого.
+                    resource = pair[1 if slot is slots[0] else 0][1]
                 decision = "reject" if mode == "reject" else "once"
                 slot.sock.sendall(json.dumps([resource, decision]).encode())
         for slot in slots:
             slot.finish()
         print("PAIR173", json.dumps(dict(simultaneous=True, instances=len(slots),
-              simulated_requests=len(issued), human=None, deployment=False)), flush=True)
+              requests=len(issued), cross_replies=2, disconnects=2, human=None, deployment=False)), flush=True)
     finally:
         for slot in slots:
             slot.close()
