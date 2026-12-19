@@ -28,6 +28,9 @@ EFFECTS = {"allow": "разрешено", "deny": "запрещено", "ask": "
 def add_parser(sub):
     cmd = sub.add_parser("project-profile", help="проектные разрешения OpenCode V2")
     modes = cmd.add_subparsers(dest="profile_action", required=True)
+    git = modes.add_parser("git-preview", help="проверить условия чтения Git без выдачи разрешений")
+    git.add_argument("--workspace", type=Path, default=Path.cwd(), help="корневой каталог проекта")
+    git.add_argument("--json", action="store_true", dest="profile_json", help="обезличенный отчёт")
     for action in ("preview", "enable", "status", "disable"):
         p = modes.add_parser(action)
         p.add_argument("--workspace", type=Path, default=Path.cwd())
@@ -186,6 +189,9 @@ def _forecast(result, enabled, check_save):
 
 
 def run(args):
+    if args.profile_action == "git-preview":
+        from setup_project_git import run_preview
+        return run_preview(args.workspace, args.profile_json)
     report = getattr(args, "profile_json", False) and args.profile_action in ("status", "preview")
     try:
         root = args.workspace.resolve(strict=True)

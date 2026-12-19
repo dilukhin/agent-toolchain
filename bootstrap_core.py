@@ -80,6 +80,8 @@ REQUIRED_FILES = (
     "project_profile_launch.py",
     "setup_project_profile.py",
     "setup_project_preview.py",
+    "project_git_status.py",
+    "setup_project_git.py",
     "setup_opencode_permissions_pilot_metrics.py",
     "setup_opencode_permissions_pilot.py",
     "setup_opencode_permissions_pilot_impl.py",
