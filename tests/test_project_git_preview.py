@@ -1,5 +1,6 @@
 """Проверки прогноза Git во временных каталогах без подключения к сети."""
 from contextlib import nullcontext, redirect_stdout
+import http.client
 import io
 import json
 from pathlib import Path
@@ -95,11 +96,30 @@ class PreviewTests(unittest.TestCase):
                             preview.installed(root)
                         target.write_bytes(original)
 
+    def test_project_interpreter_refused_before_launch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            local = root / "node.exe"
+            local.touch()
+            external = str(Path(sys.executable).resolve())
+            preview.command_paths(root, [external, external])
+            for command in ([str(local), external], [external, str(local)], ["node", external], []):
+                with patch.object(preview, "conditions"), patch.object(
+                        preview.proxy_tools, "project_probe_environment", return_value=nullcontext({})), \
+                        patch.object(preview, "guarded_opencode_target", return_value=(None, command)), \
+                        patch.object(preview.subprocess, "run") as run:
+                    with self.assertRaises(ValueError):
+                        preview.inspect(root)
+                    run.assert_not_called()
+
     def test_report_does_not_expose_details(self):
-        output = io.StringIO()
-        with patch.object(preview, "inspect", side_effect=ValueError("private")), redirect_stdout(output):
-            self.assertEqual(preview.run_preview(Path.cwd(), True), 2)
-        self.assertEqual(json.loads(output.getvalue()), {"schema": 1, "mode": "git-preview", "error": "unverified"})
+        for error in (ValueError("private"), http.client.IncompleteRead(b"private", 12),
+                      http.client.BadStatusLine("private")):
+            output = io.StringIO()
+            with patch.object(preview, "inspect", side_effect=error), redirect_stdout(output):
+                self.assertEqual(preview.run_preview(Path.cwd(), True), 2)
+            self.assertEqual(json.loads(output.getvalue()),
+                             {"schema": 1, "mode": "git-preview", "error": "unverified"})
 
 
 if __name__ == "__main__":

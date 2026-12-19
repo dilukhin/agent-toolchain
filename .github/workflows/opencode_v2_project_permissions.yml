@@ -40,9 +40,10 @@ jobs:
           python-version: '3.12'
       - name: Проверка отдельного чтения Git
         if: matrix.version == '2.4.6'
-        run: |
-          python tests/test_project_git_status.py -v
-          python tests/test_project_git_preview.py -v
+        run: python tests/test_project_git_status.py -v
+      - name: Проверка прогноза Git
+        if: matrix.version == '2.4.6'
+        run: python tests/test_project_git_preview.py -v
       - name: Verify the release archive and exercise the private server
         shell: bash
         env:

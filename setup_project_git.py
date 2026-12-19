@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -110,13 +111,21 @@ def forecast(enabled, trusted, before, limited):
     return result
 
 
+def command_paths(root, command):
+    # В Windows для установки через npm возможны два пути — Node.js и сам сценарий.
+    require(len(command) in (1, 2))
+    for arg in command:
+        path = Path(arg)
+        require(path.is_absolute() and not path.resolve(strict=True).is_relative_to(root))
+
+
 def inspect(root):
     require(sys.platform in ("win32", "linux") and platform.machine().lower() in ("amd64", "x86_64"))
     initial = conditions(root)
     with proxy_tools.project_probe_environment() as env:
         require(not env.get("OPENCODE_CONFIG_CONTENT"))
         _, command = guarded_opencode_target()
-        require(not Path(command[-1]).resolve(strict=True).is_relative_to(root))
+        command_paths(root, command)
         version = subprocess.run([*command, "--version"], env=env, cwd=root, stdin=subprocess.DEVNULL,
                                  capture_output=True, text=True, timeout=10, check=True).stdout.strip()
         require(profile.version_number(version) == "2.4.6")
@@ -133,7 +142,8 @@ def inspect(root):
 def run_preview(workspace, as_json):
     try:
         report = inspect(workspace.resolve(strict=True))
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, subprocess.SubprocessError):
+    except (OSError, ValueError, TypeError, LookupError, AttributeError, RuntimeError,
+            http.client.HTTPException, subprocess.SubprocessError):
         if as_json:
             print(json.dumps({"schema": 1, "mode": "git-preview", "error": "unverified"}))
         else:
