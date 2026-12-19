@@ -35,6 +35,8 @@ def add_parser(sub):
         git.add_argument("--json", action="store_true", dest="profile_json", help="обезличенный отчёт")
         if action == "git-plan":
             git.add_argument("--file", required=True, help="пример обычного файла относительно корня проекта")
+            git.add_argument("--check-source", action="store_true",
+                             help="различить общее правило и отдельные правила git_status")
     for action in ("preview", "enable", "status", "disable"):
         p = modes.add_parser(action)
         p.add_argument("--workspace", type=Path, default=Path.cwd())
@@ -195,7 +197,8 @@ def _forecast(result, enabled, check_save):
 def run(args):
     if args.profile_action in ("git-preview", "git-plan"):
         from setup_project_git import run_preview
-        return run_preview(args.workspace, args.profile_json, getattr(args, "file", None))
+        return run_preview(args.workspace, args.profile_json, getattr(args, "file", None),
+                           check_source=getattr(args, "check_source", False))
     report = getattr(args, "profile_json", False) and args.profile_action in ("status", "preview")
     try:
         root = args.workspace.resolve(strict=True)

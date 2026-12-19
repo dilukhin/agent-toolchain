@@ -160,8 +160,9 @@ def check_status_call(api, root, mode, *, allowed):
         api(route, method="DELETE")
 
 
-def git_plan(root, expected=0):
-    raw = cli(root, "git-plan", "--file", "sample.txt", "--json", expected=expected)
+def git_plan(root, expected=0, *, check_source=False):
+    flags = ["--check-source"] if check_source else []
+    raw = cli(root, "git-plan", "--file", "sample.txt", "--json", *flags, expected=expected)
     assert raw.isascii() and all(item not in raw for item in ("sample.txt", "--accept", "binding", "sha256", "layers"))
     plan = json.loads(raw)
     if expected:
@@ -169,15 +170,18 @@ def git_plan(root, expected=0):
     else:
         assert plan["mode"] == "git-plan" and not plan["tool_enabled"] and plan["ui_prompts"] is None
         assert len(plan["cases"]) == 10 and not plan["unknown_cases"]
+        assert ("git_rule_shape" in plan) == check_source
     return plan
 
 
-def seed_project_answers(api, root):
+def seed_project_answers(api, root, *, edit_only=False):
     # Только в одноразовой установке, в отдельном сеансе между двумя сериями.
     session = api("/api/session", {"agent": "build", "location": {"directory": str(root)}})["data"]["id"]
     route = f"/api/session/{session}"
     try:
         for action, resource in (("grep", "sample"), ("edit", "sample.txt")):
+            if edit_only and action != "edit":
+                continue
             row = api(route + "/permission", {"agent": "build", "action": action,
                                               "resources": [resource], "save": [resource]})["data"]
             assert row["effect"] == "ask" and re.fullmatch(r"per_[a-zA-Z0-9_-]+", row["id"])
@@ -350,6 +354,10 @@ def check_git_preview(project, sibling, config, provider, core, version):
         assert not report(project)["git_read_confirmed"]
         config.write_bytes(contents)
         check_installed_status(core, sibling, registry, report)
+        assert config.read_bytes() == contents
+        from opencode_v2_status_consent import exercise_consent
+        exercise_consent(core, project.parent, registry, config, provider, PREPARE_STATUS,
+                         git_plan, seed_project_answers, check_status_call)
         assert config.read_bytes() == contents
         entry = core / "templates/git-status-v2/entry.js"
         data = entry.read_bytes()

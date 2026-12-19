@@ -85,6 +85,41 @@ class PreviewTests(unittest.TestCase):
                 self.assertEqual(preview.run_preview(Path.cwd(), True, "private.txt"), 2)
             self.assertEqual(json.loads(result.getvalue()), {"schema": 1, "mode": "git-plan", "error": "unverified"})
 
+    def test_rule_shape(self):
+        default = {"action": "*", "resource": "*", "effect": "ask"}
+        pair = rows("ask")
+        classify = preview.rule_shape
+        self.assertEqual(classify([default], pair, pair), "general_candidate")
+        for effect in ("ask", "deny", "allow"):
+            direct = dict(default, action="git_status", effect=effect)
+            self.assertEqual(classify([default, direct], pair, pair), "tool_rule")
+        for bad in (None, [], [None], [dict(default, action="git_*")], [dict(default, resource="short")],
+                    [dict(default, effect="invalid")], [default, dict(default, effect="allow")],
+                    [default, dict(default, action="git", extra="unknown")]):
+            self.assertEqual(classify(bad, pair, pair), "unknown")
+        for changed in (rows("deny"), rows("ask", "deny"), rows("ask", "ask"), rows()):
+            self.assertEqual(classify([default], pair, changed), "different_decisions")
+            self.assertEqual(classify([default], changed, pair), "different_decisions")
+
+    def test_source_bound_to_observed_decisions(self):
+        import hashlib
+        rules = [{"action": "*", "resource": "*", "effect": "ask"}]
+        agents = [{"id": "build", "permissions": rules}]
+        saved = []
+        stamp = hashlib.sha256(json.dumps([rules, saved], sort_keys=True).encode()).hexdigest()
+
+        def api(path):
+            return {"data": {"/api/agent": agents, "/api/permission/saved": saved}[path]}
+
+        self.assertEqual(preview.checked_rules(api, stamp), rules)
+        saved.append("private")
+        with self.assertRaises(ValueError):
+            preview.checked_rules(api, stamp)
+        saved.clear()
+        agents.append(agents[0])
+        with self.assertRaises(ValueError):
+            preview.checked_rules(api, stamp)
+
     def test_decisions(self):
         for first, last, expected in ((rows(), rows(), "allow"), (rows("ask"), rows(), "ask"),
                                       (rows(), rows(shell="ask"), "ask"), (rows("deny"), rows(), "deny"),
