@@ -79,6 +79,28 @@ def prepare(root):
             "binding": record}
 
 
+def local_rules(meta):
+    # В новый конфигурационный файл попадают только значения из этого закрытого списка.
+    allowed = {b"autocrlf": (b"true", b"false", b"input"), b"filemode": (b"true", b"false"),
+               b"ignorecase": (b"true", b"false")}
+    rules = {b"filemode": b"false", b"ignorecase": b"true"} if sys.platform == "win32" else {}
+    core = False
+    for raw in regular(meta / "config").splitlines():
+        line = raw.strip().lower()
+        if line.startswith(b"["):
+            core = bool(re.fullmatch(rb"\[\s*core\s*\]\s*([#;].*)?", line))
+        elif core:
+            name, _, raw_value = line.partition(b"=")
+            name = name.strip()
+            if name in allowed:
+                value = re.split(rb"[#;]", raw_value, maxsplit=1)[0].strip()
+                require(value in allowed[name])
+                rules[name] = value
+    config = b"[core]\n" + b"".join(b" " + k + b" = " + v + b"\n" for k, v in sorted(rules.items()))
+    exclude = meta / "info" / "exclude"
+    return config, regular(exclude) if os.path.lexists(exclude) else b""
+
+
 def snapshot(root):
     meta = root / ".git"
     for extra in ("commondir", "config.worktree", "index.lock", "info/sparse-checkout",
@@ -100,7 +122,7 @@ def snapshot(root):
     require(re.fullmatch(rb"[0-9a-f]{40}", value) and not PRIVATE.search(ref.decode("ascii")))
     index = regular(meta / "index", 16 * 2**20)
     require(index[:4] == b"DIRC" and int.from_bytes(index[4:8], "big") in (2, 3, 4))
-    return head, value, index
+    return head, value, index, local_rules(meta)
 
 
 def run_bounded(argv, directory, env):
@@ -149,7 +171,7 @@ def display(data, branch, head):
 
 def read_status(root, record, mode):
     require(mode in ("short", "branch") and binding(root) == record)
-    head, value, index = snapshot(root)
+    head, value, index, rules = snapshot(root)
     branch = mode == "branch"
     # Снимок для чтения. Конфигурация, хуки и ссылки на программы из проекта не копируются.
     with tempfile.TemporaryDirectory() as temp:
@@ -158,8 +180,9 @@ def read_status(root, record, mode):
         meta = private / "metadata"
         (meta / "refs").mkdir(parents=True)
         (meta / "objects").mkdir()
-        if sys.platform == "win32":
-            (meta / "config").write_bytes(b"[core]\n filemode = false\n ignorecase = true\n")
+        (meta / "config").write_bytes(rules[0])
+        (meta / "info").mkdir()
+        (meta / "info/exclude").write_bytes(rules[1])
         (meta / "HEAD").write_bytes(head + b"\n")
         (meta / "packed-refs").write_bytes(value + b" " + head[5:] + b"\n")
         (meta / "index").write_bytes(index)
@@ -175,7 +198,7 @@ def read_status(root, record, mode):
             argv.append("--branch")
         require(binding(root) == record)
         data = run_bounded(argv, private, env)
-        require(binding(root) == record and snapshot(root) == (head, value, index))
+        require(binding(root) == record and snapshot(root) == (head, value, index, rules))
         return display(data, branch, head)
 
 

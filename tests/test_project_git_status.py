@@ -53,7 +53,7 @@ class Status(unittest.TestCase):
             run.assert_not_called()
 
     def test_reader_digest(self):
-        self.assertEqual(self.args["digest"], "b7f561caef1efd3b22363e0cc67f43fccc126a4dcffafd15ff9f27d69705ce42")
+        self.assertEqual(self.args["digest"], "43232d3ac5cc5150d897dcc11d1ca21a82ba9c61212c810e456e7cd08cf941aa")
 
     def test_identity_roundtrip(self):
         for name in ("meta", "objects", "git"):
@@ -84,6 +84,31 @@ class Status(unittest.TestCase):
         self.assertEqual(self.invoke(), "A  sample.txt")
         (self.root / "sample.txt").write_text("changed\n")
         self.assertEqual(self.invoke(), "AM sample.txt")
+
+    def test_crlf_and_exclude(self):
+        self.git("config", "core.autocrlf", "true")
+        (self.root / ".git/info/exclude").write_bytes(b"extra.txt\n")
+        (self.root / "extra.txt").write_text("extra\n")
+        sample = self.root / "sample.txt"
+        sample.write_bytes(b"sample\r\n")
+        self.git("add", "sample.txt")
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "commit", "-q", "-m", "fixture")
+        self.git("pack-refs", "--all")
+        sample.write_bytes(b"sample\r\n")
+        self.assertEqual(self.invoke("branch"), "## sample-branch")
+        sample.write_bytes(b"revised\r\n")
+        self.assertEqual(self.invoke(), " M sample.txt")
+
+    def test_local_rules(self):
+        meta = self.root / ".git"
+        (meta / "config").write_bytes(b"[core]\n autocrlf = input\n hooksPath = absent\n"
+                                      b"[filter \"fixture\"]\n clean = absent\n[include]\n path = absent\n")
+        data, _ = reader.local_rules(meta)
+        self.assertIn(b"autocrlf = input", data)
+        self.assertNotIn(b"absent", data)
+        (meta / "config").write_bytes(b"[core]\n autocrlf = other\n")
+        self.blocked()
 
     def test_trust(self):
         _change(self.state, "update", str(self.root), ["test"])
