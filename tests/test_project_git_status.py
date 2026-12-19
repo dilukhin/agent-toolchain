@@ -53,7 +53,7 @@ class Status(unittest.TestCase):
             run.assert_not_called()
 
     def test_reader_digest(self):
-        self.assertEqual(self.args["digest"], "43232d3ac5cc5150d897dcc11d1ca21a82ba9c61212c810e456e7cd08cf941aa")
+        self.assertEqual(self.args["digest"], "1bda355050ac59eb947a3895b992f2dfdd2782252a684c8b50f961a16ff168a7")
 
     def test_identity_roundtrip(self):
         for name in ("meta", "objects", "git"):
@@ -99,6 +99,43 @@ class Status(unittest.TestCase):
         self.assertEqual(self.invoke("branch"), "## sample-branch")
         sample.write_bytes(b"revised\r\n")
         self.assertEqual(self.invoke(), " M sample.txt")
+
+    def test_matches_local_git(self):
+        def compare():
+            index = self.root / ".git/index"
+            original = index.read_bytes()
+            for mode in ("short", "branch"):
+                flags = ["--branch"] if mode == "branch" else []
+                raw = self.git("--no-optional-locks", "status", "--short", "-z", *flags)
+                expected = "\n".join(raw.decode("utf-8").split("\0")[:-1])
+                self.assertEqual(self.invoke(mode), expected)
+            self.assertEqual(index.read_bytes(), original)
+
+        compare()
+        self.git("add", "sample.txt")
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "commit", "-q", "-m", "fixture")
+        compare()
+        (self.root / "sample.txt").write_bytes(b"edited\n")
+        other = self.root / "ещё один файл.txt"
+        other.write_bytes(b"first\n")
+        self.git("add", other.name)
+        other.write_bytes(b"second\n")
+        (self.root / "extra file.txt").write_bytes(b"untracked\n")
+        compare()
+        (self.root / "sample.txt").unlink()
+        self.git("pack-refs", "--all")
+        compare()
+
+    def test_protected_component(self):
+        for name in ("AgEnTs.md", "claude.MD", "module.key", "backup.env", "old.pfx"):
+            with self.subTest(name=name):
+                for tail in ("/", "/ordinary.txt"):
+                    raw = ("?? sample.txt\0?? folder/" + name + tail + "\0").encode()
+                    with self.assertRaises(ValueError):
+                        reader.display(raw, False, b"")
+        self.git("checkout", "-q", "-b", "feature/AGENTS.md/fixture")
+        self.blocked("branch")
 
     def test_local_rules(self):
         meta = self.root / ".git"

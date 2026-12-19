@@ -20,8 +20,13 @@ from setup_workspace_trust import WorkspaceTrustProvider, observe_workspace, _pl
 from toolchain_state import canonical_state_dir
 
 LIMIT = 65536
-PRIVATE = re.compile(r"(^|/)(\.|agents\.md$|claude\.md$|opencode\.|id_rsa|id_ed25519)|"
+PRIVATE = re.compile(r"^(\.|agents\.md$|claude\.md$|opencode\.|id_rsa|id_ed25519)|"
                      r"credential|password|secret|token|\.(env|key|pem|p12|pfx)(\.|$)", re.I)
+
+
+def protected_path(name):
+    # Как и в профиле OpenCode, проверяем каждую часть пути, включая каталоги.
+    return any(PRIVATE.search(part) for part in name.split("/"))
 
 
 def require(ok):
@@ -119,7 +124,7 @@ def snapshot(root):
                    if line[40:] == b" " + ref]
         require(len(matches) == 1)
         value = matches[0]
-    require(re.fullmatch(rb"[0-9a-f]{40}", value) and not PRIVATE.search(ref.decode("ascii")))
+    require(re.fullmatch(rb"[0-9a-f]{40}", value) and not protected_path(ref.decode("ascii")))
     index = regular(meta / "index", 16 * 2**20)
     require(index[:4] == b"DIRC" and int.from_bytes(index[4:8], "big") in (2, 3, 4))
     return head, value, index, local_rules(meta)
@@ -165,7 +170,7 @@ def display(data, branch, head):
         require(rows and rows[0] == "## " + head.decode("ascii").removeprefix("ref: refs/heads/"))
     for row in rows[int(branch):]:
         require(re.fullmatch(r"[ MADUT?!]{2} [^\x00-\x1f\x7f]+", row)
-                and row[3:].isprintable() and "\\" not in row and not PRIVATE.search(row[3:]))
+                and row[3:].isprintable() and "\\" not in row and not protected_path(row[3:]))
     return "\n".join(rows)
 
 
