@@ -147,7 +147,12 @@ def main(binary):
                 raw = cli(project, "preview", *args, "--json")
                 assert raw.isascii() and all(s not in raw for s in ("sample.txt", "--accept", token, "layers", "workspace"))
                 report = json.loads(raw)
-                assert not report["enabled"] and not report["check_always"] and len(report["cases"]) == 9
+                assert not report["enabled"] and not report["check_always"] and len(report["cases"]) == 10
+                assert report["cases"]["branch_status"] == {"before": "allow", "after": "ask"}
+                assert "branch_status" in report["extra_asks"]
+                assert re.search(r"git status --short --branch\s+разрешено\s+запрос", before)
+                assert any("git status --short --branch" in line for line in before.splitlines()
+                           if line.startswith("Дополнительные запросы при включении профиля"))
                 assert report["unknown_cases"] == [
                     key for key, pair in report["cases"].items() if "unknown" in pair.values()
                 ]
