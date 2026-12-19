@@ -19,6 +19,72 @@ def rows(tool="allow", shell="allow"):
 
 
 class PreviewTests(unittest.TestCase):
+    def test_plan_compares_current_profile_with_tool_and_return(self):
+        from setup_project_profile import LABELS
+        base = dict.fromkeys(LABELS, "allow")
+        base.update(search="ask", edit="ask", outside="ask")
+        profile = dict(base, search="allow", edit="allow", protected="deny", destructive="deny",
+                       branch_status="ask", compound="ask")
+        git = preview.forecast(False, False, rows(), rows("ask", "ask"))
+        report = preview.transition(git, base, profile, profile)
+        self.assertEqual(report["new_allows"], ["search", "edit"])
+        self.assertEqual(report["extra_asks"], ["git_status", "compound", "branch_status"])
+        self.assertIn("protected", report["restored_allows"])
+        self.assertEqual(report["two_checks_ask"], ["short", "branch"])
+        self.assertEqual(report["git_checks"]["branch"]["with_current_trust"], "unavailable")
+        self.assertFalse(report["tool_enabled"])
+        output = io.StringIO()
+        with redirect_stdout(output):
+            preview.print_plan(report)
+        self.assertIn("Прогноз условный", output.getvalue())
+        self.assertIn("Обе проверки", output.getvalue())
+        git = preview.forecast(True, True, rows(), rows())
+        report = preview.transition(git, base, profile, profile)
+        self.assertEqual(report["new_allows"], ["branch_status"])
+        self.assertEqual(report["extra_asks"], [])
+        self.assertEqual(report["direct_shell"], {"short": "ask", "branch": "ask"})
+        self.assertEqual(report["restored_allows"], [])
+
+    def test_plan_rejects_mismatch_and_preserves_deny(self):
+        from setup_project_profile import LABELS
+        base = dict.fromkeys(LABELS, "ask")
+        base.update(edit="deny", git_status="deny", branch_status="deny")
+        profile = dict(base, protected="deny", destructive="deny")
+        git = preview.forecast(True, True, rows(shell="deny"), rows(shell="deny"))
+        plan = preview.transition(git, base, profile, dict(profile, search="unknown"))
+        self.assertEqual(plan["direct_shell"], {"short": "deny", "branch": "deny"})
+        self.assertEqual(plan["unknown_cases"], ["search"])
+        for changed in (dict(profile, edit="allow"), dict(profile, protected="ask"),
+                        dict(profile, compound="allow"), dict(profile, outside="allow"),
+                        dict(profile, read="unexpected"), dict(profile, extra="ask")):
+            with self.assertRaises(ValueError):
+                preview.transition(git, base, profile, changed)
+        with self.assertRaises(ValueError):
+            preview.transition(git, dict(base, git_status="ask"), profile, profile)
+
+    def test_plan_refuses_external_link_or_changed_sample(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            sample = root / "sample.txt"
+            sample.write_bytes(b"fixture")
+            initial = preview.sample_file(root, sample.name)
+            sample.write_bytes(b"changed content")
+            self.assertNotEqual(initial, preview.sample_file(root, sample.name))
+            for invalid in ("", "..", str(sample), "../sample.txt", "workspace-trust.json", "x:y"):
+                with self.assertRaises(ValueError):
+                    preview.sample_file(root, invalid)
+            other = root / "other.txt"
+            other.hardlink_to(sample)
+            with self.assertRaises(ValueError):
+                preview.sample_file(root, sample.name)
+
+    def test_plan_failure_is_anonymous(self):
+        with patch.object(preview, "inspect", side_effect=ValueError("private")):
+            result = io.StringIO()
+            with redirect_stdout(result):
+                self.assertEqual(preview.run_preview(Path.cwd(), True, "private.txt"), 2)
+            self.assertEqual(json.loads(result.getvalue()), {"schema": 1, "mode": "git-plan", "error": "unverified"})
+
     def test_decisions(self):
         for first, last, expected in ((rows(), rows(), "allow"), (rows("ask"), rows(), "ask"),
                                       (rows(), rows(shell="ask"), "ask"), (rows("deny"), rows(), "deny"),

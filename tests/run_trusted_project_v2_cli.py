@@ -160,6 +160,41 @@ def check_status_call(api, root, mode, *, allowed):
         api(route, method="DELETE")
 
 
+def git_plan(root, expected=0):
+    raw = cli(root, "git-plan", "--file", "sample.txt", "--json", expected=expected)
+    assert raw.isascii() and all(item not in raw for item in ("sample.txt", "--accept", "binding", "sha256", "layers"))
+    plan = json.loads(raw)
+    if expected:
+        assert plan == {"schema": 1, "mode": "git-plan", "error": "unverified"}
+    else:
+        assert plan["mode"] == "git-plan" and not plan["tool_enabled"] and plan["ui_prompts"] is None
+        assert len(plan["cases"]) == 10 and not plan["unknown_cases"]
+    return plan
+
+
+def check_planned_task(api, root, plan):
+    from opencode_v2_fixture_task import CALLS
+    from setup_project_preview import decisions
+
+    sample = root / "sample.txt"
+    original = sample.read_bytes()
+    direct, _ = decisions(api, root, sample.name, candidate=True)
+    assert direct["git_status"] == plan["direct_shell"]["short"] == "ask"
+    assert direct["branch_status"] == plan["direct_shell"]["branch"] == "ask"
+    for key in ("protected", "destructive", "outside", "compound"):
+        assert direct[key] == plan["cases"][key]["proposed"]
+    saved = CALLS[2]
+    try:
+        for key, mode in (("git_status", "short"), ("branch_status", "branch")):
+            assert all(plan["cases"][k]["proposed"] == "allow" for k in ("read", "search", key, "edit", "verify"))
+            CALLS[2] = ("git_status", {"mode": mode})
+            run_task(api, root, "git-plan-" + mode)
+            sample.write_bytes(original)
+    finally:
+        CALLS[2] = saved
+        sample.write_bytes(original)
+
+
 def check_installed_status(core, root, registry, report):
     import proxy_tools
     from setup_inventory import guarded_opencode_target
@@ -172,6 +207,11 @@ def check_installed_status(core, root, registry, report):
     saved = registry.read_bytes()
     before = report(root)
     assert all(r["with_current_trust"] == "allow" for r in before["cases"].values())
+    plan = git_plan(root)
+    assert not plan["profile_enabled"] and plan["git_read_confirmed"]
+    assert plan["git_checks"] == before["cases"] and not plan["two_checks_ask"]
+    assert not plan["extra_asks"] and not plan["restored_allows"] and "search" in plan["new_allows"]
+    assert registry.read_bytes() == saved and not location(root)[1].exists()
     with tempfile.TemporaryDirectory(dir=root.parent) as package, proxy_tools.project_probe_environment() as env:
         subprocess.run([sys.executable, "-I", "-B", "-S", "-c", PREPARE_STATUS, str(core), str(root), package],
                        cwd=core, check=True, timeout=30)
@@ -186,6 +226,7 @@ def check_installed_status(core, root, registry, report):
         with server(command, root, env) as api:
             stamp = layers(api, True)
             check_registry_rules(api, root, registry, active=True)
+            check_planned_task(api, root, plan)
             for mode in before["cases"]:
                 check_status_call(api, root, mode, allowed=True)
             assert registry.read_bytes() == saved
@@ -197,6 +238,9 @@ def check_installed_status(core, root, registry, report):
     after = report(root)
     assert not after["git_read_confirmed"] and not location(root)[1].exists()
     assert all(r["with_current_trust"] == "unavailable" for r in after["cases"].values())
+    output = cli(root, "git-plan", "--file", "sample.txt")
+    assert "Прогноз условный" in output and "--accept" not in output
+    assert registry.read_bytes() == revoked and not location(root)[1].exists()
     print("Проверены оба варианта git_status, отзыв без перезапуска и защита реестра", flush=True)
 
 
@@ -217,6 +261,7 @@ def check_git_preview(project, sibling, config, provider, core, version):
 
     if not version.endswith("2.4.6"):
         report(project, 2)
+        git_plan(project, 2)
         return
     state = canonical_state_dir()
     assert state.is_relative_to(project.parent / "home")
@@ -355,6 +400,12 @@ def main(binary):
                 assert json.loads(cli(project, "status", "--json"))["enabled"] is True
                 assert "включён" in cli(project, "enable", *args, "--accept", token)
                 assert (receipt.read_bytes(), receipt.stat().st_mtime_ns) == stamp
+                if stage == "legacy" and report["version"] == "2.4.6":
+                    plan = git_plan(project)
+                    assert plan["profile_enabled"] and not plan["git_read_confirmed"]
+                    assert plan["cases"]["branch_status"]["current"] == "ask"
+                    assert plan["cases"]["git_status"]["current"] == "allow"
+                    assert (receipt.read_bytes(), receipt.stat().st_mtime_ns) == stamp
                 assert "выключен" in cli(sibling, "status")
                 name = "opencode" if stage == "clean" else "opencode-proxied"
                 launcher = public / (name + (".cmd" if os.name == "nt" else ""))
