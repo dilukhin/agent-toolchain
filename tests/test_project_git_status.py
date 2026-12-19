@@ -52,6 +52,9 @@ class Status(unittest.TestCase):
                 self.invoke(mode)
             run.assert_not_called()
 
+    def test_reader_digest(self):
+        self.assertEqual(self.args["digest"], "b7f561caef1efd3b22363e0cc67f43fccc126a4dcffafd15ff9f27d69705ce42")
+
     def test_identity_roundtrip(self):
         for name in ("meta", "objects", "git"):
             self.assertRegex(self.record[name], r"^\d+:\d+$")
