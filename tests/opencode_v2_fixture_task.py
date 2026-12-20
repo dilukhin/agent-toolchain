@@ -74,7 +74,12 @@ def local_model(*, advice_requests=None):
             thread.join()
 
 
-def run_task(api, project: Path, stage: str) -> None:
+def run_task(api, project: Path, stage: str, *, git_mode=None, expected=None) -> int:
+    if expected is None:
+        expected = ["grep", "edit"] if stage == "legacy" else []
+    allowed = {"grep": ["sample"], "edit": ["sample.txt"]}
+    if expected not in ([], ["edit"], ["grep", "edit"]) or git_mode not in (None, "short", "branch"):
+        raise AssertionError("Неизвестный сценарий проверки")
     session = api("/api/session", {
         "agent": "build", "model": {"providerID": "fixture", "id": "fixture"},
         "location": {"directory": str(project)}, "title": "Project permissions fixture",
@@ -86,7 +91,8 @@ def run_task(api, project: Path, stage: str) -> None:
     while time.monotonic() < deadline:
         for req in api(route + "/permission")["data"]:
             key = (req["action"], req["resources"])
-            if stage != "legacy" or key not in [("grep", ["sample"]), ("edit", ["sample.txt"])]:
+            if (len(approvals) >= len(expected) or key[0] != expected[len(approvals)]
+                    or key[1] != allowed[key[0]]):
                 raise AssertionError(f"{stage}: unexpected tool permission {key[0]}")
             api(route + f"/permission/{req['id']}/reply", {"decision": "once"})
             approvals.append(key[0])
@@ -111,7 +117,12 @@ def run_task(api, project: Path, stage: str) -> None:
             raise AssertionError(f"{stage}: missing result from tool {index}")
     if (project / "sample.txt").read_text(encoding="utf-8") != "revised\n":
         raise AssertionError(f"{stage}: wrong file content")
-    if approvals != (["grep", "edit"] if stage == "legacy" else []):
+    if git_mode:
+        output = "\n".join(item.get("text", "") for item in tool_parts[2]["state"]["content"])
+        if "?? sample.txt" not in output or ("## sample-branch" in output) != (git_mode == "branch"):
+            raise AssertionError("Не подтверждён результат Git для выбранного режима")
+    if approvals != expected or api(route + "/permission")["data"]:
         raise AssertionError(f"{stage}: unexpected one-time responses: {approvals}")
     print(json.dumps({"task": stage, "observed_tools": len(tool_parts), "file_verified": True,
                       "once_replies": approvals, "visible_ui_prompts": None}), flush=True)
+    return len(approvals)

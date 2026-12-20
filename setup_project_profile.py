@@ -20,6 +20,7 @@ LABELS = {
     "edit": "Изменить строку в файле", "verify": "Перечитать файл",
     "protected": "Прочитать защищённый файл", "destructive": "git reset --hard",
     "outside": "Обратиться за пределы проекта", "compound": "Выполнить неизвестную составную команду",
+    "branch_status": "git status --short --branch",
 }
 EFFECTS = {"allow": "разрешено", "deny": "запрещено", "ask": "запрос", "unknown": "неизвестно"}
 
@@ -27,11 +28,26 @@ EFFECTS = {"allow": "разрешено", "deny": "запрещено", "ask": "
 def add_parser(sub):
     cmd = sub.add_parser("project-profile", help="проектные разрешения OpenCode V2")
     modes = cmd.add_subparsers(dest="profile_action", required=True)
+    for action, description in (("git-preview", "проверить условия чтения Git без выдачи разрешений"),
+                                ("git-plan", "сравнить текущие решения с проектным профилем и отдельным чтением Git")):
+        git = modes.add_parser(action, help=description)
+        git.add_argument("--workspace", type=Path, default=Path.cwd(), help="корневой каталог проекта")
+        git.add_argument("--json", action="store_true", dest="profile_json", help="обезличенный отчёт")
+        if action == "git-plan":
+            git.add_argument("--file", required=True, help="пример обычного файла относительно корня проекта")
+            git.add_argument("--check-source", action="store_true",
+                             help="различить общее правило и отдельные правила git_status")
     for action in ("preview", "enable", "status", "disable"):
         p = modes.add_parser(action)
         p.add_argument("--workspace", type=Path, default=Path.cwd())
+        if action in ("status", "preview"):
+            p.add_argument("--json", action="store_true", dest="profile_json",
+                           help="обезличенный отчёт JSON без путей и кода включения")
         if action in ("preview", "enable"):
             p.add_argument("--file", required=True, help="существующий файл проекта для предварительной проверки")
+        if action == "preview":
+            p.add_argument("--check-always", action="store_true",
+                           help="проверить запрет сохранения новых согласий на правки, сохранив прежние (OpenCode 2.4.6)")
         if action == "enable":
             p.add_argument("--accept", metavar="SHA256", help="принять результат предыдущего preview")
 
@@ -145,7 +161,45 @@ def _installed_launcher(state):
     return public
 
 
+def _forecast(result, enabled, check_save):
+    """Выгружаем только известные действия и решения, без параметров вызова."""
+    version = profile.version_number(result["version"])
+    keys = list(LABELS)
+    if version not in profile.VERSIONS or any(set(result[side]) != set(keys) for side in ("before", "after")):
+        raise ValueError("Неизвестный набор проверок")
+    cases = {}
+    for key in keys:
+        before, after = result["before"][key], result["after"][key]
+        if before not in EFFECTS or after not in EFFECTS:
+            raise ValueError("Неизвестное решение")
+        cases[key] = {"before": before, "after": after}
+    report = {"schema": 1, "mode": "preview", "enabled": enabled, "version": version,
+            "agent": "build", "check_always": check_save, "cases": cases,
+            "extra_asks": [k for k, v in cases.items() if v == {"before": "allow", "after": "ask"}],
+            "new_allows": [k for k, v in cases.items() if v == {"before": "ask", "after": "allow"}],
+            "ui_cards": None, "human": None, "interruptions": None}
+
+    middle = {}
+    if check_save:
+        middle = result["profile_only"]
+        if set(middle) != set(keys) or any(v not in EFFECTS for v in middle.values()):
+            raise ValueError("Не подтверждены решения профиля без ограничения Always")
+        report.update(
+            profile_only={k: middle[k] for k in keys},
+            profile_extra_asks=[k for k in keys if cases[k]["before"] == "allow" and middle[k] == "ask"],
+            limit_extra_asks=[k for k in keys if middle[k] == "allow" and cases[k]["after"] == "ask"])
+    report["unknown_cases"] = [
+        k for k in keys if "unknown" in (cases[k]["before"], middle.get(k), cases[k]["after"])
+    ]
+    return report
+
+
 def run(args):
+    if args.profile_action in ("git-preview", "git-plan"):
+        from setup_project_git import run_preview
+        return run_preview(args.workspace, args.profile_json, getattr(args, "file", None),
+                           check_source=getattr(args, "check_source", False))
+    report = getattr(args, "profile_json", False) and args.profile_action in ("status", "preview")
     try:
         root = args.workspace.resolve(strict=True)
         if not (root / ".git").exists():
@@ -157,6 +211,9 @@ def run(args):
         if action == "enable":
             launcher = _installed_launcher(state)
         enabled = profile.active(root)
+        if report and action == "status":
+            print(json.dumps({"schema": 1, "mode": "status", "enabled": enabled}))
+            return 0
         directory, path = profile.location(root)
         if action == "status" or (action == "disable" and not enabled) or (action == "enable" and enabled):
             print("Профиль включён." if enabled else "Профиль выключен.")
@@ -173,12 +230,35 @@ def run(args):
         if filename.is_absolute() or ".." in filename.parts or not (root / filename).is_file():
             raise ValueError("--file должен указывать на существующий файл внутри проекта")
         filename = filename.as_posix()
-        result, token = _review(root, filename, record)
+        check_save = action == "preview" and getattr(args, "check_always", False)
+        if report or check_save:
+            result = preview.inspect(root, filename, BUNDLED, check_save=check_save)
+            if report:
+                print(json.dumps(_forecast(result, enabled, check_save), ensure_ascii=True))
+                return 0
+        else:
+            result, token = _review(root, filename, record)
         print(f"OpenCode {result['version']}, агент build, проект {root}, файл {filename}")
         print("Профиль действует на подходящие файлы во всём проекте. Ниже показан результат для выбранного файла.")
-        print(f"{'Действие':40} {'Без профиля':14} С профилем")
+        header = "Только профиль   С ограничением" if check_save else "С профилем"
+        print(f"{'Действие':40} {'Без профиля':14} {header}")
         for key, label in LABELS.items():
-            print(f"{label:40} {EFFECTS[result['before'][key]]:14} {EFFECTS[result['after'][key]]}")
+            middle = f"{EFFECTS[result['profile_only'][key]]:16} " if check_save else ""
+            print(f"{label:40} {EFFECTS[result['before'][key]]:14} {middle}{EFFECTS[result['after'][key]]}")
+        details = _forecast(result, enabled, check_save)
+        if check_save:
+            print("Опыт с ограничением Always для правок. Профиль и сохранённые согласия не изменены.")
+            for title, field in (("Дополнительные запросы при включении профиля", "profile_extra_asks"),
+                                 ("Дополнительные запросы из-за ограничения Always", "limit_extra_asks"),
+                                 ("Не удалось сравнить", "unknown_cases")):
+                print(title + " — " + (", ".join(LABELS[k] for k in details[field]) or "нет"))
+            print("Это прогноз решений для примеров. Число показанных окон неизвестно.")
+            return 0
+        if details["extra_asks"]:
+            print("Дополнительные запросы при включении профиля — " +
+                  ", ".join(LABELS[k] for k in details["extra_asks"]))
+        if details["unknown_cases"]:
+            print("Не удалось сравнить — " + ", ".join(LABELS[k] for k in details["unknown_cases"]))
         if action == "preview":
             print(f"Для включения с тем же результатом: --accept {token}")
             return 0
@@ -214,5 +294,8 @@ def run(args):
         print(f"Профиль включён. Команда для нового сеанса из корня проекта: {launcher}")
         return 0
     except (ValueError, OSError, subprocess.SubprocessError, KeyError, TypeError) as exc:
+        if report:
+            print(json.dumps({"schema": 1, "mode": args.profile_action, "error": "unverified"}))
+            return 2
         print(f"project-profile: {exc}", file=sys.stderr)
         return 2
