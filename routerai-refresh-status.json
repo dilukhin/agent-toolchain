@@ -3,19 +3,19 @@
   "schema": 1,
   "owner": "agent-toolchain:routerai-status:v1",
   "completion_contract": 1,
-  "updated_at": "2026-12-20T09:31:51Z",
+  "updated_at": "2026-12-21T10:43:30Z",
   "published": {
     "catalog_observed_at": "2026-12-18T13:23:24Z",
     "main_sha": "402bb9a1386958c6954b3cf930e04230b9b2f3f7"
   },
   "last_successful_check": {
-    "at": "2026-12-20T09:21:35Z",
+    "at": "2026-12-21T10:32:35Z",
     "catalog_changed": true
   },
   "last_attempt": {
-    "at": "2026-12-20T09:31:51Z",
+    "at": "2026-12-21T10:43:30Z",
     "trigger": "schedule",
-    "run_id": 50606966143,
+    "run_id": 50781147882,
     "run_attempt": 1,
     "status": "failed",
     "phase": "publish-prices",
@@ -26,8 +26,8 @@
     }
   },
   "candidate": {
-    "catalog_observed_at": "2026-12-20T09:21:33Z",
-    "branch_sha": "4b0ce72be9591956ba6a425bbdd687c07f83deb3",
+    "catalog_observed_at": "2026-12-21T10:32:33Z",
+    "branch_sha": "5c26b355afe9ceb6ac41d429a498fb5b301434eb",
     "pr_number": 163,
     "validation": "success"
   }
