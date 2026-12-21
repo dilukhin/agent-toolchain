@@ -58,6 +58,9 @@ jobs:
       - name: Validate transitional YC guard unit tests
         shell: powershell
         run: py -3 -m unittest tests.test_yc_transitional_guard_deployment tests.test_yc_transitional_entry -v
+      - name: Проверить переключение выпусков ssh_relay без установки
+        shell: powershell
+        run: py -3 -m unittest tests.test_relay_release_switch -v
       - name: Validate PowerShell bootstrap and retired interface syntax
         shell: powershell
         run: |
@@ -139,6 +142,8 @@ jobs:
             ./tests/run_managed_tools_integration.py
       - name: Validate transitional YC guard unit tests
         run: python3 -m unittest tests.test_yc_transitional_guard_deployment tests.test_yc_transitional_entry -v
+      - name: Проверить переключение выпусков ssh_relay без установки
+        run: python3 -m unittest tests.test_relay_release_switch -v
       - name: Validate read-only P0 metrics
         run: python3 -m unittest tests.test_opencode_permissions_pilot_metrics -v
       - name: Validate project-scoped P0 enable guard
