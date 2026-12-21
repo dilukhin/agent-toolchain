@@ -304,6 +304,65 @@ def check_installed_status(core, root, registry, report):
     print("Проверены оба варианта git_status, отзыв без перезапуска и защита реестра", flush=True)
 
 
+def check_revision_plan(project, config, provider, version):
+    from setup_workspace_trust import _change, REGISTRY_NAME
+    from toolchain_state import canonical_state_dir
+
+    parent = project.parent / "folder"
+    child = parent / "nested"
+    child.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q"], cwd=child, check=True)
+    state = canonical_state_dir()
+    registry = state / REGISTRY_NAME
+    prior = registry.read_bytes() if registry.exists() else None
+    oid = "a" * 40
+    args = ("revision-plan", "--repository", child.name, "--commit", oid, "--json")
+
+    def forecast(expected=0):
+        raw = cli(parent, *args, expected=expected)
+        assert raw.isascii() and all(value not in raw for value in (oid, child.name, "rev-parse", "--accept"))
+        row = json.loads(raw)
+        if expected:
+            assert row == {"schema": 1, "mode": "revision-plan", "error": "unverified"}
+        else:
+            assert not row["parent_git"] and not row["parent_profile_enabled"] and not row["child_profile_enabled"]
+            assert not row["tool_enabled"] and row["ui_prompts"] is None
+            assert set(row["cases"]) == {"verify", "refs"}
+        return row
+
+    if not version.endswith("2.4.6"):
+        forecast(2)
+        return
+    original = config.read_bytes()
+    settings = json.loads(LEGACY.read_bytes())
+    directory = r".\nested" if sys.platform == "win32" else "./nested"
+    settings["permission"]["bash"].update({
+        f"git --no-optional-locks --no-lazy-fetch -C {directory} rev-parse --verify '{oid}^{{commit}}'": "allow",
+        f"git --no-optional-locks -C {directory} rev-parse HEAD origin/main": "deny"})
+    contents = json.dumps({**settings, "provider": provider}).encode()
+    try:
+        config.write_bytes(contents)
+        report = forecast()
+        assert (registry.read_bytes() if registry.exists() else None) == prior
+        assert not report["git_read_confirmed"]
+        assert report["extra_asks"] == ["verify"]
+        assert report["cases"]["refs"]["permissions"] == "deny"
+        assert report["cases"]["verify"]["with_current_trust"] == "unavailable"
+        assert _change(state, "add", str(child), ["git_read"])
+        saved = registry.read_bytes()
+        report = forecast()
+        assert report["git_read_confirmed"]
+        assert report["cases"]["verify"]["with_current_trust"] == "ask"
+        assert report["cases"]["refs"]["with_current_trust"] == "deny"
+        assert config.read_bytes() == contents and registry.read_bytes() == saved
+        assert not location(parent)[1].exists() and not location(child)[1].exists()
+        assert _change(state, "remove", str(child))
+        assert not forecast()["git_read_confirmed"]
+        print("Проверены прогноз ревизий, отзыв доверия и раздельные права двух каталогов", flush=True)
+    finally:
+        config.write_bytes(original)
+
+
 def check_git_preview(project, sibling, config, provider, core, version):
     from setup_workspace_trust import _change, REGISTRY_NAME
     from toolchain_state import canonical_state_dir
@@ -519,6 +578,7 @@ def main(binary):
             cli(project, "enable", *args, "--accept", token, expected=2)
             assert not receipt.exists()
             check_git_preview(project, sibling, config, provider, core, version)
+            check_revision_plan(project, config, provider, version)
             local = project / "opencode.json"
             local.write_text(json.dumps({"agents": {"build": {"permissions": [
                 {"action": "edit", "resource": "sample.txt", "effect": "deny"}]}}}), encoding="utf-8")

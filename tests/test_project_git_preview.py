@@ -19,6 +19,78 @@ def rows(tool="allow", shell="allow"):
 
 
 class PreviewTests(unittest.TestCase):
+    def test_revision_command_forms_and_bad_arguments(self):
+        oid = "a" * 40
+        folder = r".\repo" if sys.platform == "win32" else "./repo"
+        self.assertEqual(preview.revision_commands("repo", oid), {
+            "verify": f"git --no-optional-locks --no-lazy-fetch -C {folder} rev-parse --verify '{oid}^{{commit}}'",
+            "refs": f"git --no-optional-locks -C {folder} rev-parse HEAD origin/main"})
+        with patch.object(preview, "server") as launch:
+            for name in ("", "..", "/repo", "a/b", r"a\b", "a.", "a b", "a&&b", "a:stream",
+                         ".git", "a\n", "a*", "a'"):
+                with self.assertRaises(ValueError):
+                    preview.revision_plan(Path.cwd(), name, oid)
+            for value in (oid[:-1], oid + "\n", "HEAD", oid + "^{commit}", oid + " && echo"):
+                with self.assertRaises(ValueError):
+                    preview.revision_plan(Path.cwd(), "repo", value)
+            launch.assert_not_called()
+
+    def test_child_trust_does_not_follow_the_parent(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(preview, "installed", return_value="core"), \
+                patch.object(preview.profile, "active", return_value=False), \
+                patch.object(preview, "WorkspaceTrustProvider") as provider:
+            parent = Path(temp).resolve()
+            child = parent / "repo"
+            (child / ".git").mkdir(parents=True)
+            provider.return_value.lookup.side_effect = lambda identity: (
+                {"scopes": ["git_read"]} if identity["requested_root"] == str(parent) else None)
+            state = preview.revision_conditions(parent, "repo")
+            self.assertFalse(state["trusted"])
+            self.assertEqual(provider.return_value.lookup.call_args.args[0], state["child"])
+            (parent / ".git").touch()
+            with self.assertRaises(ValueError):
+                preview.revision_conditions(parent, "repo")
+            (parent / ".git").unlink()
+            (child / ".git").rmdir()
+            (child / ".git").write_text("gitdir: ../other")
+            with self.assertRaises(ValueError):
+                preview.revision_conditions(parent, "repo")
+
+    def test_revision_plan_is_conditional_and_rechecks_state(self):
+        state = {"trusted": False, "child_profile": True}
+        before = {"verify": {"git_revision": "ask", "shell": "allow"},
+                  "refs": {"git_revision": "allow", "shell": "deny"}}
+        limited = {m: {"git_revision": "ask", "shell": "ask"} for m in before}
+        with patch.object(preview, "revision_conditions", return_value=state) as observe, \
+                patch.object(preview.proxy_tools, "project_probe_environment", return_value=nullcontext({})), \
+                patch.object(preview, "probe_command", return_value=(["fixture"], "2.4.6")), \
+                patch.object(preview, "server", return_value=nullcontext(None)), \
+                patch.object(preview, "permissions") as decisions:
+            args = (Path.cwd(), "repo", "b" * 40)
+            decisions.side_effect = [(before, "same"), (limited, "same")]
+            data = preview.revision_plan(*args)
+            self.assertTrue(data["child_profile_enabled"])
+            self.assertFalse(data["parent_profile_enabled"])
+            self.assertEqual(data["extra_asks"], ["verify"])
+            self.assertEqual(data["cases"]["refs"]["permissions"], "deny")
+            self.assertEqual(data["cases"]["verify"]["with_current_trust"], "unavailable")
+            self.assertNotIn(args[-1], json.dumps(data))
+            self.assertIsNone(data["ui_prompts"])
+            decisions.side_effect = [(before, "same"), (limited, "changed")]
+            with self.assertRaises(ValueError):
+                preview.revision_plan(*args)
+            decisions.side_effect = [(before, "same"), (limited, "same")]
+            observe.side_effect = [state, state, {**state, "trusted": True}]
+            with self.assertRaises(ValueError):
+                preview.revision_plan(*args)
+
+    def test_revision_error_is_anonymous(self):
+        output = io.StringIO()
+        with patch.object(preview, "revision_plan", side_effect=ValueError("private")), redirect_stdout(output):
+            self.assertEqual(preview.run_revision_plan(Path.cwd(), "repo", "b"*40, True), 2)
+        self.assertEqual(json.loads(output.getvalue()),
+                         {"schema": 1, "mode": "revision-plan", "error": "unverified"})
+
     def test_plan_compares_current_profile_with_tool_and_return(self):
         from setup_project_profile import LABELS
         base = dict.fromkeys(LABELS, "allow")

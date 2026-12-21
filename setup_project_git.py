@@ -64,7 +64,7 @@ def conditions(root):
     return fingerprint, observed, enabled, spec
 
 
-def permissions(api, root):
+def permissions(api, root, *, commands=COMMANDS, tool="git_status"):
     stamp = layers(api, False)
     session = api("/api/session", {"agent": "build", "title": "Проверка разрешений Git",
                                    "location": {"directory": str(root)}})["data"]["id"]
@@ -72,9 +72,9 @@ def permissions(api, root):
     route = f"/api/session/{session}"
     rows = {}
     try:
-        for mode, command in COMMANDS.items():
+        for mode, command in commands.items():
             row = rows[mode] = {}
-            for action, resource in (("git_status", mode), ("shell", command)):
+            for action, resource in ((tool, mode), ("shell", command)):
                 reply = api(route + "/permission", {"action": action, "resources": [resource],
                                                      "agent": "build", "save": []})["data"]
                 effect = reply["effect"]
@@ -94,18 +94,22 @@ def permissions(api, root):
         api(route, method="DELETE")
 
 
+def paired_effect(original, candidate, tool):
+    for pair in (original, candidate):
+        require(set(pair) == {tool, "shell"} and
+                all(item in ("allow", "ask", "deny") for item in pair.values()))
+    # Запрет сильнее вопроса. Исчезновение вопроса после смены правил не даёт разрешения.
+    both = [*original.values(), *candidate.values()]
+    return ("deny" if "deny" in both else "ask" if "ask" in both else "allow")
+
+
 def forecast(enabled, trusted, before, limited):
     result = {"schema": 1, "mode": "git-preview", "version": "2.4.6", "agent": "build",
               "profile_enabled": enabled, "git_read_confirmed": trusted, "tool_enabled": False,
               "ui_prompts": None, "cases": {}}
     for mode in COMMANDS:
         original, candidate = before[mode], limited[mode]
-        for pair in (original, candidate):
-            require(set(pair) == {"git_status", "shell"} and
-                    all(item in ("allow", "ask", "deny") for item in pair.values()))
-        # Запрет сильнее вопроса. Исчезновение вопроса после смены правил не даёт разрешения.
-        both = [*original.values(), *candidate.values()]
-        decision = ("deny" if "deny" in both else "ask" if "ask" in both else "allow")
+        decision = paired_effect(original, candidate, "git_status")
         result["cases"][mode] = {"original": original, "limited": candidate,
                                  "permissions": decision, "with_current_trust": decision if trusted else "unavailable"}
     return result
@@ -220,6 +224,116 @@ def checked_rules(api, stamp):
     return rules
 
 
+def probe_command(root, env):
+    require(sys.platform in ("win32", "linux") and platform.machine().lower() in ("amd64", "x86_64"))
+    require(not env.get("OPENCODE_CONFIG_CONTENT"))
+    _, command = guarded_opencode_target()
+    command_paths(root, command)
+    version = subprocess.run([*command, "--version"], env=env, cwd=root, stdin=subprocess.DEVNULL,
+                             capture_output=True, text=True, timeout=10, check=True).stdout.strip()
+    require(profile.version_number(version) == "2.4.6")
+    return command, version
+
+
+def revision_commands(repository, commit):
+    # Ровно две строки для API разрешений. Никогда не передаются в оболочку.
+    require(isinstance(repository, str) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,119}", repository)
+            and not repository.endswith(".")
+            and not re.fullmatch(r"(?i)(con|prn|aux|nul|com[0-9]|lpt[0-9])", repository.split(".")[0]))
+    require(isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit))
+    directory = (".\\" if sys.platform == "win32" else "./") + repository
+    return {
+        "verify": f"git --no-optional-locks --no-lazy-fetch -C {directory} rev-parse --verify '{commit}^{{commit}}'",
+        "refs": f"git --no-optional-locks -C {directory} rev-parse HEAD origin/main",
+    }
+
+
+def revision_conditions(parent, repository):
+    require(parent.is_absolute() and parent.resolve(strict=True) == parent)
+    for folder in (parent, *parent.parents):
+        try:
+            (folder / ".git").lstat()
+        except FileNotFoundError:
+            continue
+        raise ValueError("Папка запуска уже находится в Git")
+    _plain_stat(parent, directory=True)
+    require(not profile.active(parent))
+    session = observe_workspace(str(parent))
+    _outside_workspace(canonical_state_dir(), session)
+    target = parent / repository
+    _plain_stat(target, directory=True)
+    require(target.resolve(strict=True) == target)
+    metadata = _plain_stat(target / ".git", directory=True)
+    require(metadata.st_ino)
+    child = observe_workspace(str(target))
+    _outside_workspace(canonical_state_dir(), child)
+    fact = WorkspaceTrustProvider().lookup(child)
+    return {"core": installed(parent), "session": session, "child": child,
+            "metadata": (metadata.st_dev, metadata.st_ino), "child_profile": profile.active(target),
+            "trusted": bool(fact and "git_read" in fact["scopes"])}
+
+
+def revision_plan(workspace, repository, commit):
+    commands = revision_commands(repository, commit)
+    parent = workspace.absolute()
+    initial = revision_conditions(parent, repository)
+    with proxy_tools.project_probe_environment() as env:
+        command, _ = probe_command(parent, env)
+        with server(command, parent, env) as api:
+            original, stamp = permissions(api, parent, commands=commands, tool="git_revision")
+        overlay = {"policies": [{"action": "experimental.permission.save", "resource": name, "effect": "deny"}
+                                for name in ("git_revision:*", "shell:git --no-optional-locks *")]}
+        require(revision_conditions(parent, repository) == initial)
+        with server(command, parent, {**env, "OPENCODE_CONFIG_CONTENT": json.dumps(overlay)}) as api:
+            limited, current = permissions(api, parent, commands=commands, tool="git_revision")
+        require(current == stamp and revision_conditions(parent, repository) == initial)
+    cases = {}
+    for mode in commands:
+        before, after = original[mode], limited[mode]
+        combined = paired_effect(before, after, "git_revision")
+        cases[mode] = {"original": before, "limited": after, "permissions": combined,
+                       "with_current_trust": combined if initial["trusted"] else "unavailable",
+                       "direct_shell": "deny" if "deny" in (before["shell"], after["shell"]) else "ask"}
+    return {"schema": 1, "mode": "revision-plan", "version": "2.4.6", "agent": "build",
+            "parent_git": False, "parent_profile_enabled": False,
+            "child_profile_enabled": initial["child_profile"], "git_read_confirmed": initial["trusted"],
+            "tool_enabled": False, "ui_prompts": None, "cases": cases,
+            "extra_asks": [m for m, row in cases.items()
+                           if row["original"]["shell"] == "allow" and row["permissions"] == "ask"],
+            "two_checks_ask": [m for m, row in cases.items() if set(row["limited"].values()) == {"ask"}]}
+
+
+def run_revision_plan(workspace, repository, commit, as_json):
+    try:
+        report = revision_plan(workspace, repository, commit)
+    except (OSError, ValueError, TypeError, LookupError, AttributeError, RuntimeError,
+            http.client.HTTPException, subprocess.SubprocessError):
+        if as_json:
+            print(json.dumps({"schema": 1, "mode": "revision-plan", "error": "unverified"}))
+        else:
+            print("Прогноз не подтверждён. Проверьте папку запуска вне Git, имя дочерней копии, "
+                  "идентификатор коммита, прокси и установку OpenCode 2.4.6.", file=sys.stderr)
+        return 2
+    if as_json:
+        print(json.dumps(report, ensure_ascii=True))
+        return 0
+    print("Новый запуск из папки без Git и без профиля. Профиль дочерней копии " +
+          ("включён." if report["child_profile_enabled"] else "выключен."))
+    print("Для дочерней копии git_read " +
+          ("подтверждено." if report["git_read_confirmed"] else "не подтверждено. Инструмент недоступен."))
+    for mode, title in (("verify", "Проверка коммита"), ("refs", "Сверка HEAD и origin/main")):
+        row = report["cases"][mode]
+        print(f"{title}. Сейчас через оболочку — {EFFECT[row['original']['shell']]}. "
+              f"При ограничении Always для инструмента — {EFFECT[row['limited']['git_revision']]}, "
+              f"для самой команды — {EFFECT[row['limited']['shell']]}. "
+              f"Общий прогноз по правилам — {EFFECT[row['permissions']]}. "
+              f"Напрямую в испытательном профиле — {EFFECT[row['direct_shell']]}.")
+        if mode in report["extra_asks"]:
+            print("Возможен дополнительный запрос.")
+    print("Инструмент не подключён. Коммит и ссылки не проверялись. Число окон неизвестно.")
+    return 0
+
+
 def inspect(root, *, filename=None, check_source=False):
     require(not check_source or filename is not None)
     require(sys.platform in ("win32", "linux") and platform.machine().lower() in ("amd64", "x86_64"))
@@ -227,12 +341,7 @@ def inspect(root, *, filename=None, check_source=False):
     if filename is not None:
         sample = sample_file(root, filename)
     with proxy_tools.project_probe_environment() as env:
-        require(not env.get("OPENCODE_CONFIG_CONTENT"))
-        _, command = guarded_opencode_target()
-        command_paths(root, command)
-        version = subprocess.run([*command, "--version"], env=env, cwd=root, stdin=subprocess.DEVNULL,
-                                 capture_output=True, text=True, timeout=10, check=True).stdout.strip()
-        require(profile.version_number(version) == "2.4.6")
+        command, version = probe_command(root, env)
         with server(command, root, env) as api:
             original, stamp = permissions(api, root)
             if check_source:
