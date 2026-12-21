@@ -3,7 +3,7 @@
   "schema": 1,
   "source_url": "https://routerai.ru/api/v1/models",
   "source_state": "live",
-  "observed_at": "2026-12-20T09:21:33Z",
+  "observed_at": "2026-12-21T10:32:33Z",
   "models": {
     "aion-labs/aion-2.0": {
       "name": "AionLabs: Aion-2.0",
@@ -2858,7 +2858,7 @@
         "tokenizer": "DeepSeek"
       },
       "pricing": {
-        "prompt": "0.000133833291305168",
+        "prompt": "0.000134890315942928",
         "completion": "0.0002290523791192",
         "input_cache_read": "0.0000303742712"
       },
@@ -3194,6 +3194,29 @@
       "pricing": {
         "prompt": "0.006960770483332068",
         "seconds": "0.006960770483332068",
+        "completion": "0.0"
+      },
+      "pricing_units": {
+        "prompt": "token",
+        "seconds": "second",
+        "completion": "token"
+      }
+    },
+    "elevenlabs/scribe-v3": {
+      "name": "ElevenLabs: Scribe v3",
+      "created": 1794513018,
+      "context_length": 0,
+      "architecture": {
+        "input_modalities": [
+          "audio"
+        ],
+        "output_modalities": [
+          "transcription"
+        ]
+      },
+      "pricing": {
+        "prompt": "0.006327973166671729",
+        "seconds": "0.006327973166671729",
         "completion": "0.0"
       },
       "pricing_units": {
@@ -7888,9 +7911,9 @@
         "tokenizer": "Other"
       },
       "pricing": {
-        "prompt": "0.0002473333512",
-        "completion": "0.0012355819606",
-        "input_cache_read": "0.0000249502942"
+        "prompt": "0.0002809620086",
+        "completion": "0.001442777882",
+        "input_cache_read": "0.00002126882405102"
       },
       "pricing_units": {
         "prompt": "token",
@@ -13628,9 +13651,9 @@
         "tokenizer": "Other"
       },
       "pricing": {
-        "prompt": "0.00000607485424",
-        "completion": "0.00002429941696",
-        "input_cache_read": "0.0000003644912544"
+        "prompt": "0.000005922982884",
+        "completion": "0.000021793539586",
+        "input_cache_read": "0.0000003113362798"
       },
       "pricing_units": {
         "prompt": "token",
@@ -15574,9 +15597,9 @@
         "tokenizer": "Other"
       },
       "pricing": {
-        "prompt": "0.0002473333512",
-        "completion": "0.0012355819606",
-        "input_cache_read": "0.0000249502942"
+        "prompt": "0.0002809620086",
+        "completion": "0.001442777882",
+        "input_cache_read": "0.00002126882405102"
       },
       "pricing_units": {
         "prompt": "token",
@@ -15937,7 +15960,8 @@
       "Kimi Latest [агентная, 202/1035 ₽]",
       "Kimi Latest [агентная, 48/377 ₽]",
       "Kimi Latest [агентная, 247/1233 ₽]",
-      "Kimi Latest [агентная, 247/1236 ₽]"
+      "Kimi Latest [агентная, 247/1236 ₽]",
+      "Kimi Latest [агентная, 281/1443 ₽]"
     ],
     "z-ai/glm-5-turbo": [
       "GLM-5 Turbo",
