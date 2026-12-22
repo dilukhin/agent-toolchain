@@ -311,6 +311,7 @@ def revision_launch(root):
 def revision_conditions(parent, repository):
     revision_environment(os.environ)
     require(parent.is_absolute() and parent.resolve(strict=True) == parent)
+    fingerprint = installed(parent)
     for folder in (parent, *parent.parents):
         try:
             (folder / ".git").lstat()
@@ -327,9 +328,11 @@ def revision_conditions(parent, repository):
     layout = revision_layout(target / ".git")
     child = observe_workspace(str(target))
     _outside_workspace(canonical_state_dir(), child)
+    child_profile = profile.active(target)
+    # Доверие читаем последним, после сверки ядра и обоих профилей.
     fact = WorkspaceTrustProvider().lookup(child)
-    return {"core": installed(parent), "session": session, "child": child,
-            "metadata": layout, "child_profile": profile.active(target),
+    return {"core": fingerprint, "session": session, "child": child,
+            "metadata": layout, "child_profile": child_profile,
             "trusted": bool(fact and "git_read" in fact["scopes"])}
 
 
@@ -383,13 +386,17 @@ def revision_plan(workspace, repository, commit):
         with server(command, parent, {**env, "OPENCODE_CONFIG_CONTENT": json.dumps(overlay)}) as api:
             limited, current = permissions(api, parent, commands=commands, tool="git_revision")
         require(current == stamp)
-        unchanged()
+        revision_environment(env)
+    # Отзыв возможен и при закрытии окружения, и при чтении файлов программы.
+    require(revision_launch(parent) == launch)
+    final = revision_conditions(parent, repository)
+    require(final == initial)
     supported = repository == "repo"
-    cases = {mode: revision_case(original[mode], limited[mode], trusted=initial["trusted"],
+    cases = {mode: revision_case(original[mode], limited[mode], trusted=final["trusted"],
                                  supported=supported) for mode in commands}
     return {"schema": 1, "mode": "revision-plan", "version": "2.4.6", "agent": "build",
             "parent_git": False, "parent_profile_enabled": False,
-            "child_profile_enabled": initial["child_profile"], "git_read_confirmed": initial["trusted"],
+            "child_profile_enabled": final["child_profile"], "git_read_confirmed": final["trusted"],
             "tool_enabled": False, "ui_prompts": None, "cases": cases,
             "fixture_name_supported": supported, "save_verified": False,
             "layout": "basic_only", "target_verified": False,

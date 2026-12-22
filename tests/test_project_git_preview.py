@@ -1,5 +1,5 @@
 """Проверки прогноза Git во временных каталогах без подключения к сети."""
-from contextlib import nullcontext, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stdout
 import http.client
 import io
 import json
@@ -172,6 +172,66 @@ class PreviewTests(unittest.TestCase):
                         self.assertEqual(server.call_count, when)
                         self.assertEqual(json.loads(out.getvalue()),
                                          {"schema": 1, "mode": "revision-plan", "error": "unverified"})
+
+    def test_revision_revoked_while_finishing(self):
+        from setup_manifest import empty_manifest
+        from setup_workspace_trust import _change
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            parent = root / "session"
+            child = parent / "repo"
+            (child / ".git/objects").mkdir(parents=True)
+            (child / ".git/refs").mkdir()
+            (child / ".git/HEAD").write_bytes(b"ref: refs/heads/main\n")
+            program = root / "program"
+            program.write_bytes(b"fixture")
+            pair = {"git_revision": "allow", "shell": "allow"}
+            answers = (dict.fromkeys(("refs", "verify"), pair), "same")
+            args = (parent, "repo", "a" * 40)
+            digest = preview.hashlib.file_digest
+            env = dict.fromkeys(("LOCALAPPDATA", "XDG_STATE_HOME"), str(root / "state"))
+            with patch.dict(os.environ, env), patch.object(preview, "installed", return_value="core"), \
+                    patch.object(preview.profile, "active", return_value=False), \
+                    patch.object(preview, "guarded_opencode_target", return_value=(program, [str(program)])), \
+                    patch.object(preview, "probe_version", return_value="2.4.6"), \
+                    patch.object(preview, "server", return_value=nullcontext(None)) as server, \
+                    patch.object(preview, "permissions", return_value=answers):
+                state = preview.canonical_state_dir()
+                self.assertTrue(state.is_relative_to(root))
+                state.mkdir(parents=True)
+                (state / "manifest.json").write_text(json.dumps(empty_manifest()), encoding="utf-8")
+
+                @contextmanager
+                def environment():
+                    yield {}
+                    if when == "close":
+                        self.assertTrue(_change(state, "remove", str(child)))
+
+                def hash_program(stream, algorithm):
+                    result = digest(stream, algorithm)
+                    if when == "digest" and server.call_count == 2 and Path(stream.name) == program:
+                        self.assertTrue(_change(state, "remove", str(child)))
+                    return result
+
+                for when in ("digest", "close"):
+                    with self.subTest(when=when):
+                        self.assertTrue(_change(state, "add", str(child), ["git_read"]))
+                        server.reset_mock()
+                        with patch.object(preview.proxy_tools, "project_probe_environment", environment), \
+                                patch.object(preview.hashlib, "file_digest", side_effect=hash_program), \
+                                redirect_stdout(io.StringIO()) as out:
+                            code = preview.run_revision_plan(*args, as_json=True)
+                        self.assertEqual(server.call_count, 2)
+                        self.assertEqual(code, 2)
+                        self.assertEqual(json.loads(out.getvalue()),
+                                         {"schema": 1, "mode": "revision-plan", "error": "unverified"})
+                        with patch.object(preview.proxy_tools, "project_probe_environment", return_value=nullcontext({})):
+                            report = preview.revision_plan(*args)
+                        self.assertFalse(report["git_read_confirmed"])
+                        for row in report["cases"].values():
+                            self.assertEqual(row["permissions"], "allow")
+                            self.assertEqual(row["with_current_trust"], "unavailable")
 
     def test_revision_environment_overrides(self):
         for key in ("GIT_DIR", "git_work_tree", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
