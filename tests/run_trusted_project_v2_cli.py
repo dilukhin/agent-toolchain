@@ -346,6 +346,12 @@ def check_revision_plan(project, config, provider, version):
         assert (registry.read_bytes() if registry.exists() else None) == prior
         assert not report["git_read_confirmed"]
         assert report["fixture_name_supported"] and not report["save_verified"]
+        assert set(report["status_controls"]) == {"short", "branch"}
+        assert all(not row["extra_ask"] for row in report["status_controls"].values())
+        exact = report["exact_call"]
+        assert exact["name_shape_matches"] and not exact["fixture_name_matches"] and not exact["enabled"]
+        assert exact["cases"]["verify"] == {"rule_result": "ask", "extra_ask": True, "keeps_original_allow_if_routed": False}
+        assert exact["cases"]["refs"] == {"rule_result": "deny", "extra_ask": True, "keeps_original_allow_if_routed": None}
         assert report["layout"] == "basic_only" and not report["target_verified"]
         assert report["extra_asks"] == ["verify", "refs"]
         assert report["direct_extra_asks"] == ["verify"]
@@ -373,6 +379,25 @@ def check_revision_plan(project, config, provider, version):
         assert not location(parent)[1].exists() and not location(child)[1].exists()
         assert _change(state, "remove", str(child))
         assert not forecast()["git_read_confirmed"]
+        # Второй одноразовый проект с точными разрешениями, без сохранения ответов.
+        child = parent / "sample"
+        child.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=child, check=True)
+        args = ("revision-plan", "--repository", child.name, "--commit", oid, "--json")
+        from setup_project_git import revision_commands
+        rules = json.loads(LEGACY.read_bytes())
+        rules["permission"]["git_revision"] = dict.fromkeys(("verify", "refs"), "allow")
+        rules["permission"]["bash"].update(dict.fromkeys(revision_commands(child.name, oid).values(), "allow"))
+        config.write_bytes(json.dumps({**rules, "provider": provider}).encode())
+        assert _change(state, "add", str(child), ["git_read"])
+        try:
+            comparison = forecast()["exact_call"]
+            assert comparison["fixture_name_matches"] and not comparison["enabled"]
+            assert all(row == {"rule_result": "allow", "extra_ask": False,
+                               "keeps_original_allow_if_routed": True} for row in comparison["cases"].values())
+        finally:
+            assert _change(state, "remove", str(child))
+        assert registry.read_bytes() == revoked
         print("Проверены прогноз ревизий, отзыв доверия и раздельные права двух каталогов", flush=True)
     finally:
         config.write_bytes(original)
