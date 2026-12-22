@@ -378,7 +378,9 @@ def check_revision_plan(project, config, provider, version):
         assert config.read_bytes() == contents and registry.read_bytes() == saved
         assert not location(parent)[1].exists() and not location(child)[1].exists()
         assert _change(state, "remove", str(child))
+        revoked = registry.read_bytes()
         assert not forecast()["git_read_confirmed"]
+        assert registry.read_bytes() == revoked
         # Второй одноразовый проект с точными разрешениями, без сохранения ответов.
         child = parent / "sample"
         child.mkdir()
