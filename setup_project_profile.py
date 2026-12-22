@@ -28,7 +28,9 @@ EFFECTS = {"allow": "разрешено", "deny": "запрещено", "ask": "
 def add_parser(sub):
     cmd = sub.add_parser("project-profile", help="проектные разрешения OpenCode V2")
     modes = cmd.add_subparsers(dest="profile_action", required=True)
-    revisions = modes.add_parser("revision-plan", help="проверить правила сверки ревизий из папки над репозиторием")
+    revisions = modes.add_parser("revision-plan", help="проверить правила сверки ревизий из папки над репозиторием",
+                                 description="Сравнить решения без запуска команд Git. Запросы передаются без "
+                                             "предложений сохранения. Подавление Always не проверяется.")
     revisions.add_argument("--workspace", type=Path, default=Path.cwd(), help="папка запуска без собственного Git")
     revisions.add_argument("--repository", required=True, help="имя непосредственной дочерней папки Git")
     revisions.add_argument("--commit", required=True, help="полный идентификатор проверяемого коммита")

@@ -309,7 +309,7 @@ def check_revision_plan(project, config, provider, version):
     from toolchain_state import canonical_state_dir
 
     parent = project.parent / "folder"
-    child = parent / "nested"
+    child = parent / "repo"
     child.mkdir(parents=True)
     subprocess.run(["git", "init", "-q"], cwd=child, check=True)
     state = canonical_state_dir()
@@ -335,7 +335,7 @@ def check_revision_plan(project, config, provider, version):
         return
     original = config.read_bytes()
     settings = json.loads(LEGACY.read_bytes())
-    directory = r".\nested" if sys.platform == "win32" else "./nested"
+    directory = r".\repo" if sys.platform == "win32" else "./repo"
     settings["permission"]["bash"].update({
         f"git --no-optional-locks --no-lazy-fetch -C {directory} rev-parse --verify '{oid}^{{commit}}'": "allow",
         f"git --no-optional-locks -C {directory} rev-parse HEAD origin/main": "deny"})
@@ -345,7 +345,14 @@ def check_revision_plan(project, config, provider, version):
         report = forecast()
         assert (registry.read_bytes() if registry.exists() else None) == prior
         assert not report["git_read_confirmed"]
-        assert report["extra_asks"] == ["verify"]
+        assert report["fixture_name_supported"] and not report["save_verified"]
+        assert report["layout"] == "basic_only" and not report["target_verified"]
+        assert report["extra_asks"] == ["verify", "refs"]
+        assert report["direct_extra_asks"] == ["verify"]
+        assert report["two_checks_ask"] == []
+        assert report["cases"]["refs"]["first_ask"] == "git_revision"
+        assert report["cases"]["refs"]["ask_before_deny"]
+        assert report["cases"]["refs"]["second_ask"] is None
         assert report["cases"]["refs"]["permissions"] == "deny"
         assert report["cases"]["verify"]["with_current_trust"] == "unavailable"
         assert _change(state, "add", str(child), ["git_read"])
@@ -353,6 +360,14 @@ def check_revision_plan(project, config, provider, version):
         report = forecast()
         assert report["git_read_confirmed"]
         assert report["cases"]["verify"]["with_current_trust"] == "ask"
+        with patch.dict(os.environ, {"GIT_DIR": str(project / ".git"), "GIT_WORK_TREE": str(project)}):
+            forecast(2)
+        redirect = child / ".git" / "commondir"
+        redirect.touch(exist_ok=False)
+        try:
+            forecast(2)
+        finally:
+            redirect.unlink()
         assert report["cases"]["refs"]["with_current_trust"] == "deny"
         assert config.read_bytes() == contents and registry.read_bytes() == saved
         assert not location(parent)[1].exists() and not location(child)[1].exists()

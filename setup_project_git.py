@@ -225,14 +225,18 @@ def checked_rules(api, stamp):
 
 
 def probe_command(root, env):
+    _, command = guarded_opencode_target()
+    return command, probe_version(root, env, command)
+
+
+def probe_version(root, env, command):
     require(sys.platform in ("win32", "linux") and platform.machine().lower() in ("amd64", "x86_64"))
     require(not env.get("OPENCODE_CONFIG_CONTENT"))
-    _, command = guarded_opencode_target()
     command_paths(root, command)
     version = subprocess.run([*command, "--version"], env=env, cwd=root, stdin=subprocess.DEVNULL,
                              capture_output=True, text=True, timeout=10, check=True).stdout.strip()
     require(profile.version_number(version) == "2.4.6")
-    return command, version
+    return version
 
 
 def revision_commands(repository, commit):
@@ -248,7 +252,64 @@ def revision_commands(repository, commit):
     }
 
 
+def revision_environment(env):
+    # Не очищаем окружение только у диагностики. В этом случае сравнивались
+    # бы разные условия запуска. Проверяем также различный регистр в Windows.
+    overrides = {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+                 "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_INDEX_FILE", "GIT_NAMESPACE",
+                 "GIT_QUARANTINE_PATH", "GIT_SHALLOW_FILE", "GIT_REPLACE_REF_BASE",
+                 "GIT_GRAFT_FILE", "GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS",
+                 "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM"}
+    require(not overrides.intersection(key.upper() for key in env))
+    for key, value in env.items():
+        if key.upper() in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"):
+            require(value == os.devnull)
+
+
+def revision_layout(meta):
+    """Только основные признаки обычной копии. Не разбираем историю и конфигурацию."""
+    def identity(path, directory=True):
+        info = _plain_stat(path, directory=directory)
+        require(info.st_ino and path.resolve(strict=True) == path)
+        if not directory:
+            require(0 < info.st_size <= 512)
+        return info.st_dev, info.st_ino, info.st_size if not directory else None
+
+    layout = (identity(meta), identity(meta / "objects"), identity(meta / "refs"),
+              identity(meta / "HEAD", directory=False))
+    try:
+        identity(meta / "objects/info")
+    except FileNotFoundError:
+        pass
+    for extra in ("commondir", "config.worktree", "objects/info/alternates",
+                  "objects/info/http-alternates", "shallow", "modules", "refs/replace"):
+        try:
+            (meta / extra).lstat()
+        except FileNotFoundError:
+            continue
+        raise ValueError("Неподдерживаемая структура Git")
+    return layout
+
+
+def revision_launch(root):
+    origin, command = guarded_opencode_target()
+    command_paths(root, command)
+    paths = (Path(origin), *map(Path, command))
+    stamps = {}
+    for path in dict.fromkeys(paths):
+        require(path.is_absolute() and path.resolve(strict=True) == path and not path.is_relative_to(root))
+        info = _plain_stat(path)
+        require(info.st_ino)
+        with path.open("rb") as stream:
+            require(os.path.samestat(info, os.fstat(stream.fileno())))
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        require(os.path.samestat(info, _plain_stat(path)))
+        stamps[path] = (info.st_dev, info.st_ino, digest)
+    return command, tuple((str(path), stamps[path]) for path in paths)
+
+
 def revision_conditions(parent, repository):
+    revision_environment(os.environ)
     require(parent.is_absolute() and parent.resolve(strict=True) == parent)
     for folder in (parent, *parent.parents):
         try:
@@ -263,14 +324,40 @@ def revision_conditions(parent, repository):
     target = parent / repository
     _plain_stat(target, directory=True)
     require(target.resolve(strict=True) == target)
-    metadata = _plain_stat(target / ".git", directory=True)
-    require(metadata.st_ino)
+    layout = revision_layout(target / ".git")
     child = observe_workspace(str(target))
     _outside_workspace(canonical_state_dir(), child)
     fact = WorkspaceTrustProvider().lookup(child)
     return {"core": installed(parent), "session": session, "child": child,
-            "metadata": (metadata.st_dev, metadata.st_ino), "child_profile": profile.active(target),
+            "metadata": layout, "child_profile": profile.active(target),
             "trusted": bool(fact and "git_read" in fact["scopes"])}
+
+
+def revision_case(before, after, *, trusted, supported):
+    """Решения правил и возможные вопросы при разовых согласиях, без оценки окон."""
+    combined = paired_effect(before, after, "git_revision")
+
+    # Не ослабляем исходный запрет или явный запрос при расхождении проходов.
+    def strict(action):
+        pair = (before[action], after[action])
+        return "deny" if "deny" in pair else "ask" if "ask" in pair else "allow"
+
+    tool, shell = strict("git_revision"), strict("shell")
+    asks = []
+    if tool == "ask":
+        asks.append("git_revision")
+    if tool != "deny" and shell == "ask":
+        asks.append("shell")
+    direct = "deny" if shell == "deny" else "ask" if supported else "unknown"
+    conditional = combined if supported or combined == "deny" else "unknown"
+    return {"original": before, "limited": after, "permissions": combined,
+            "with_current_trust": conditional if trusted else "unavailable",
+            "first_ask": asks[0] if asks else None,
+            "second_ask": asks[1] if len(asks) == 2 else None,
+            "ask_before_deny": bool(asks and combined == "deny"),
+            "extra_ask": len(asks) > int(before["shell"] == "ask"),
+            "direct_shell": direct,
+            "direct_extra_ask": (before["shell"] == "allow" and direct == "ask") if supported else None}
 
 
 def revision_plan(workspace, repository, commit):
@@ -278,29 +365,38 @@ def revision_plan(workspace, repository, commit):
     parent = workspace.absolute()
     initial = revision_conditions(parent, repository)
     with proxy_tools.project_probe_environment() as env:
-        command, _ = probe_command(parent, env)
+        revision_environment(env)
+        launch = revision_launch(parent)
+        command = launch[0]
+        probe_version(parent, env, command)
+
+        def unchanged():
+            revision_environment(env)
+            require(revision_conditions(parent, repository) == initial and revision_launch(parent) == launch)
+
+        unchanged()
         with server(command, parent, env) as api:
             original, stamp = permissions(api, parent, commands=commands, tool="git_revision")
         overlay = {"policies": [{"action": "experimental.permission.save", "resource": name, "effect": "deny"}
                                 for name in ("git_revision:*", "shell:git --no-optional-locks *")]}
-        require(revision_conditions(parent, repository) == initial)
+        unchanged()
         with server(command, parent, {**env, "OPENCODE_CONFIG_CONTENT": json.dumps(overlay)}) as api:
             limited, current = permissions(api, parent, commands=commands, tool="git_revision")
-        require(current == stamp and revision_conditions(parent, repository) == initial)
-    cases = {}
-    for mode in commands:
-        before, after = original[mode], limited[mode]
-        combined = paired_effect(before, after, "git_revision")
-        cases[mode] = {"original": before, "limited": after, "permissions": combined,
-                       "with_current_trust": combined if initial["trusted"] else "unavailable",
-                       "direct_shell": "deny" if "deny" in (before["shell"], after["shell"]) else "ask"}
+        require(current == stamp)
+        unchanged()
+    supported = repository == "repo"
+    cases = {mode: revision_case(original[mode], limited[mode], trusted=initial["trusted"],
+                                 supported=supported) for mode in commands}
     return {"schema": 1, "mode": "revision-plan", "version": "2.4.6", "agent": "build",
             "parent_git": False, "parent_profile_enabled": False,
             "child_profile_enabled": initial["child_profile"], "git_read_confirmed": initial["trusted"],
             "tool_enabled": False, "ui_prompts": None, "cases": cases,
-            "extra_asks": [m for m, row in cases.items()
-                           if row["original"]["shell"] == "allow" and row["permissions"] == "ask"],
-            "two_checks_ask": [m for m, row in cases.items() if set(row["limited"].values()) == {"ask"}]}
+            "fixture_name_supported": supported, "save_verified": False,
+            "layout": "basic_only", "target_verified": False,
+            "extra_asks": [m for m, row in cases.items() if row["extra_ask"]],
+            "two_checks_ask": [m for m, row in cases.items() if row["second_ask"]],
+            "direct_extra_asks": [m for m, row in cases.items() if row["direct_extra_ask"]]
+            if supported else None}
 
 
 def run_revision_plan(workspace, repository, commit, as_json):
@@ -321,13 +417,26 @@ def run_revision_plan(workspace, repository, commit, as_json):
           ("включён." if report["child_profile_enabled"] else "выключен."))
     print("Для дочерней копии git_read " +
           ("подтверждено." if report["git_read_confirmed"] else "не подтверждено. Инструмент недоступен."))
+    if not report["fixture_name_supported"]:
+        print("Имя вне испытанной схемы. Порядок вопросов условный, решение профиля неизвестно.")
+    print("Проверены только основные элементы Git. Пригодность копии для исполнения не подтверждена.")
+    print("Ограничение сохранения Always отдельно не проверялось.")
     for mode, title in (("verify", "Проверка коммита"), ("refs", "Сверка HEAD и origin/main")):
         row = report["cases"][mode]
         print(f"{title}. Сейчас через оболочку — {EFFECT[row['original']['shell']]}. "
               f"При ограничении Always для инструмента — {EFFECT[row['limited']['git_revision']]}, "
               f"для самой команды — {EFFECT[row['limited']['shell']]}. "
               f"Общий прогноз по правилам — {EFFECT[row['permissions']]}. "
-              f"Напрямую в испытательном профиле — {EFFECT[row['direct_shell']]}.")
+              f"Напрямую в испытательном профиле — {EFFECT.get(row['direct_shell'], 'неизвестно')}.")
+        if row["first_ask"]:
+            source = "инструмент" if row["first_ask"] == "git_revision" else "оболочка"
+            print("Первый запрос — " + source + ".")
+        if row["ask_before_deny"]:
+            print("После разового согласия оболочка запретит операцию.")
+        if row["second_ask"]:
+            print("После разового согласия возможен второй запрос у оболочки.")
+        if row["direct_extra_ask"]:
+            print("Прямой вызов добавит запрос вместо прежнего разрешения.")
         if mode in report["extra_asks"]:
             print("Возможен дополнительный запрос.")
     print("Инструмент не подключён. Коммит и ссылки не проверялись. Число окон неизвестно.")

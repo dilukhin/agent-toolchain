@@ -3,6 +3,8 @@ from contextlib import nullcontext, redirect_stdout
 import http.client
 import io
 import json
+import os
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -41,7 +43,9 @@ class PreviewTests(unittest.TestCase):
                 patch.object(preview, "WorkspaceTrustProvider") as provider:
             parent = Path(temp).resolve()
             child = parent / "repo"
-            (child / ".git").mkdir(parents=True)
+            (child / ".git/objects").mkdir(parents=True)
+            (child / ".git/refs").mkdir()
+            (child / ".git/HEAD").write_bytes(b"ref: refs/heads/main\n")
             provider.return_value.lookup.side_effect = lambda identity: (
                 {"scopes": ["git_read"]} if identity["requested_root"] == str(parent) else None)
             state = preview.revision_conditions(parent, "repo")
@@ -51,7 +55,7 @@ class PreviewTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 preview.revision_conditions(parent, "repo")
             (parent / ".git").unlink()
-            (child / ".git").rmdir()
+            (child / ".git").rename(child / "original")
             (child / ".git").write_text("gitdir: ../other")
             with self.assertRaises(ValueError):
                 preview.revision_conditions(parent, "repo")
@@ -63,7 +67,8 @@ class PreviewTests(unittest.TestCase):
         limited = {m: {"git_revision": "ask", "shell": "ask"} for m in before}
         with patch.object(preview, "revision_conditions", return_value=state) as observe, \
                 patch.object(preview.proxy_tools, "project_probe_environment", return_value=nullcontext({})), \
-                patch.object(preview, "probe_command", return_value=(["fixture"], "2.4.6")), \
+                patch.object(preview, "revision_launch", return_value=(["fixture"], "same")), \
+                patch.object(preview, "probe_version", return_value="2.4.6"), \
                 patch.object(preview, "server", return_value=nullcontext(None)), \
                 patch.object(preview, "permissions") as decisions:
             args = (Path.cwd(), "repo", "b" * 40)
@@ -71,7 +76,18 @@ class PreviewTests(unittest.TestCase):
             data = preview.revision_plan(*args)
             self.assertTrue(data["child_profile_enabled"])
             self.assertFalse(data["parent_profile_enabled"])
-            self.assertEqual(data["extra_asks"], ["verify"])
+            self.assertEqual(data["extra_asks"], ["verify", "refs"])
+            self.assertTrue(data["cases"]["refs"]["ask_before_deny"])
+            self.assertEqual(data["direct_extra_asks"], ["verify"])
+            self.assertFalse(data["save_verified"])
+            for name in ("nested", "workspace-trust.json"):
+                decisions.side_effect = [(before, "same"), (limited, "same")]
+                other = preview.revision_plan(Path.cwd(), name, args[-1])
+                self.assertFalse(other["fixture_name_supported"])
+                self.assertIsNone(other["direct_extra_asks"])
+                self.assertEqual(other["cases"]["verify"]["direct_shell"], "unknown")
+                self.assertEqual(other["cases"]["verify"]["original"], before["verify"])
+                self.assertEqual(other["cases"]["refs"]["direct_shell"], "deny")
             self.assertEqual(data["cases"]["refs"]["permissions"], "deny")
             self.assertEqual(data["cases"]["verify"]["with_current_trust"], "unavailable")
             self.assertNotIn(args[-1], json.dumps(data))
@@ -80,9 +96,113 @@ class PreviewTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 preview.revision_plan(*args)
             decisions.side_effect = [(before, "same"), (limited, "same")]
-            observe.side_effect = [state, state, {**state, "trusted": True}]
+            observe.side_effect = [state, state, state, {**state, "trusted": True}]
             with self.assertRaises(ValueError):
                 preview.revision_plan(*args)
+
+    def test_revision_matrix_and_text(self):
+        for tool, shell, final, first, second, extra in (
+            ("allow", "allow", "allow", None, None, False),
+            ("allow", "ask", "ask", "shell", None, False),
+            ("allow", "deny", "deny", None, None, False),
+            ("ask", "allow", "ask", "git_revision", None, True),
+            ("ask", "ask", "ask", "git_revision", "shell", True),
+            ("ask", "deny", "deny", "git_revision", None, True),
+            ("deny", "allow", "deny", None, None, False),
+            ("deny", "ask", "deny", None, None, False),
+            ("deny", "deny", "deny", None, None, False),
+        ):
+            with self.subTest(tool=tool, shell=shell):
+                pair = {"git_revision": tool, "shell": shell}
+                row = preview.revision_case(pair, pair, trusted=True, supported=True)
+                self.assertEqual((row["permissions"], row["first_ask"], row["second_ask"],
+                                  row["extra_ask"]), (final, first, second, extra))
+                self.assertEqual(row["ask_before_deny"], tool == "ask" and shell == "deny")
+                self.assertEqual(row["direct_shell"], "deny" if shell == "deny" else "ask")
+                self.assertEqual(row["direct_extra_ask"], shell == "allow")
+                report = {"child_profile_enabled": False, "git_read_confirmed": True,
+                          "fixture_name_supported": True, "cases": dict.fromkeys(("refs", "verify"), row),
+                          "extra_asks": ["refs", "verify"] if extra else []}
+                output = io.StringIO()
+                with patch.object(preview, "revision_plan", return_value=report), redirect_stdout(output):
+                    self.assertEqual(preview.run_revision_plan(Path.cwd(), "repo", "a"*40, False), 0)
+                for phrase, shown in (("Первый запрос", bool(first)), ("второй запрос", bool(second)),
+                                      ("запретит операцию", tool == "ask" and shell == "deny"),
+                                      ("Прямой вызов добавит", shell == "allow"),
+                                      ("Возможен дополнительный", extra)):
+                    self.assertEqual(output.getvalue().count(phrase), 2 if shown else 0)
+                original = preview.revision_case(pair, dict.fromkeys(pair, "allow"), trusted=True, supported=True)
+                self.assertEqual(original["permissions"], final)
+                self.assertEqual(original["first_ask"], first)
+
+    def test_revision_changed_component_stops_before_next_server(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            project = root / "session"
+            project.mkdir()
+            origin, node, script = [root / name for name in ("shim", "node", "script")]
+            for index, file in enumerate((origin, node, script)):
+                for when in (0, 1, 2):
+                    for path in (origin, node, script):
+                        path.write_bytes(b"fixture-a")
+                    pair = {"git_revision": "allow", "shell": "allow"}
+                    result = (dict.fromkeys(("verify", "refs"), pair), "same")
+                    calls = 0
+
+                    def change(*args, **kwargs):
+                        nonlocal calls
+                        calls += 1
+                        if calls == when:
+                            file.write_bytes(b"fixture-b")
+                        return result
+
+                    def version(*args, **kwargs):
+                        if when == 0:
+                            file.write_bytes(b"fixture-b")
+                        return subprocess.CompletedProcess([], 0, "2.4.6")
+
+                    with self.subTest(component=index, when=when), \
+                            patch.object(preview, "revision_conditions", return_value={}), \
+                            patch.object(preview.proxy_tools, "project_probe_environment", return_value=nullcontext({})), \
+                            patch.object(preview, "guarded_opencode_target", return_value=(origin, [str(node), str(script)])), \
+                            patch.object(preview.subprocess, "run", side_effect=version), \
+                            patch.object(preview, "server", return_value=nullcontext(None)) as server, \
+                            patch.object(preview, "permissions", side_effect=change), redirect_stdout(io.StringIO()) as out:
+                        self.assertEqual(preview.run_revision_plan(project, "repo", "b"*40, True), 2)
+                        self.assertEqual(server.call_count, when)
+                        self.assertEqual(json.loads(out.getvalue()),
+                                         {"schema": 1, "mode": "revision-plan", "error": "unverified"})
+
+    def test_revision_environment_overrides(self):
+        for key in ("GIT_DIR", "git_work_tree", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+                    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL", "GIT_NAMESPACE"):
+            with patch.dict(os.environ, {key: "private"}), patch.object(preview, "server") as launch, \
+                    patch.object(preview.proxy_tools, "project_probe_environment") as env:
+                with self.assertRaises(ValueError):
+                    preview.revision_plan(Path.cwd(), "repo", "b"*40)
+                launch.assert_not_called()
+                env.assert_not_called()
+            with self.assertRaises(ValueError):
+                preview.revision_environment({key: "private"})
+
+    def test_revision_layout(self):
+        with tempfile.TemporaryDirectory() as temp:
+            meta = Path(temp).resolve() / ".git"
+            meta.mkdir()
+            with self.assertRaises(OSError):
+                preview.revision_layout(meta)
+            (meta / "objects/info").mkdir(parents=True)
+            (meta / "refs").mkdir()
+            (meta / "HEAD").touch()
+            with self.assertRaises(ValueError):
+                preview.revision_layout(meta)
+            (meta / "HEAD").write_bytes(b"ref: refs/heads/main\n")
+            preview.revision_layout(meta)
+            for name in ("commondir", "objects/info/alternates", "objects/info/http-alternates", "config.worktree"):
+                (meta / name).touch()
+                with self.assertRaises(ValueError):
+                    preview.revision_layout(meta)
+                (meta / name).unlink()
 
     def test_revision_error_is_anonymous(self):
         output = io.StringIO()
