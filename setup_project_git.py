@@ -74,7 +74,11 @@ def permissions(api, root, *, commands=COMMANDS, tool="git_status"):
     try:
         for mode, command in commands.items():
             row = rows[mode] = {}
-            for action, resource in ((tool, mode), ("shell", command)):
+            checks = [(tool, mode), ("shell", command)]
+            if tool == "git_revision" and mode in COMMANDS:
+                # Обе формы статуса проверяем как прямые вызовы оболочки.
+                checks = [("shell", command)]
+            for action, resource in checks:
                 reply = api(route + "/permission", {"action": action, "resources": [resource],
                                                      "agent": "build", "save": []})["data"]
                 effect = reply["effect"]
@@ -363,9 +367,42 @@ def revision_case(before, after, *, trusted, supported):
             "direct_extra_ask": (before["shell"] == "allow" and direct == "ask") if supported else None}
 
 
+def exact_call_forecast(repository, cases, trusted):
+    """Только условное сравнение с передачей точной строки инструменту из №91."""
+    # Установщик не анализирует текст оболочки. Используются только два
+    # ресурса revision_commands с тем же именем и тем же идентификатором.
+    shape = bool(re.fullmatch("[a-z]{4,24}", repository))
+    result = {"name_shape_matches": shape, "fixture_name_matches": repository == "sample",
+              "enabled": False, "cases": {}}
+    for mode, row in cases.items():
+        effect = row["permissions"]
+        if not shape:
+            result["cases"][mode] = {"rule_result": "deny" if effect == "deny" else "unknown",
+                                     "extra_ask": None, "keeps_original_allow_if_routed": None}
+            continue
+        # Согласие с исходной командой не заменяет проверку инструмента.
+        allowed = row["original"]["shell"] == "allow"
+        result["cases"][mode] = {
+            "rule_result": effect, "extra_ask": row["extra_ask"],
+            "keeps_original_allow_if_routed": (trusted and effect == "allow") if allowed else None,
+        }
+    return result
+
+
+def status_controls(original, limited):
+    controls = {}
+    for mode in COMMANDS:
+        before, after = original[mode]["shell"], limited[mode]["shell"]
+        require(before in EFFECT and after in EFFECT and "unavailable" not in (before, after))
+        controls[mode] = {"original": before, "limited": after,
+                          "extra_ask": before == "allow" and after == "ask"}
+    return controls
+
+
 def revision_plan(workspace, repository, commit):
     commands = revision_commands(repository, commit)
     parent = workspace.absolute()
+    queries = {**commands, **COMMANDS}
     initial = revision_conditions(parent, repository)
     with proxy_tools.project_probe_environment() as env:
         revision_environment(env)
@@ -379,12 +416,12 @@ def revision_plan(workspace, repository, commit):
 
         unchanged()
         with server(command, parent, env) as api:
-            original, stamp = permissions(api, parent, commands=commands, tool="git_revision")
+            original, stamp = permissions(api, parent, commands=queries, tool="git_revision")
         overlay = {"policies": [{"action": "experimental.permission.save", "resource": name, "effect": "deny"}
                                 for name in ("git_revision:*", "shell:git --no-optional-locks *")]}
         unchanged()
         with server(command, parent, {**env, "OPENCODE_CONFIG_CONTENT": json.dumps(overlay)}) as api:
-            limited, current = permissions(api, parent, commands=commands, tool="git_revision")
+            limited, current = permissions(api, parent, commands=queries, tool="git_revision")
         require(current == stamp)
         revision_environment(env)
     # Отзыв возможен и при закрытии окружения, и при чтении файлов программы.
@@ -399,6 +436,8 @@ def revision_plan(workspace, repository, commit):
             "child_profile_enabled": final["child_profile"], "git_read_confirmed": final["trusted"],
             "tool_enabled": False, "ui_prompts": None, "cases": cases,
             "fixture_name_supported": supported, "save_verified": False,
+            "exact_call": exact_call_forecast(repository, cases, final["trusted"]),
+            "status_controls": status_controls(original, limited),
             "layout": "basic_only", "target_verified": False,
             "extra_asks": [m for m, row in cases.items() if row["extra_ask"]],
             "two_checks_ask": [m for m, row in cases.items() if row["second_ask"]],
@@ -446,6 +485,24 @@ def run_revision_plan(workspace, repository, commit, as_json):
             print("Прямой вызов добавит запрос вместо прежнего разрешения.")
         if mode in report["extra_asks"]:
             print("Возможен дополнительный запрос.")
+    for mode, row in report["status_controls"].items():
+        print(f"{COMMANDS[mode]} в папке сеанса. Сейчас — {EFFECT[row['original']]}, "
+              f"при ограничении Always — {EFFECT[row['limited']]}.")
+        if row["extra_ask"]:
+            print("Для статуса появится дополнительный запрос.")
+    exact = report["exact_call"]
+    if exact["name_shape_matches"]:
+        print("Если точная строка передана инструменту, действуют обе проверки выше.")
+        if not exact["fixture_name_matches"]:
+            print("Совпадает только форма имени. Для этой папки передача не проверена.")
+        for mode, row in exact["cases"].items():
+            print(f"{mode} по правилам — {EFFECT[row['rule_result']]}.")
+            if row["keeps_original_allow_if_routed"] is True:
+                print("Условно сохраняется исходное разрешение при действующем доверии.")
+            elif row["keeps_original_allow_if_routed"] is False:
+                print("Сохранение прежнего разрешения не подтверждено.")
+    else:
+        print("Передача строки инструменту для такого имени не проверена.")
     print("Инструмент не подключён. Коммит и ссылки не проверялись. Число окон неизвестно.")
     return 0
 

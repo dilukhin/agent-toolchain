@@ -16,6 +16,10 @@ import setup_project_git as preview
 import bootstrap_core as bootstrap
 
 
+def controls(shell="allow"):
+    return {mode: {"shell": shell} for mode in preview.COMMANDS}
+
+
 def rows(tool="allow", shell="allow"):
     return {name: {"git_status": tool, "shell": shell} for name in preview.COMMANDS}
 
@@ -65,6 +69,8 @@ class PreviewTests(unittest.TestCase):
         before = {"verify": {"git_revision": "ask", "shell": "allow"},
                   "refs": {"git_revision": "allow", "shell": "deny"}}
         limited = {m: {"git_revision": "ask", "shell": "ask"} for m in before}
+        before.update(controls())
+        limited.update(controls("ask"))
         with patch.object(preview, "revision_conditions", return_value=state) as observe, \
                 patch.object(preview.proxy_tools, "project_probe_environment", return_value=nullcontext({})), \
                 patch.object(preview, "revision_launch", return_value=(["fixture"], "same")), \
@@ -80,6 +86,7 @@ class PreviewTests(unittest.TestCase):
             self.assertTrue(data["cases"]["refs"]["ask_before_deny"])
             self.assertEqual(data["direct_extra_asks"], ["verify"])
             self.assertFalse(data["save_verified"])
+            self.assertTrue(all(x["extra_ask"] for x in data["status_controls"].values()))
             for name in ("nested", "workspace-trust.json"):
                 decisions.side_effect = [(before, "same"), (limited, "same")]
                 other = preview.revision_plan(Path.cwd(), name, args[-1])
@@ -120,8 +127,10 @@ class PreviewTests(unittest.TestCase):
                 self.assertEqual(row["ask_before_deny"], tool == "ask" and shell == "deny")
                 self.assertEqual(row["direct_shell"], "deny" if shell == "deny" else "ask")
                 self.assertEqual(row["direct_extra_ask"], shell == "allow")
+                cases = dict.fromkeys(("refs", "verify"), row)
                 report = {"child_profile_enabled": False, "git_read_confirmed": True,
-                          "fixture_name_supported": True, "cases": dict.fromkeys(("refs", "verify"), row),
+                          "fixture_name_supported": True, "status_controls": preview.status_controls(controls(), controls()),
+                          "exact_call": preview.exact_call_forecast("sample", cases, True), "cases": cases,
                           "extra_asks": ["refs", "verify"] if extra else []}
                 output = io.StringIO()
                 with patch.object(preview, "revision_plan", return_value=report), redirect_stdout(output):
@@ -134,6 +143,31 @@ class PreviewTests(unittest.TestCase):
                 original = preview.revision_case(pair, dict.fromkeys(pair, "allow"), trusted=True, supported=True)
                 self.assertEqual(original["permissions"], final)
                 self.assertEqual(original["first_ask"], first)
+
+    def test_exact_call_uses_both_checks_and_never_issues_rights(self):
+        for tool in ("allow", "ask", "deny"):
+            for shell in ("allow", "ask", "deny"):
+                pair = {"git_revision": tool, "shell": shell}
+                for trusted in (True, False):
+                    row = preview.revision_case(pair, pair, trusted=trusted, supported=False)
+                    cases = dict.fromkeys(("refs", "verify"), row)
+                    for name in ("sample", "alpha", "repo", "a" * 24):
+                        result = preview.exact_call_forecast(name, cases, trusted)
+                        self.assertFalse(result["enabled"])
+                        self.assertTrue(result["name_shape_matches"])
+                        self.assertEqual(result["fixture_name_matches"], name == "sample")
+                        for item in result["cases"].values():
+                            self.assertEqual(item["rule_result"], row["permissions"])
+                            self.assertEqual(item["extra_ask"], tool == "ask")
+                            self.assertEqual(item["keeps_original_allow_if_routed"],
+                                             (trusted and tool == "allow") if shell == "allow" else None)
+                    for name in ("abc", "A_test", "workspace-trust.json", "a" * 25):
+                        result = preview.exact_call_forecast(name, cases, trusted)
+                        self.assertFalse(result["name_shape_matches"])
+                        for item in result["cases"].values():
+                            self.assertIsNone(item["extra_ask"])
+                            self.assertIsNone(item["keeps_original_allow_if_routed"])
+                            self.assertEqual(item["rule_result"], "deny" if "deny" in pair.values() else "unknown")
 
     def test_revision_changed_component_stops_before_next_server(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -187,7 +221,7 @@ class PreviewTests(unittest.TestCase):
             program = root / "program"
             program.write_bytes(b"fixture")
             pair = {"git_revision": "allow", "shell": "allow"}
-            answers = (dict.fromkeys(("refs", "verify"), pair), "same")
+            answers = ({**dict.fromkeys(("refs", "verify"), pair), **controls()}, "same")
             args = (parent, "repo", "a" * 40)
             digest = preview.hashlib.file_digest
             env = dict.fromkeys(("LOCALAPPDATA", "XDG_STATE_HOME"), str(root / "state"))
@@ -412,6 +446,15 @@ class PreviewTests(unittest.TestCase):
             self.assertEqual(preview.permissions(api, Path.cwd())[0], rows("ask", "ask"))
         self.assertEqual(actions, [("git_status", "short"), ("shell", "git status --short"),
                                    ("git_status", "branch"), ("shell", "git status --short --branch"), "deleted"])
+
+        actions.clear()
+        queries = {**preview.revision_commands("sample", "a" * 40), **preview.COMMANDS}
+        with patch.object(preview, "layers", return_value="fixed"):
+            preview.permissions(api, Path.cwd(), commands=queries, tool="git_revision")
+        self.assertEqual(actions, [("git_revision", "verify"), ("shell", queries["verify"]),
+                                   ("git_revision", "refs"), ("shell", queries["refs"]),
+                                   ("shell", "git status --short"), ("shell", "git status --short --branch"),
+                                   "deleted"])
 
     def test_changed_during_probe(self):
         root = Path.cwd()
