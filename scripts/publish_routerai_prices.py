@@ -108,7 +108,10 @@ def publish(api, candidate: dict, *, sha: str, run_id: int, at: str):
     if _head(api, "automation/routerai-catalog") != sha:
         raise PriceError("candidate moved during validation")
     old_head, previous = previous_document(api)
-    if previous and previous["source_checked_at"] == candidate["source_checked_at"] and previous["snapshot_id"] == candidate["snapshot_id"] and previous["validation"]["candidate_sha"] == sha and previous["validation"]["run_id"] == run_id:
+    if (previous and previous["schema"] == candidate["schema"]
+            and previous["source_checked_at"] == candidate["source_checked_at"]
+            and previous["snapshot_id"] == candidate["snapshot_id"]
+            and previous["validation"]["candidate_sha"] == sha and previous["validation"]["run_id"] == run_id):
         return old_head, previous  # Retry after a successful ref write / lost read-back.
     document = approve(candidate, previous, candidate_sha=sha, run_id=run_id, at=at)
     raw = json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
@@ -156,9 +159,26 @@ def main():
             raise PriceError("candidate oversized")
         at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         head, document = publish(GitHub(token), json.loads(raw), sha=args.candidate_sha, run_id=args.validation_run, at=at)
-    except (PriceError, OSError, ValueError, KeyError, TypeError):
+    except (PriceError, OSError, ValueError, KeyError, TypeError) as exc:
         # Do not publish raw HTTP bodies, credentials or untrusted exception text.
-        print("RouterAI price publication refused; last-known-good preserved.")
+        reason = {
+            "source observation too old or future": "source-time",
+            "replayed or older source observation": "source-replay",
+            "previously priced model lost verified coverage": "model-coverage",
+            "price schema rollback": "schema-rollback",
+            "full validation does not match candidate SHA": "candidate-validation",
+            "Windows/Linux validation incomplete": "platform-validation",
+            "price branch tree ownership mismatch": "branch-ownership",
+            "candidate moved during validation": "candidate-moved",
+            "candidate moved before publication": "candidate-moved",
+            "price branch appeared concurrently": "branch-race",
+            "price branch changed concurrently": "branch-race",
+            "publication read-back mismatch": "read-back",
+            "GitHub transport failure": "github-transport",
+            "currency or content hash mismatch": "content-integrity",
+            "invalid documented billing contract": "billing-contract",
+        }.get(str(exc), "verification" if isinstance(exc, PriceError) else type(exc).__name__)
+        print(f"RouterAI price publication failed ({reason}).")
         return 2
     print(f"RouterAI prices published: {document['snapshot_id']} at commit {head}")
     return 0
