@@ -3,31 +3,27 @@
   "schema": 1,
   "owner": "agent-toolchain:routerai-status:v1",
   "completion_contract": 1,
-  "updated_at": "2026-12-24T10:33:30Z",
+  "updated_at": "2026-12-24T13:13:51Z",
   "published": {
     "catalog_observed_at": "2026-12-18T13:23:24Z",
-    "main_sha": "be3d3f6de54f8d52f70a70c45385133ed86a099c"
+    "main_sha": "dcadacef4cba6ebc2f36b563eadf0d3957d52911"
   },
   "last_successful_check": {
-    "at": "2026-12-24T10:21:33Z",
+    "at": "2026-12-24T13:02:22Z",
     "catalog_changed": true
   },
   "last_attempt": {
-    "at": "2026-12-24T10:33:30Z",
-    "trigger": "schedule",
-    "run_id": 51564500243,
+    "at": "2026-12-24T13:13:51Z",
+    "trigger": "push",
+    "run_id": 51590488603,
     "run_attempt": 1,
-    "status": "failed",
-    "phase": "publish-prices",
-    "error": {
-      "code": "price-ceiling",
-      "summary": "Каталог моделей проверен. Цена превысила утверждённый предел. Тарифы не опубликованы.",
-      "advice": "Сверьте модель, провайдера и компонент цены из журнала с утверждённым пределом тарифа."
-    }
+    "status": "success",
+    "phase": "complete",
+    "error": null
   },
   "candidate": {
-    "catalog_observed_at": "2026-12-24T10:21:32Z",
-    "branch_sha": "f65576daf320fdd11e9a47edb1764288bef9567b",
+    "catalog_observed_at": "2026-12-24T13:02:20Z",
+    "branch_sha": "030d38f30c733cf475519cb78d9c9436b0369fb7",
     "pr_number": 163,
     "validation": "success"
   }
