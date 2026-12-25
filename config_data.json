@@ -10,10 +10,10 @@
   "models": {
     "openai/gpt-4o": {
       "description": "Дорогая универсальная модель, запасной вариант для сложных задач",
-      "name": "OpenAI GPT-4o [дорогая универсальная, 268/1070 ₽]",
-      "price_input_rub_per_1m": 268,
-      "price_output_rub_per_1m": 1070,
-      "cache_read_rub_per_1m": 134
+      "name": "OpenAI GPT-4o [дорогая универсальная, 267/1067 ₽]",
+      "price_input_rub_per_1m": 267,
+      "price_output_rub_per_1m": 1067,
+      "cache_read_rub_per_1m": 133
     },
     "openai/gpt-4o-mini": {
       "description": "Быстрая и дешёвая модель для простых задач",
@@ -30,64 +30,64 @@
     },
     "~anthropic/claude-opus-latest": {
       "description": "Топовая модель для сложного агентного программирования",
-      "name": "Anthropic Claude Opus Latest [топ код/агент, 428/2141 ₽]",
-      "price_input_rub_per_1m": 428,
-      "price_output_rub_per_1m": 2141,
+      "name": "Anthropic Claude Opus Latest [топ код/агент, 427/2133 ₽]",
+      "price_input_rub_per_1m": 427,
+      "price_output_rub_per_1m": 2133,
       "cache_read_rub_per_1m": 21
     },
     "~anthropic/claude-sonnet-latest": {
       "description": "Быстрая универсальная модель для кодинга и агентных задач",
-      "name": "Anthropic Claude Sonnet Latest [код/агент, 214/1070 ₽]",
-      "price_input_rub_per_1m": 214,
-      "price_output_rub_per_1m": 1070,
+      "name": "Anthropic Claude Sonnet Latest [код/агент, 213/1067 ₽]",
+      "price_input_rub_per_1m": 213,
+      "price_output_rub_per_1m": 1067,
       "cache_read_rub_per_1m": 11
     },
     "~anthropic/claude-fable-latest": {
       "description": "Модель для сложного анализа и агентной работы",
-      "name": "Anthropic Claude Fable Latest [сложные задачи, 856/4281 ₽]",
-      "price_input_rub_per_1m": 856,
-      "price_output_rub_per_1m": 4281,
+      "name": "Anthropic Claude Fable Latest [сложные задачи, 853/4266 ₽]",
+      "price_input_rub_per_1m": 853,
+      "price_output_rub_per_1m": 4266,
       "cache_read_rub_per_1m": 21
     },
     "~anthropic/claude-haiku-latest": {
       "description": "Быстрая и недорогая модель для простых задач",
-      "name": "Anthropic Claude Haiku Latest [дешёвая быстрая, 11/54 ₽]",
+      "name": "Anthropic Claude Haiku Latest [дешёвая быстрая, 11/53 ₽]",
       "price_input_rub_per_1m": 11,
-      "price_output_rub_per_1m": 54,
+      "price_output_rub_per_1m": 53,
       "cache_read_rub_per_1m": 1
     },
     "qwen/qwen3.6-plus": {
       "description": "Основная рабочая модель для OpenCode",
-      "name": "Qwen 3.6 Plus [основная, 35/209 ₽]",
+      "name": "Qwen 3.6 Plus [основная, 35/208 ₽]",
       "price_input_rub_per_1m": 35,
-      "price_output_rub_per_1m": 209,
+      "price_output_rub_per_1m": 208,
       "cache_read_rub_per_1m": 3
     },
     "~deepseek/deepseek-v4-pro-latest": {
       "description": "Сильная reasoning/code модель",
-      "name": "DeepSeek V4 Pro Latest [reasoning, 82/300 ₽]",
-      "price_input_rub_per_1m": 82,
-      "price_output_rub_per_1m": 300,
-      "cache_read_rub_per_1m": 45
+      "name": "DeepSeek V4 Pro Latest [reasoning, 99/296 ₽]",
+      "price_input_rub_per_1m": 99,
+      "price_output_rub_per_1m": 296,
+      "cache_read_rub_per_1m": 3
     },
     "minimax/minimax-m2.7": {
       "description": "Дешёвая рабочая модель",
-      "name": "MiniMax M2.7 [дешёвая, 90/270 ₽]",
+      "name": "MiniMax M2.7 [дешёвая, 90/269 ₽]",
       "price_input_rub_per_1m": 90,
-      "price_output_rub_per_1m": 270
+      "price_output_rub_per_1m": 269
     },
     "~z-ai/glm-latest": {
       "description": "Для архитектора/ревьюера: планирование, декомпозиция",
-      "name": "GLM Latest [архитектор, 144/450 ₽]",
-      "price_input_rub_per_1m": 144,
-      "price_output_rub_per_1m": 450,
-      "cache_read_rub_per_1m": 22
+      "name": "GLM Latest [архитектор, 27/448 ₽]",
+      "price_input_rub_per_1m": 27,
+      "price_output_rub_per_1m": 448,
+      "cache_read_rub_per_1m": 27
     },
     "~moonshotai/kimi-latest": {
       "description": "Запасная агентная для tool-use и анализа кода",
-      "name": "Kimi Latest [агентная, 244/1219 ₽]",
-      "price_input_rub_per_1m": 244,
-      "price_output_rub_per_1m": 1219,
+      "name": "Kimi Latest [агентная, 243/1215 ₽]",
+      "price_input_rub_per_1m": 243,
+      "price_output_rub_per_1m": 1215,
       "cache_read_rub_per_1m": 25
     },
     "z-ai/glm-5-turbo": {
@@ -96,23 +96,23 @@
     },
     "openai/gpt-5.2-codex": {
       "description": "Оптимизированная для программной инженерии",
-      "name": "GPT-5.2-Codex [код/агент, 187/1498 ₽]",
+      "name": "GPT-5.2-Codex [код/агент, 187/1493 ₽]",
       "price_input_rub_per_1m": 187,
-      "price_output_rub_per_1m": 1498,
+      "price_output_rub_per_1m": 1493,
       "cache_read_rub_per_1m": 19
     },
     "qwen/qwen3-coder-next": {
       "description": "Новая модель RouterAI для кодинга",
-      "name": "Qwen 3 Coder Next [код/агент, 13/86 ₽]",
+      "name": "Qwen 3 Coder Next [код/агент, 13/85 ₽]",
       "price_input_rub_per_1m": 13,
-      "price_output_rub_per_1m": 86,
+      "price_output_rub_per_1m": 85,
       "cache_read_rub_per_1m": 7
     },
     "qwen/qwen3.5-122b-a10b": {
       "description": "Мультимодальная модель с reasoning, контекст 262K токенов",
-      "name": "Qwen 3.5 122B A10B [мультимод. reasoning, 28/223 ₽]",
+      "name": "Qwen 3.5 122B A10B [мультимод. reasoning, 28/222 ₽]",
       "price_input_rub_per_1m": 28,
-      "price_output_rub_per_1m": 223
+      "price_output_rub_per_1m": 222
     }
   },
   "config_defaults": {
