@@ -103,9 +103,10 @@ class Client:
 
     def deliver(self, handle):
         denied = {"status": "unavailable"}
-        pending, self._pending = self._pending, None
+        pending = self._pending
         if pending is None or handle is not pending[0]:
             return denied
+        self._pending = None  # Consume this handle before any call out.
         _, ticket, original = pending
 
         def current():

@@ -49,7 +49,8 @@ def _run(root, script, *args, expected=0):
 
 
 def install(root, action="apply", mode="normal"):
-    return _run(root, RUN_CORE, action, mode, expected=79 if mode == "interrupt" else 0)
+    expected = {"interrupt": 79, "after-first-write": 78}.get(mode, 0)
+    return _run(root, RUN_CORE, action, mode, expected=expected)
 
 
 PROBE = r"""
@@ -105,11 +106,11 @@ assert client.readiness()["provider"] == "compatible"
 assert module.Client(provider, {"name": "Практикум"}).request("handoff") == denied
 for changes in ({"area_ref": "area-b"}, {"project_id": "p2"}, {"actor": "another"},
                 {"branch": "fork"}, {"purpose": "other"}, {"project_id": "unknown"}):
-    assert module.Client(provider, binding | changes).request("search", query="навес") == denied
+    assert module.Client(demo.Provider(), binding | changes).request("search", query="навес") == denied
 
 decision, = client.request("search", query="навес")["entries"]
 assert decision["kind"] == "DECISION" and decision["evidence"] == ["e-01", "e-02"]
-other = module.Client(provider, demo.SECOND.copy())
+other = module.Client(demo.Provider(), demo.SECOND.copy())
 assert other.request("search", query="навес")["entries"][0]["kind"] == "QUESTION"
 for ref in decision["evidence"]:
     revision, prefix, quote = demo.SOURCES[ref]
@@ -124,14 +125,60 @@ assert entries[-1]["text"] == "Сравню два режима полива."
 assert client.request("export") == denied
 
 ticket = client.prepare("handoff")
-binding.update(demo.TRANSFER)
+binding.update(demo.TRANSFER, generation=2)
 assert client.deliver(ticket) == denied and not provider._tickets
-binding.update(demo.LOCAL)
-assert client.deliver(ticket) == denied
-binding.update(demo.TRANSFER)
+assert module.Client(provider, demo.LOCAL.copy()).request("handoff") == denied
 for action in ("handoff", "export"):
     assert client.request(action) == {"status": "ok", "entries": [dict(decision, evidence=[])]}
 assert client.request("read", ref="e-01") == denied
+binding.update(demo.LOCAL, generation=3)
+assert client.deliver(ticket) == denied
+assert client.request("handoff")["entries"] == entries
+assert module.Client(provider, dict(demo.TRANSFER, generation=2)).request("export") == denied
+assert module.Client(provider, dict(demo.TRANSFER, generation=3)).request("export") == denied
+# Even when an answer arrives only after returning to the same context.
+before_switch = client.prepare("handoff")
+binding.update(demo.TRANSFER, generation=4)
+binding.update(demo.LOCAL, generation=5)
+assert client.deliver(before_switch) == denied
+assert client.request("handoff")["entries"] == entries
+""")
+
+    def test_mutable_example_cannot_rewrite_admission_rules(self):
+        stage(self.root)
+        install(self.root)
+        self.probe(r"""
+demo = module.demo
+binding = demo.LOCAL  # Deliberately alias the caller's example, even before provider creation.
+binding.update(demo.TRANSFER, generation=2)
+client = module.Client(demo.Provider(), binding)
+for action in ("handoff", "export"):
+    assert client.request(action) == {"status": "ok", "entries": [
+        {"kind": "DECISION", "author": "Мира", "text": "Поставить лотки под навес.", "evidence": []}]}
+assert client.request("read", ref="e-01") == denied
+assert client.request("search", query="навес") == denied
+demo.TRANSFER.update(actor="other")
+assert module.Client(demo.Provider(), demo.TRANSFER).request("export") == denied
+demo.SECOND.update(actor="other")
+assert module.Client(demo.Provider(), demo.SECOND).request("search", query="навес") == denied
+""")
+
+    def test_late_handle_does_not_consume_current_request(self):
+        stage(self.root)
+        install(self.root)
+        self.probe(r"""
+demo = module.demo
+provider = demo.Provider()
+provider.deliver = Mock(wraps=provider.deliver)
+client = module.Client(provider, demo.LOCAL.copy())
+old = client.prepare("handoff")
+current = client.prepare("read", ref="e-01")
+assert client.deliver(old) == denied
+assert client.deliver(object()) == denied
+provider.deliver.assert_not_called()
+assert client.deliver(current)["fragment"]["ref"] == "e-01"
+assert client.deliver(current) == denied
+provider.deliver.assert_called_once()
 """)
 
     def test_late_result_revocation_malformed_reply_and_lost_ack(self):
@@ -145,12 +192,13 @@ client = module.Client(provider, binding)
 for _ in range(5):
     client.prepare("handoff")
 assert len(provider._tickets) == 1
-for changes in (demo.SECOND, {"generation": 2}, {"recipient": "successor"},
+for changes in (demo.SECOND, {}, {"recipient": "successor"},
                 {"purpose": "another"}, {"branch": "fork"}, {"actor": "other"}):
     handle = client.prepare("search", query="навес")
-    binding.update(changes)
+    assert handle is not None
+    binding.update(changes, generation=binding["generation"] + 1)
     assert client.deliver(handle) == denied
-    binding.update(demo.LOCAL)
+    binding.update(demo.LOCAL, generation=binding["generation"] + 1)
     assert client.deliver(handle) == denied and not provider._tickets
 handle = client.prepare("handoff")
 provider.revoked = True
@@ -162,11 +210,12 @@ deliver = provider.deliver
 def late(ticket, request):
     reply = deliver(ticket, request)
     assert reply["status"] == "ok"
-    binding.update(demo.SECOND)
+    binding.update(demo.SECOND, generation=binding["generation"] + 1)
     return reply
 provider.deliver = late
 assert client.request("search", query="навес") == denied
-binding.update(demo.LOCAL)
+assert binding["project_id"] == demo.SECOND["project_id"]
+binding.update(demo.LOCAL, generation=binding["generation"] + 1)
 for changes in ({"revision": ""}, {"ref": "e-02"}, {"end": 0}, {"sha256": "0"*64},
                 {"text": "old"}, {"extractor": "bytes"}, {"normalization": "unknown"}):
     fragment = demo._fragment("e-01") | changes
@@ -236,6 +285,35 @@ for api in ("0.0", "0.1", "unknown"):
         provider.prepare.assert_not_called()
         provider.deliver.assert_not_called()
 """)
+
+    def test_unconfirmed_first_write_stays_personal_and_requires_a_clean_profile(self):
+        stage(self.root)
+        install(self.root, mode="after-first-write")
+        self.probe("assert module is None and 'pending_builtin_skills_v1' in json.loads(manifest.read_bytes())")
+        personal = self.skill / "SKILL.md"
+        original = (personal.read_bytes(), personal.stat().st_mtime_ns)
+        for _ in range(2):
+            before = snapshot(self.root)
+            install(self.root, "check")
+            self.assertEqual(snapshot(self.root), before)
+            install(self.root)
+            self.probe(r"""
+state = json.loads(manifest.read_bytes())
+assert "pending_builtin_skills_v1" not in state
+assert f"builtin skill {name}/SKILL.md" not in state["managed_files"]
+assert module is None
+""")
+            self.assertEqual((personal.read_bytes(), personal.stat().st_mtime_ns), original)
+        before = snapshot(self.root)
+        with tempfile.TemporaryDirectory() as td:
+            clean = Path(td).resolve()
+            stage(clean)
+            install(clean)
+            self.assertEqual(_run(clean, PROBE + """
+client = module.Client(module.demo.Provider(), module.demo.LOCAL.copy())
+assert client.request("handoff")["status"] == "ok"
+"""), "")
+        self.assertEqual(snapshot(self.root), before)
 
     def test_update_interruption_recovery_repeat_and_program_removal(self):
         archive = self.root / "archive"
