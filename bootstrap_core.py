@@ -90,6 +90,7 @@ REQUIRED_FILES = (
     "setup_opencode_permissions_pilot_enable.py",
     "workspace_trust_contract.py",
     "config_data.json",
+    "setup_builtin_skills.py",
 )
 REQUIRED_TREES = ("templates", "skills/remote-long-running", "native")
 
@@ -130,8 +131,19 @@ def _iter_contract_files(root: Path, required_files: tuple[str, ...], required_t
                 yield path.relative_to(root).as_posix(), path
 
 
+def _bundle_sources(root: Path) -> dict[str, Path]:
+    # Keep argument handling and the historical fingerprint independent of new modules.
+    from setup_builtin_skills import sources
+
+    try:
+        return sources(root)
+    except (ValueError, KeyError, TypeError, RecursionError) as exc:
+        raise RuntimeError(f"Недопустимый комплект навыка: {exc}") from exc
+
+
 def _iter_source_files(root: Path):
     yield from _iter_contract_files(root, REQUIRED_FILES, REQUIRED_TREES)
+    yield from _bundle_sources(root).items()
 
 
 def _fingerprint_files(files) -> str:
@@ -344,7 +356,8 @@ def _source_ref(source: Path, fingerprint: str) -> str | None:
 
 
 def _copy_payload(source: Path, staging: Path, fingerprint: str, source_ref: str | None = None) -> None:
-    for relative in REQUIRED_FILES:
+    bundles = _bundle_sources(source)
+    for relative in (*REQUIRED_FILES, *bundles):
         target = staging / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source / relative, target)

@@ -74,7 +74,7 @@ _GITHUB_ARCHIVE_PREFIX = f"https://codeload.github.com/{UPDATE_REPOSITORY}/zip/"
 _UPDATE_MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
 _UPDATE_MAX_EXTRACTED_BYTES = 256 * 1024 * 1024
 _UPDATE_MAX_MEMBERS = 10000
-_CORE_REQUIRED_FILES = (
+_PRE_BUNDLE_CORE_FILES = (
     "toolchainctl.py",
     "setup_core.py",
     "setup_core_adapter.py",
@@ -124,6 +124,7 @@ _CORE_REQUIRED_FILES = (
     "workspace_trust_contract.py",
     "config_data.json",
 )
+_CORE_REQUIRED_FILES = _PRE_BUNDLE_CORE_FILES + ("setup_builtin_skills.py",)
 _CORE_REQUIRED_TREES = ("templates", "skills/remote-long-running", "native")
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
@@ -213,12 +214,16 @@ def prepare_state(*, check: bool) -> tuple[Path, str | None, str | None]:
     return new, "configured", f"legacy state imported to {new}; original retained unchanged at {legacy}"
 
 
+def _skills_path() -> Path:
+    return Path(os.environ.get("OPENCODE_SKILLS_DIR", str(Path.home() / ".agents" / "skills"))).expanduser().absolute()
+
+
 def _default_paths() -> dict[str, Path]:
     home = Path.home()
     config_dir = Path(os.environ.get("OPENCODE_CONFIG_DIR", str(home / ".config" / "opencode"))).expanduser().resolve()
     credential_dir = Path(os.environ.get("OPENCODE_CREDENTIAL_DIR", str(config_dir / "credentials"))).expanduser().resolve()
     stash_dir = Path(os.environ.get("OPENCODE_STASH_DIR", str(home / "projects" / "stash" / "opencode.ai"))).expanduser().resolve()
-    skills_dir = Path(os.environ.get("OPENCODE_SKILLS_DIR", str(home / ".agents" / "skills"))).expanduser().resolve()
+    skills_dir = _skills_path().resolve()
     projects_dir = Path(os.environ.get("OPENCODE_PROJECTS_DIR", str(home / "projects"))).expanduser().resolve()
     return {
         "config": config_dir,
@@ -909,7 +914,7 @@ def _core_argv(args: argparse.Namespace, state_dir: Path) -> list[str]:
         "--config-dir", str(paths["config"]),
         "--stash-dir", str(paths["stash"]),
         "--credential-dir", str(paths["credential"]),
-        "--skills-dir", str(paths["skills"]),
+        "--skills-dir", str(_skills_path()),
         "--state-dir", str(state_dir),
         "--projects-dir", str(paths["projects"]),
         "--python", sys.executable,
@@ -1254,7 +1259,8 @@ def _extract_update_archive(data: bytes, destination: Path) -> Path:
 def _installed_core_fingerprint(core: Path) -> str:
     digest = hashlib.sha256()
     try:
-        for relative in _CORE_REQUIRED_FILES:
+        # New publications always use the payload in the marker.
+        for relative in _PRE_BUNDLE_CORE_FILES:
             path = core / relative
             if not path.is_file():
                 raise SelfUpdateError(f"installed core payload is incomplete: {path}")
@@ -1505,6 +1511,23 @@ def main(argv: list[str] | None = None) -> int:
     check = args.command == "check"
     try:
         plan = setup_profiles.current_plan()
+        root = Path(__file__).resolve().parent
+        try:
+            has_bundles = setup_core.bundles.check_source(root)
+        except (OSError, ValueError, RecursionError) as exc:
+            print(f"modified/conflict  встроенные навыки  {exc}", file=sys.stderr)
+            return 2
+        if not check and has_bundles:
+            # Reject a conflicting bundle before state import, dependencies or tools.
+            preview_state, _, _ = prepare_state(check=True)
+            preview, error, _ = load_manifest(preview_state / "manifest.json")
+            if error:
+                raise StateMigrationError(error)
+            try:
+                setup_core.bundles.plan(root, _skills_path(), preview)
+            except (OSError, ValueError, RecursionError) as exc:
+                print(f"modified/conflict  встроенные навыки  {exc}", file=sys.stderr)
+                return 2
         if not check and args.install_needed:
             # Do not import legacy state before prerequisites succeed. Check again
             # afterwards because installation may take time or prompt the user.

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -71,6 +72,29 @@ class PinnedToolSkillTests(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0, self.REF + "\n", "")
             raise AssertionError(f"unexpected command: {cmd}")
         return fake_run
+
+    def test_unknown_external_bundle_version_preserves_installed_files(self) -> None:
+        spec = self._spec()
+        bindings = {"ssh-relay": "opencode/skills/ssh-relay/SKILL.md"}
+        with tempfile.TemporaryDirectory() as td:
+            bundle = Path(td)
+            payload = skills._payload_path(bundle, "ssh-relay")
+            payload.parent.mkdir(parents=True)
+            payload.write_bytes(b"installed")
+            marker = bundle / skills._MARKER
+            data = skills._marker_payload(spec, bindings, skills._payload_hashes(bundle, bindings))
+            marker.write_text(json.dumps(data), encoding="utf-8")
+            self.assertTrue(skills._owned_bundle(bundle, spec, bindings))
+            data["schema"] = 3
+            unknown = json.dumps(data).encode()
+            marker.write_bytes(unknown)
+            reporter = Reporter()
+            with mock.patch.object(skills, "_bundle_dir", return_value=bundle), \
+                    mock.patch.object(skills, "_checkout_exact_ref", side_effect=AssertionError):
+                self.assertIsNone(skills._publish_bundle(spec, bindings, reporter))
+            self.assertTrue(reporter.has_conflict)
+            self.assertEqual(marker.read_bytes(), unknown)
+            self.assertEqual(payload.read_bytes(), b"installed")
 
     def test_check_is_read_only_and_apply_uses_exact_ref_independent_of_tracking_checkout(self) -> None:
         spec = self._spec()
