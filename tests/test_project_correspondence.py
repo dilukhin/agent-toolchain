@@ -470,6 +470,11 @@ else:
         assert client.deliver(held) == fragment("f", "r1", quote)
         check(*opened)
     elif phase == "corrected":
+        # The digest is correct, but the provider still grants r1 while the file is r2.
+        assert client.deliver(held) == client.request("search", query="навес") == denied
+        check(*opened, *opened)
+        held = client.prepare("read", ref="f")
+        assert held is not None
         grant = dict(binding=dict(left, generation=3), actions=["search"], revision="r2")
         assert client.deliver(held) == client.request("read", ref="f") == denied
         client = profile.client(grant["binding"].copy())
@@ -480,6 +485,7 @@ else:
         grant = dict(binding=transfer.copy(), actions=["handoff"], revision="r2")
         client = profile.client(grant["binding"].copy())
         assert client.request("handoff") == result("А2")
+        assert client.request("search", query="навес") == denied
         assert client.request("read", ref="f") == client.request("export") == denied
         check(*opened)
     else:
@@ -491,6 +497,9 @@ else:
 b.prepare.assert_not_called()
 b.deliver.assert_not_called()
 assert profile.connect.call_args_list == [call(a)]
+# Switching retires the client handle. The provider owns its internal ticket.
+a.prepare.reset_mock()
+a.deliver.reset_mock()
 profile.connect(b)
 fresh = profile.client(right)
 assert profile.client(left).request("read", ref="f") == denied
@@ -502,6 +511,8 @@ assert b.deliver(previous["ticket"], b.prepare.call_args.args[0]) == denied
 assert fresh.deliver(pending) == fragment("f", "r1", quote)
 assert fresh.deliver(pending) == fresh.request("handoff") == denied
 assert profile.connect.call_args_list == [call(a), call(b)]
+a.prepare.assert_not_called()
+a.deliver.assert_not_called()
 check("b.json", "b.txt", "b.json", "b.txt")
 
 # A valid fragment reaches the client after the host has selected a different account.
@@ -516,10 +527,12 @@ if phase == "restored":
         profile.connect(b)
         return sent[0]
 
-    a.deliver = switch
+    a.deliver = Mock(side_effect=switch)
     assert active.request("read", ref="f") == denied
     assert sent == [fragment("f", "r1", quote)]
     assert profile.client(right).request("search", query="навес") == result("Б1", "f")
+    a.prepare.assert_called_once()
+    a.deliver.assert_called_once()
     check(*opened, "b.json", "b.txt")
 """
 
