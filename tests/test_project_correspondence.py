@@ -268,6 +268,138 @@ assert profile.connect.call_args_list == [call(a), call(b)]
 """
 
 
+RECOVERY = WATCH + PROBE + EXPECTED + r"""
+import os
+from unittest.mock import call
+
+def read_only(event, args):
+    if (event == "open" and args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND)
+            or event in ("os.remove", "os.rename", "os.mkdir", "os.rmdir", "os.link", "os.symlink")):
+        events.append(event)
+        raise AssertionError(event)
+
+sys.addaudithook(read_only)
+demo = module.demo
+first, second = demo.PROJECTS
+assert first[0] == second[0] and first[1:] != second[1:]
+previous = json.loads(sys.argv[2])
+old, current = demo.LOCAL.copy(), dict(demo.LOCAL, generation=2)
+access = dict(binding=old.copy(), actions=["search", "read"], revision="a1")
+index = "missing.json" if previous else "a1.json"
+
+
+class Source(demo.ProjectProvider):
+    def prepare(self, request):
+        events.append(("prepare", request["project_id"], request["action"]))
+        ticket = super().prepare(request)
+        self.last = dict(ticket=ticket, request=request.copy())
+        return ticket
+
+    def deliver(self, ticket, request):
+        events.append(("deliver", request["project_id"], request["action"]))
+        return super().deliver(ticket, request)
+
+
+def load_index(name):
+    return json.loads((archives / name).read_bytes())
+
+
+def check(*expected):
+    assert events == list(expected), events
+    events.clear()
+
+
+def status(client, interface):
+    assert client.readiness() == {
+        "files": True, "provider": interface, "import": "unsupported", "services": "not_requested",
+        "local_read": "unverified" if interface == "compatible" else "unavailable"}
+    check()
+
+
+a = Source(first, lambda: load_index(index), lambda: access)
+b = Source(second, lambda: load_index("b1.json"), lambda: dict(
+    binding=demo.SECOND.copy(), actions=["search", "read"], revision="b1"))
+profile = module.Profile()
+profile.connect = Mock(wraps=profile.connect)
+client = profile.client(old)
+status(client, "absent")
+assert client.request("read", ref="f") == denied
+a.version = "0.0"
+profile.connect(a)
+client = profile.client(old)
+status(client, "incompatible")
+assert client.request("read", ref="f") == denied
+profile.disconnect()
+a.version = "0.1"
+profile.connect(a)
+client = profile.client(old)
+status(client, "compatible")
+prepare = ("prepare", "p1", "read")
+deliver = ("deliver", "p1", "read")
+if not previous:
+    assert client.request("read", ref="f") == fragment("f", "a1", "Цитата А1")
+    check(prepare, deliver, "a1.json")
+    status(client, "compatible")
+
+# The host selects an absent index after preparation. No writes in either process.
+late = client.prepare("read", ref="f")
+assert late is not None
+check(prepare)
+index = "missing.json"
+assert client.deliver(late) == denied
+check(deliver, "missing.json")
+status(client, "compatible")
+if not previous:
+    # First restore the very same record to isolate ticket consumption from revocation.
+    index = "a1.json"
+    assert client.deliver(late) == denied
+    check()
+    assert client.request("read", ref="f") == fragment("f", "a1", "Цитата А1")
+    check(prepare, deliver, "a1.json")
+pending = client.prepare("read", ref="f")
+assert pending is not None and a.last["ticket"]
+check(prepare)
+if not previous:
+    print(json.dumps(a.last))
+else:
+    assert a.deliver(previous["ticket"], previous["request"]) == denied
+    check(deliver)
+    access = dict(binding=current.copy(), actions=["search", "read"], revision="a2")
+    index = "a2.json"
+    assert client.deliver(late) == client.deliver(pending) == denied
+    check(deliver)
+    assert client.request("read", ref="f") == denied
+    check(prepare)
+    active = profile.client(current)
+    held = active.prepare("read", ref="f")
+    assert held is not None
+    check(prepare)
+    profile.connect(a)
+    fresh = profile.client(current)
+    assert active.deliver(held) == fresh.deliver(held) == denied
+    assert fresh.deliver(previous["ticket"]) == denied
+    status(fresh, "compatible")
+    assert fresh.request("search", query="навес") == result("Итог А2", "f")
+    assert fresh.request("read", ref="f") == fragment("f", "a2", "Цитата А2")
+    check(("prepare", "p1", "search"), ("deliver", "p1", "search"), "a2.json",
+          prepare, deliver, "a2.json")
+    status(fresh, "compatible")
+
+    # Recovering the state of a prior external operation cannot submit it again.
+    executor = Mock()
+    executor.status.side_effect = TimeoutError
+    assert module.recover(executor, "op-8") == "unknown"
+    assert executor.mock_calls == [call.status("op-8")]
+    check()
+
+assert profile.connect.call_args_list == [call(a), call(None), call(a)] + ([call(a)] if previous else [])
+if previous:
+    profile.connect(b)
+    assert profile.client(demo.SECOND.copy()).request("read", ref="f") == fragment("f", "b1", "Цитата Б")
+    check(("prepare", "p2", "read"), ("deliver", "p2", "read"), "b1.json")
+"""
+
+
 class InstalledCorrespondenceTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -611,6 +743,24 @@ assert client.request("search", query="навес") == {"status": "ok", "entries
                     after.pop(key)
                 self.assertEqual(before, after)
                 self.assertEqual(run(second_ref, previous), "")
+
+    def test_readiness_during_recovery_and_restart(self):
+        stage(self.root)
+        install(self.root)
+        (self.skill / "personal.txt").write_bytes(b"practice note\r\n")
+        archives = self.root / "archives"
+        archives.mkdir()
+        for revision, project, area, label in (("a1", "p1", "area-a", "А1"),
+                                               ("a2", "p1", "area-a", "А2"),
+                                               ("b1", "p2", "area-b", "Б")):
+            record = dict(project_id=project, area_ref=area, revision=revision, ref="f",
+                          summary="Итог " + label, text="Цитата " + label)
+            (archives / (revision + ".json")).write_bytes(json.dumps(record).encode())
+        before = snapshot(self.root)
+        previous = json.loads(_run(self.root, RECOVERY, "null"))
+        self.assertEqual(snapshot(self.root), before)
+        self.assertEqual(_run(self.root, RECOVERY, json.dumps(previous)), "")
+        self.assertEqual(snapshot(self.root), before)
 
     def test_restart_with_two_sources_and_restored_archive(self):
         stage(self.root)
