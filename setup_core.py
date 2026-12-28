@@ -329,6 +329,8 @@ def main(argv: list[str] | None = None, *, managed_config=None) -> int:
         for path, change in changes.items():
             state = STATE_MISSING if change.current is None and change.content is not None else STATE_OUTDATED
             action = "удалить прежний файл" if change.content is None else "установить файл"
+            if change.personal:
+                action = "оставить личный файл без регистрации"
             reporter.add(bundles.PREFIX + path, state, f"{action}: {change.destination}")
     initial_manifest = copy.deepcopy(manifest)
     if manifest_migration_pending:
@@ -565,6 +567,8 @@ def main(argv: list[str] | None = None, *, managed_config=None) -> int:
             manifest_migration_pending = False
             for path, change in changes.items():
                 action = "удалён" if change.content is None else "установлен"
+                if change.personal:
+                    action = "оставлен личный файл без регистрации"
                 reporter.add(bundles.PREFIX + path, STATE_CONFIGURED, f"{action}: {change.destination}")
     if api_key_file is not None:
         try:

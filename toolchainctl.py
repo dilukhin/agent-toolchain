@@ -1512,7 +1512,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         plan = setup_profiles.current_plan()
         root = Path(__file__).resolve().parent
-        if not check and _path_present(root / setup_core.bundles.INDEX):
+        try:
+            has_bundles = setup_core.bundles.check_source(root)
+        except (OSError, ValueError, RecursionError) as exc:
+            print(f"modified/conflict  встроенные навыки  {exc}", file=sys.stderr)
+            return 2
+        if not check and has_bundles:
             # Reject a conflicting bundle before state import, dependencies or tools.
             preview_state, _, _ = prepare_state(check=True)
             preview, error, _ = load_manifest(preview_state / "manifest.json")

@@ -36,6 +36,17 @@ for module in (toolchainctl, toolchainctl.setup_core, toolchainctl.setup_core.bu
     if Path(module.__file__).resolve().parent != core:
         raise RuntimeError("loaded code outside the installed core")
 
+if sys.argv[3] == "after-first-write":
+    import os
+    bundles = toolchainctl.setup_core.bundles
+    write = bundles.atomic_write
+
+    def stop_after_write(path, data):
+        write(path, data)
+        os._exit(78)
+
+    bundles.atomic_write = stop_after_write
+
 if sys.argv[3] == "interrupt":
     import os
     bundles = toolchainctl.setup_core.bundles
@@ -188,6 +199,7 @@ class InstalledCoreSkillTests(unittest.TestCase):
             before = snapshot(self.root)
             self.assertIn("builtin skill sample/tools/read.py", self.command("check"))
             self.assertEqual(snapshot(self.root), before)
+            self.command("apply", 79, "interrupt")
             self.command("apply")
             self.assert_bundle(first)
             personal = skill / "examples/notes.txt"
@@ -270,6 +282,45 @@ class InstalledCoreSkillTests(unittest.TestCase):
             self.assertIn("Ссылка", self.command("apply", 2))
             self.assertEqual(snapshot(self.root), before)
             self.assertEqual((outside / "read.py").read_bytes(), b"personal")
+
+    def test_missing_index_or_marker_blocks_check_and_apply(self) -> None:
+        for missing in (bundles.INDEX, bootstrap.CORE_MARKER):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as td:
+                self.root = Path(td).resolve()
+                self.skills = self.root / "skills"
+                self.stage_bundle({"SKILL.md": b"---\nname: sample\ndescription: Test\n---\n",
+                                   "tools/read.py": b"original"})
+                if missing == bootstrap.CORE_MARKER:
+                    self.command("apply")
+                    (self.core / "skills/sample/tools/read.py").write_bytes(b"changed")
+                (self.core / missing).unlink()
+                before = snapshot(self.root)
+                for command in ("check", "apply"):
+                    self.command(command, 2)
+                    self.assertEqual(snapshot(self.root), before)
+
+    def test_resume_cannot_claim_a_personal_file_after_interruption(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            self.root = Path(td).resolve()
+            self.skills = self.root / "skills"
+            first = {"SKILL.md": b"---\nname: sample\ndescription: Test\n---\n", "tools/read.py": b"same"}
+            self.stage_bundle(first)
+            self.command("apply", 78, "after-first-write")
+            skill = self.skills / "sample"
+            self.assertTrue((skill / "SKILL.md").is_file())
+            personal = skill / "tools/read.py"
+            self.assertFalse(personal.exists())
+            personal.parent.mkdir()
+            personal.write_bytes(first["tools/read.py"])
+            stamp = personal.stat().st_mtime_ns
+            self.command("apply")
+            managed = json.loads((self.root / "state/manifest.json").read_bytes())["managed_files"]
+            self.assertNotIn("builtin skill sample/tools/read.py", managed)
+            self.assertNotIn("builtin skill sample/SKILL.md", managed)
+            self.stage_bundle({"SKILL.md": first["SKILL.md"]})
+            self.command("apply")
+            self.assertEqual(personal.read_bytes(), first["tools/read.py"])
+            self.assertEqual(personal.stat().st_mtime_ns, stamp)
 
     def test_prepayload_cli_fingerprint_stays_independent_of_new_module(self) -> None:
         with tempfile.TemporaryDirectory() as td:

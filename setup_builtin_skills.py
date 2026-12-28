@@ -91,18 +91,34 @@ class Change:
     current: str | None
     content: bytes | None
     record: dict | None
+    personal: bool = False
 
 
 def _digest(path: Path) -> str | None:
     return sha256_bytes(path.read_bytes()) if _regular(path) else None
 
 
+def check_source(root: Path) -> bool:
+    """Staging reads the source list directly. Installation requires a matching core."""
+    listed = _regular(root / INDEX)
+    marker_path = root / bootstrap_core.CORE_MARKER
+    if not _regular(marker_path):
+        if listed:
+            raise ValueError("Для установки комплекта сначала подготовьте ядро через bootstrap")
+        return False
+    marker = json.loads(marker_path.read_text(encoding="utf-8"), object_pairs_hook=unique_json_object)
+    payload = marker.get("payload") if isinstance(marker, dict) else None
+    declared = isinstance(payload, list) and any(
+        isinstance(item, dict) and item.get("path") == INDEX for item in payload
+    )
+    if listed != declared or (listed and not bootstrap_core._owned_core(root)):
+        raise ValueError("Не подтверждён состав установленного ядра с навыками")
+    return listed
+
+
 def plan(root: Path, skills: Path, manifest: dict) -> dict[str, Change]:
+    check_source(root)
     desired = {key.removeprefix("skills/"): path for key, path in sources(root).items() if key != INDEX}
-    if desired and _regular(root / bootstrap_core.CORE_MARKER):
-        marker = bootstrap_core._owned_core(root)
-        if not marker or not marker.get("payload"):
-            raise ValueError("Не подтверждён состав установленного ядра с навыками")
     owned = {key[len(PREFIX):]: record for key, record in manifest["managed_files"].items()
              if key.startswith(PREFIX)}
     paths = sorted(desired.keys() | owned.keys())
@@ -138,9 +154,19 @@ def plan(root: Path, skills: Path, manifest: dict) -> dict[str, Change]:
             # Resume only this release and only from a proved pre- or post-image.
             entry = pending[path]
             before = entry.get("before") if isinstance(entry, dict) else None
-            if (entry != {"path": str(destination), "before": before, "after": target}
-                    or before not in (None, (previous or {}).get("sha256")) or current not in (before, target)):
+            expected = {"path": str(destination), "before": before, "after": target}
+            created = isinstance(entry, dict) and entry.get("created") is True
+            if created:
+                expected["created"] = True
+            if (entry != expected or before not in (None, (previous or {}).get("sha256"))
+                    or current not in (before, target)
+                    or (created and (before is not None or target is None or current != target))):
                 raise ValueError(f"Проверьте прерванную установку файла {destination}")
+            if before is None and current is not None and not created:
+                # The journal proves intent only. A matching file may have appeared
+                # before the write or after it but before our confirmation.
+                changes[path] = Change(destination, current, content, record, personal=True)
+                continue
         changes[path] = Change(destination, current, content, record)
     if PENDING in manifest and (not pending or pending.keys() != changes.keys()):
         raise ValueError("Изменился состав прерванной установки навыков")
@@ -169,6 +195,12 @@ def publish(changes: dict[str, Change], manifest_path: Path, initial: dict, migr
                 dest.unlink()
         elif change.current != change.record["sha256"]:
             atomic_write(dest, change.content)
+            if change.current is None:
+                if (_digest(dest) != change.record["sha256"]
+                        or load_manifest(manifest_path) != (state, None, False)):
+                    raise ValueError(f"Не подтверждено создание файла {dest}")
+                state[PENDING][path]["created"] = True
+                save_manifest(manifest_path, state)
     for path, change in changes.items():
         if _digest(change.destination) != state[PENDING][path]["after"]:
             raise ValueError(f"Не подтверждён результат установки {change.destination}")
@@ -176,8 +208,8 @@ def publish(changes: dict[str, Change], manifest_path: Path, initial: dict, migr
         raise ValueError("Манифест изменился во время установки навыков")
     del state[PENDING]
     for path, change in changes.items():
-        if change.record is None:
-            del managed[PREFIX + path]
+        if change.personal or change.record is None:
+            managed.pop(PREFIX + path, None)
         else:
             managed[PREFIX + path] = change.record
     save_manifest(manifest_path, state)
