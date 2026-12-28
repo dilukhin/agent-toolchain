@@ -1,0 +1,281 @@
+"""Opt-in lesson, installed by AT-01 in disposable profiles only."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tests"))
+
+from test_installed_core_skill import RUN_CORE, bootstrap, snapshot  # noqa: E402
+
+NAME = "project-correspondence"
+LESSON = ROOT / "examples" / NAME / "skills"
+
+
+def stage(root: Path, version: str = "0.1"):
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        source = Path(tmp)
+        bootstrap._copy_payload(ROOT, source, bootstrap.source_fingerprint(ROOT))
+        assert not (source / "skills" / NAME).exists()
+        shutil.copytree(LESSON, source / "skills", dirs_exist_ok=True)
+        if version == "0.0":  # Emulate an earlier, incompatible consumer.
+            client = source / "skills" / NAME / "client.py"
+            client.write_bytes(client.read_bytes().replace(b'VERSION = "0.1"', b'VERSION = "0.0"'))
+        core = root / "core"
+        if core.exists():
+            core.rename(root / "previous")
+        bootstrap._copy_payload(source, core, bootstrap.source_fingerprint(source))
+    assert not source.exists() and bootstrap._owned_core(core)
+
+
+def _run(root, script, *args, expected=0):
+    env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR") if k in os.environ}
+    env.update(HOME=str(root), USERPROFILE=str(root), AGENT_TOOLCHAIN_STATE_DIR=str(root / "state"),
+               OPENCODE_SKILLS_DIR=str(root / "skills"))
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-S", "-X", "utf8", "-c", script, str(root / "core"), *args],
+        cwd=root, env=env, encoding="utf-8", capture_output=True, timeout=60,
+    )
+    if result.returncode != expected:
+        raise AssertionError(f"exit {result.returncode}\n{result.stdout}{result.stderr}")
+    return result.stdout
+
+
+def install(root, action="apply", mode="normal"):
+    return _run(root, RUN_CORE, action, mode, expected=79 if mode == "interrupt" else 0)
+
+
+PROBE = r"""
+import json
+from pathlib import Path
+import runpy
+import sys
+from unittest.mock import Mock
+
+def offline(event, args):
+    if event.startswith(("socket.", "subprocess.")):
+        raise AssertionError(event)
+
+sys.addaudithook(offline)
+core = Path(sys.argv[1])
+root = core.parent
+sys.path.insert(0, str(core))
+name = "project-correspondence"
+skills = root / "skills"
+manifest = root / "state/manifest.json"
+load = runpy.run_path(str(core / "skills" / name / "launch.py"))["load"]
+module = load(skills, manifest)
+denied = {"status": "unavailable"}
+"""
+
+
+class InstalledCorrespondenceTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.skill = self.root / "skills" / NAME
+
+    def probe(self, script):
+        before = snapshot(self.root)
+        self.assertEqual(_run(self.root, PROBE + script), "")
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_select_search_read_and_transfer(self):
+        stage(self.root)
+        install(self.root)
+        self.probe(r"""
+assert Path(module.__file__) == skills / name / "client.py"
+demo = module.demo
+assert [p[0] for p in demo.PROJECTS] == ["Практикум", "Практикум"]
+provider = demo.Provider()
+binding = demo.LOCAL.copy()
+client = module.Client(provider, binding)
+assert module.Client(None, binding).readiness() == {
+    "files": True, "provider": "absent", "local_read": "unavailable",
+    "import": "unsupported", "services": "not_requested"}
+assert client.readiness()["provider"] == "compatible"
+assert module.Client(provider, {"name": "Практикум"}).request("handoff") == denied
+for changes in ({"area_ref": "area-b"}, {"project_id": "p2"}, {"actor": "another"},
+                {"branch": "fork"}, {"purpose": "other"}, {"project_id": "unknown"}):
+    assert module.Client(provider, binding | changes).request("search", query="навес") == denied
+
+decision, = client.request("search", query="навес")["entries"]
+assert decision["kind"] == "DECISION" and decision["evidence"] == ["e-01", "e-02"]
+other = module.Client(provider, demo.SECOND.copy())
+assert other.request("search", query="навес")["entries"][0]["kind"] == "QUESTION"
+for ref in decision["evidence"]:
+    revision, prefix, quote = demo.SOURCES[ref]
+    part = client.request("read", ref=ref)["fragment"]
+    assert part["ref"] == ref and part["revision"] == revision
+    assert (prefix + quote)[part["start"]:part["end"]] == part["text"] == quote
+    assert other.request("read", ref=ref) == denied
+entries = client.request("handoff")["entries"]
+assert [e["kind"] for e in entries] == ["DECISION", "QUESTION", "COMMITMENT"]
+assert [len(e["evidence"]) for e in entries] == [2, 2, 1]
+assert entries[-1]["text"] == "Сравню два режима полива."
+assert client.request("export") == denied
+
+ticket = client.prepare("handoff")
+binding.update(demo.TRANSFER)
+assert client.deliver(ticket) == denied and not provider._tickets
+binding.update(demo.LOCAL)
+assert client.deliver(ticket) == denied
+binding.update(demo.TRANSFER)
+for action in ("handoff", "export"):
+    assert client.request(action) == {"status": "ok", "entries": [dict(decision, evidence=[])]}
+assert client.request("read", ref="e-01") == denied
+""")
+
+    def test_late_result_revocation_malformed_reply_and_lost_ack(self):
+        stage(self.root)
+        install(self.root)
+        self.probe(r"""
+demo = module.demo
+binding = demo.LOCAL.copy()
+provider = demo.Provider()
+client = module.Client(provider, binding)
+for _ in range(5):
+    client.prepare("handoff")
+assert len(provider._tickets) == 1
+for changes in (demo.SECOND, {"generation": 2}, {"recipient": "successor"},
+                {"purpose": "another"}, {"branch": "fork"}, {"actor": "other"}):
+    handle = client.prepare("search", query="навес")
+    binding.update(changes)
+    assert client.deliver(handle) == denied
+    binding.update(demo.LOCAL)
+    assert client.deliver(handle) == denied and not provider._tickets
+handle = client.prepare("handoff")
+provider.revoked = True
+assert client.deliver(handle) == denied
+provider.revoked = False
+assert client.deliver(handle) == denied
+
+deliver = provider.deliver
+def late(ticket, request):
+    reply = deliver(ticket, request)
+    assert reply["status"] == "ok"
+    binding.update(demo.SECOND)
+    return reply
+provider.deliver = late
+assert client.request("search", query="навес") == denied
+binding.update(demo.LOCAL)
+for changes in ({"revision": ""}, {"ref": "e-02"}, {"end": 0}, {"sha256": "0"*64},
+                {"text": "old"}, {"extractor": "bytes"}, {"normalization": "unknown"}):
+    fragment = demo._fragment("e-01") | changes
+    provider.deliver = Mock(return_value={"status": "ok", "fragment": fragment})
+    assert client.request("read", ref="e-01") == denied
+for kind in ("PRIVATE", "CONSENT", "UNKNOWN"):
+    entry = dict(demo._entries()[0], kind=kind)
+    provider.deliver = Mock(return_value={"status": "ok", "entries": [entry]})
+    assert client.request("handoff") == denied
+for reply in ({"status": "unavailable", "count": 10, "path": "hidden"},
+              {"status": "ok", "entries": [demo._entries()[0] | {"private": "hidden"}]},
+              {"status": "ok", "entries": demo._entries(), "consent": True}):
+    provider.deliver = Mock(return_value=reply)
+    assert client.request("handoff") == denied
+provider.deliver = Mock(side_effect=RuntimeError("hidden"))
+assert client.request("handoff") == denied
+
+executor = Mock()
+executor.submit.side_effect = TimeoutError
+executor.status.return_value = "completed"
+try:
+    executor.submit("op-7")
+except TimeoutError:
+    assert module.recover(executor, "op-7") == "completed"
+executor.status.assert_called_once_with("op-7")
+executor.status.side_effect = TimeoutError
+assert module.recover(executor, "op-7") == "unknown"
+executor.submit.assert_called_once_with("op-7")
+""")
+
+    def test_missing_modified_or_unowned_member_refuses_start(self):
+        stage(self.root)
+        install(self.root)
+        missing = "assert module is None"
+        for name in ("SKILL.md", "demo.py", "launch.py", "client.py"):
+            with self.subTest(member=name):
+                path = self.skill / name
+                original = path.read_bytes()
+                path.unlink()
+                self.probe(missing)
+                path.write_bytes(b'raise RuntimeError("unverified code ran")\n')
+                self.probe(missing)
+                path.write_bytes(original)
+        path = self.root / "state" / "manifest.json"
+        state = json.loads(path.read_bytes())
+        del state["managed_files"][f"builtin skill {NAME}/demo.py"]
+        path.write_text(json.dumps(state), encoding="utf-8")
+        self.probe(missing)
+
+    def check_versions(self, version):
+        self.probe(f"assert module.VERSION == {version!r}\n" + r"""
+for api in ("0.0", "0.1", "unknown"):
+    provider = module.demo.Provider()
+    provider.version = api
+    provider.prepare = Mock(wraps=provider.prepare)
+    provider.deliver = Mock(wraps=provider.deliver)
+    client = module.Client(provider, module.demo.LOCAL.copy())
+    if api == module.VERSION:
+        assert client.request("handoff")["status"] == "ok"
+        ticket = client.prepare("handoff")
+        provider.version = "unknown"
+        assert client.deliver(ticket) == denied
+        provider.deliver.assert_called_once()
+    else:
+        assert client.readiness()["provider"] == "incompatible"
+        assert client.request("handoff") == denied
+        provider.prepare.assert_not_called()
+        provider.deliver.assert_not_called()
+""")
+
+    def test_update_interruption_recovery_repeat_and_program_removal(self):
+        archive = self.root / "archive"
+        archive.mkdir()
+        (archive / "original.md").write_bytes(b"synthetic archive\n")
+        original = snapshot(archive)
+        stage(self.root, "0.0")
+        install(self.root)
+        self.check_versions("0.0")
+        personal = self.skill / "personal.txt"
+        personal.write_bytes(b"synthetic notes\r\n")
+        personal_before = (personal.read_bytes(), personal.stat().st_mtime_ns)
+
+        stage(self.root)
+        before = snapshot(self.root)
+        self.assertIn(f"builtin skill {NAME}/client.py", install(self.root, "check"))
+        self.assertEqual(snapshot(self.root), before)
+        self.probe("assert module is None")
+        install(self.root, mode="interrupt")
+        self.probe("assert module is None and 'pending_builtin_skills_v1' in json.loads(manifest.read_bytes())")
+        install(self.root)
+        self.check_versions("0.1")
+        before = snapshot(self.root)
+        install(self.root)
+        self.assertEqual(snapshot(self.root), before)
+        self.assertEqual(snapshot(archive), original)
+        self.assertEqual((personal.read_bytes(), personal.stat().st_mtime_ns), personal_before)
+
+        # AT-01 has no whole-skill uninstall. Remove only verified program files
+        # in this temporary profile and the two staged cores, never the skills tree.
+        state = json.loads((self.root / "state/manifest.json").read_bytes())
+        installed = snapshot(self.skill)
+        for name in ("SKILL.md", "launch.py", "demo.py", "client.py"):
+            path = self.skill / name
+            record = state["managed_files"][f"builtin skill {NAME}/{name}"]
+            self.assertEqual(record["path"], str(path))
+            self.assertEqual(record["sha256"], installed[Path(name)][2])
+            path.unlink()
+        for directory in ("core", "previous"):
+            shutil.rmtree(self.root / directory)
+        self.assertEqual(set(self.skill.iterdir()), {personal})
+        self.assertEqual((personal.read_bytes(), personal.stat().st_mtime_ns), personal_before)
+        self.assertEqual(snapshot(archive), original)
