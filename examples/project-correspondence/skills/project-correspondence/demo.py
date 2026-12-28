@@ -1,7 +1,8 @@
-"""Canned replies for two fictitious projects. No archive or external actions."""
+"""Canned replies for two fictitious projects. The host supplies any synthetic data."""
 from __future__ import annotations
 
 import hashlib
+import secrets
 from types import MappingProxyType
 
 PROJECTS = (("Практикум", "p1", "area-a"), ("Практикум", "p2", "area-b"))
@@ -34,8 +35,8 @@ def _entries():
     ]
 
 
-def _fragment(ref):
-    revision, prefix, text = SOURCES[ref]
+def _fragment(ref, source=None):
+    revision, prefix, text = SOURCES[ref] if source is None else source
     return {"ref": ref, "revision": revision, "start": len(prefix), "end": len(prefix + text),
             "normalization": "nfc-lf-v1", "extractor": "codepoints-v1",
             "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(), "text": text}
@@ -90,3 +91,75 @@ class Provider:
         if action in ("handoff", "export") and matches(_TRANSFER, action):
             return {"status": "ok", "entries": [_entry("DECISION", "Мира", "Поставить лотки под навес.")]}
         return denied
+
+
+class ProjectProvider:
+    """One fictitious project. The two callbacks belong to the mock provider."""
+
+    version = "0.1"
+
+    def __init__(self, project, archive, access):
+        _, self._project, self._area = project
+        self._archive = archive
+        self._access = access
+        self._pending = None
+
+    def _grant(self, request):
+        grant = self._access()
+        if type(grant) is not dict:
+            return None
+        binding = grant.get("binding")
+        actions = grant.get("actions")
+        revision = grant.get("revision")
+        if (type(binding) is not dict or binding.keys() != _LOCAL.keys() | {"generation"}
+                or type(binding["generation"]) is not int or binding["generation"] <= 0
+                or any(type(binding[k]) is not str or not binding[k].strip() for k in _LOCAL)
+                or (binding["project_id"], binding["area_ref"]) != (self._project, self._area)
+                or type(revision) is not str or not revision.strip()
+                or type(actions) not in (tuple, list, set, frozenset)
+                or any(item not in ("search", "read", "handoff", "export") for item in actions)):
+            return None
+        action = request["action"]
+        if action not in actions or type(request["generation"]) is not int:
+            return None
+        expected = dict(binding, version=self.version, action=action,
+                        query="навес" if action == "search" else "",
+                        ref=request["ref"] if action == "read" else "")
+        return grant if request == expected else None
+
+    def prepare(self, request):
+        self._pending = None
+        grant = self._grant(request)
+        if not grant:
+            return None
+        # A transferable test token lets the next process try the actual old ticket.
+        ticket = secrets.token_hex(16)
+        self._pending = (ticket, request.copy(), grant["revision"])
+        return ticket
+
+    def deliver(self, ticket, request):
+        denied = {"status": "unavailable"}
+        if not self._pending or ticket != self._pending[0]:
+            return denied
+        _, original, revision = self._pending
+        self._pending = None
+        if original != request:
+            return denied
+        grant = self._grant(request)
+        if not grant or grant["revision"] != revision:
+            return denied
+        record = self._archive()
+        # Access can change while the provider fetches its own record.
+        grant = self._grant(request)
+        if not grant or grant["revision"] != revision:
+            return denied
+        if (record["project_id"], record["area_ref"], record["revision"]) != (
+                self._project, self._area, revision):
+            return denied
+        if request["action"] == "read":
+            if request["ref"] != record["ref"]:
+                return denied
+            fragment = _fragment(record["ref"], (revision, "", record["text"]))
+            return {"status": "ok", "fragment": fragment}
+        refs = [record["ref"]] if request["action"] == "search" and "read" in grant["actions"] else []
+        return {"status": "ok", "entries": [_entry("DECISION", "Мира", record["summary"], *refs)]}

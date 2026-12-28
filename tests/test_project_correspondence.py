@@ -77,6 +77,85 @@ denied = {"status": "unavailable"}
 """
 
 
+# Track even forbidden attempts whose exceptions a client might suppress.
+WATCH = r"""
+import sys
+from pathlib import Path
+archives = Path(sys.argv[1]).parent / "archives"
+events = []
+
+def watch(event, args):
+    if event.startswith(("socket.", "subprocess.", "os.system", "os.exec", "os.spawn")):
+        events.append(event)
+        raise AssertionError(event)
+    if event == "open" and isinstance(args[0], str) and Path(args[0]).parent == archives:
+        events.append(Path(args[0]).name)
+
+sys.addaudithook(watch)
+"""
+
+RESTART = WATCH + PROBE + r"""
+import hashlib
+demo = module.demo
+first, second = demo.PROJECTS
+assert first[0] == second[0] and first[1:] != second[1:]
+profile = module.Profile()
+grant, previous = json.loads(sys.argv[2])
+local = demo.LOCAL.copy()
+other = demo.SECOND.copy()
+current = dict(local, generation=2)
+transfer = dict(demo.TRANSFER, generation=3)
+absent = profile.client(local)
+assert absent.readiness() == {
+    "files": True, "provider": "absent", "local_read": "unavailable",
+    "import": "unsupported", "services": "not_requested"}
+assert absent.request("search", query="навес") == denied
+
+def source(project, filename, access):
+    def archive():
+        return json.loads((archives / filename).read_bytes())
+
+    provider = demo.ProjectProvider(project, archive, access)
+    provider.prepare = Mock(wraps=provider.prepare)
+    provider.deliver = Mock(wraps=provider.deliver)
+    return provider
+
+a = source(first, "a.json", lambda: grant)
+second_grant = dict(binding=other.copy(), actions=["search", "read"], revision="b1")
+b = source(second, "b.json", lambda: second_grant)
+assert events == []
+profile.connect(a)
+client = profile.client(local)
+assert client.readiness()["provider"] == "compatible"
+assert client.readiness()["local_read"] == "unverified"
+a.prepare.assert_not_called()
+a.deliver.assert_not_called()
+assert events == []
+
+def result(label, *refs):
+    return {"status": "ok", "entries": [
+        {"kind": "DECISION", "author": "Мира", "text": label, "evidence": list(refs)}]}
+
+def fragment(ref, revision, text):
+    return {"status": "ok", "fragment": {
+        "ref": ref, "revision": revision, "text": text, "start": 0, "end": len(text),
+        "normalization": "nfc-lf-v1", "extractor": "codepoints-v1",
+        "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}}
+
+def unavailable(client):
+    assert client.request("search", query="навес") == denied
+    assert client.request("read", ref="a-ref") == denied
+    assert client.request("handoff") == denied
+    assert client.request("export") == denied
+
+if previous:
+    assert absent.deliver(previous["ticket"]) == denied
+    assert client.deliver(previous["reply"]) == denied
+    assert a.deliver(previous["ticket"], previous["request"]) == denied
+    assert events == []
+"""
+
+
 class InstalledCorrespondenceTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -342,6 +421,173 @@ assert fresh.request("handoff")["status"] == "ok"
 provider.prepare.assert_not_called()
 provider.deliver.assert_not_called()
 """)
+
+    def test_project_provider_rechecks_access_before_returning_data(self):
+        stage(self.root)
+        install(self.root)
+        self.probe(r"""
+demo = module.demo
+binding = demo.LOCAL.copy()
+allowed = dict(binding=binding.copy(), actions=["search", "read"], revision="r1")
+archive = Mock()
+provider = demo.ProjectProvider(demo.PROJECTS[0], archive, lambda: grant)
+profile = module.Profile()
+profile.connect(provider)
+client = profile.client(binding)
+for change in (dict(actions="read"), dict(actions=["read", "unknown"]), dict(revision=" "),
+               dict(binding={"generation": 1}), dict(binding=demo.SECOND.copy()),
+               dict(binding=dict(binding, generation=True)), dict(binding=dict(binding, generation=1.0))):
+    grant = allowed | change
+    assert client.request("read", ref="a-ref") == denied
+archive.assert_not_called()
+
+record = dict(project_id="p1", area_ref="area-a", revision="r1", ref="a-ref",
+              text="Цитата А", summary="Итог А")
+grant = allowed
+for change in (dict(project_id="p2"), dict(area_ref="area-b"), dict(revision="r0")):
+    archive.return_value = record | change
+    assert client.request("read", ref="a-ref") == denied
+
+def read_and_change():
+    global grant
+    grant = changed
+    return record
+
+archive.side_effect = read_and_change
+for changed in (None, dict(allowed, revision="r2"), dict(allowed, binding=dict(binding, generation=2)),
+                dict(allowed, actions=["search"])):
+    grant = allowed
+    ticket = client.prepare("read", ref="a-ref")
+    assert ticket is not None
+    assert client.deliver(ticket) == denied and grant is changed
+
+grant = allowed
+changed = dict(allowed, actions=["search"])
+assert client.request("search", query="навес") == {"status": "ok", "entries": [
+    {"kind": "DECISION", "author": "Мира", "text": "Итог А", "evidence": []}]}
+""")
+
+    def test_restart_with_two_sources_and_restored_archive(self):
+        stage(self.root)
+        install(self.root)
+        (self.skill / "personal.txt").write_bytes(b"practice note\r\n")
+        archives = self.root / "archives"
+        archives.mkdir()
+        old = dict(project_id="p1", area_ref="area-a", revision="a1", ref="a-ref",
+                   summary="Итог А1", text="Цитата А1", private="Закрыто А", count=37)
+        first = archives / "a.json"
+        first.write_bytes(json.dumps(old).encode())
+        backup = first.read_bytes()
+        second = dict(project_id="p2", area_ref="area-b", revision="b1", ref="b-ref",
+                      summary="Итог Б", text="Цитата Б", private="Закрыто Б", count=92)
+        (archives / "b.json").write_bytes(json.dumps(second).encode())
+
+        previous = None
+
+        def run(grant, script):
+            before = snapshot(self.root)
+            out = _run(self.root, RESTART + script, json.dumps([grant, previous]))
+            self.assertEqual(snapshot(self.root), before)
+            return out
+
+        local = dict(project_id="p1", area_ref="area-a", actor="student", recipient="student",
+                     branch="lesson", purpose="review", generation=1)
+        initial = dict(binding=local, actions=["search", "read", "handoff"], revision="a1")
+        previous = json.loads(run(initial, r"""
+reply = client.request("search", query="навес")
+assert reply == result("Итог А1", "a-ref")
+assert client.request("read", ref="a-ref") == fragment("a-ref", "a1", "Цитата А1")
+assert client.request("export") == denied
+assert client.prepare("handoff") is not None
+assert a._pending[0]
+assert events == ["a.json"] * 2
+b.prepare.assert_not_called()
+b.deliver.assert_not_called()
+print(json.dumps(dict(reply=reply, ticket=a._pending[0], request=a.prepare.call_args.args[0])))
+"""))
+
+        revoked = r"""
+unavailable(client)
+unavailable(profile.client(current))
+assert events == []
+b.prepare.assert_not_called()
+b.deliver.assert_not_called()
+profile.connect(b)
+unavailable(profile.client(local))
+fresh = profile.client(other)
+assert fresh.request("search", query="навес") == result("Итог Б", "b-ref")
+assert fresh.request("read", ref="b-ref") == fragment("b-ref", "b1", "Цитата Б")
+assert fresh.request("read", ref="a-ref") == denied
+assert fresh.request("handoff") == fresh.request("export") == denied
+pending = fresh.prepare("search", query="навес")
+assert pending is not None
+profile.connect(b)
+assert fresh.deliver(pending) == fresh.request("search", query="навес") == denied
+assert profile.client(other).request("search", query="навес") == result("Итог Б", "b-ref")
+profile.connect(a)
+b.prepare.reset_mock()
+b.deliver.reset_mock()
+unavailable(profile.client(other))
+b.prepare.assert_not_called()
+b.deliver.assert_not_called()
+assert events == ["b.json"] * 4
+"""
+        self.assertEqual(run(None, revoked), "")
+
+        latest = dict(old, revision="a2", summary="Итог А2", text="Цитата А2")
+        first.write_bytes(json.dumps(latest).encode())
+        active = dict(initial, binding=dict(local, generation=2), revision="a2")
+        self.assertEqual(run(active, r"""
+unavailable(client)
+unavailable(profile.client(other))
+assert events == []
+fresh = profile.client(current)
+ticket = fresh.prepare("handoff")
+assert ticket is not None
+assert fresh.deliver(previous["ticket"]) == denied
+assert fresh.deliver(previous["reply"]) == denied
+assert a.deliver(previous["ticket"], previous["request"]) == denied
+assert fresh.deliver(ticket) == result("Итог А2")
+assert fresh.request("search", query="навес") == result("Итог А2", "a-ref")
+assert fresh.request("read", ref="a-ref") == fragment("a-ref", "a2", "Цитата А2")
+assert fresh.request("read", ref="b-ref") == denied
+assert fresh.request("export") == denied
+assert events == ["a.json"] * 4
+a._archive = Mock(side_effect=FileNotFoundError("Закрыто А"))
+assert fresh.request("search", query="навес") == denied
+a._archive.assert_called_once()
+ticket = fresh.prepare("handoff")
+grant = None
+assert ticket is not None and fresh.deliver(ticket) == denied
+a._archive.assert_called_once()
+assert events == ["a.json"] * 4
+b.prepare.assert_not_called()
+b.deliver.assert_not_called()
+"""), "")
+
+        successor = dict(local, generation=3, recipient="successor", purpose="handoff")
+        self.assertEqual(run(dict(active, binding=successor, actions=["handoff", "export"]), r"""
+unavailable(client)
+unavailable(profile.client(current))
+fresh = profile.client(transfer)
+assert fresh.request("search", query="навес") == denied
+assert fresh.request("read", ref="a-ref") == denied
+assert fresh.request("handoff") == fresh.request("export") == result("Итог А2")
+assert events == ["a.json"] * 2
+b.prepare.assert_not_called()
+b.deliver.assert_not_called()
+"""), "")
+
+        # Only the test host restores the older bytes, never the active grant.
+        first.write_bytes(backup)
+        restored = dict(active, binding=dict(local, generation=4))
+        self.assertEqual(run(restored, r"""
+unavailable(profile.client(dict(local, generation=4)))
+assert events == ["a.json"] * 3
+b.prepare.assert_not_called()
+b.deliver.assert_not_called()
+"""), "")
+        self.assertEqual(run(None, revoked), "")
 
     def test_provider_change_during_preparation_or_delivery_discards_result(self):
         stage(self.root)
