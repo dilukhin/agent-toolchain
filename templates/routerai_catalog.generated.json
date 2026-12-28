@@ -3,7 +3,7 @@
   "schema": 1,
   "source_url": "https://routerai.ru/api/v1/models",
   "source_state": "live",
-  "observed_at": "2026-12-27T10:15:24Z",
+  "observed_at": "2026-12-28T11:28:18Z",
   "models": {
     "aion-labs/aion-2.0": {
       "name": "AionLabs: Aion-2.0",
@@ -2210,8 +2210,8 @@
         "tokenizer": "Other"
       },
       "pricing": {
-        "prompt": "0.000014906528",
-        "completion": "0.000067079376"
+        "prompt": "0.000029813056",
+        "completion": "0.000134158752"
       },
       "pricing_units": {
         "prompt": "token",
@@ -3577,46 +3577,6 @@
         "internal_reasoning": "token"
       }
     },
-    "google/gemini-2.5-flash-lite": {
-      "name": "Google: Gemini 2.5 Flash Lite",
-      "created": 1753200276,
-      "context_length": 1048576,
-      "architecture": {
-        "input_modalities": [
-          "text",
-          "image",
-          "file",
-          "audio",
-          "video"
-        ],
-        "output_modalities": [
-          "text"
-        ],
-        "tokenizer": "Gemini"
-      },
-      "pricing": {
-        "audio": "0.00003194256",
-        "image": "0.00001064752",
-        "prompt": "0.00001064752",
-        "completion": "0.00004259008",
-        "web_search": "1.4906528",
-        "input_cache_read": "0.000001064752",
-        "input_audio_cache": "0.000003194256",
-        "input_cache_write": "0.000008872933333333334",
-        "internal_reasoning": "0.00004259008"
-      },
-      "pricing_units": {
-        "audio": "token",
-        "image": "token",
-        "prompt": "token",
-        "completion": "token",
-        "web_search": "request",
-        "input_cache_read": "token",
-        "input_audio_cache": "token",
-        "input_cache_write": "token",
-        "internal_reasoning": "token"
-      }
-    },
     "google/gemini-2.5-flash-tts": {
       "name": "Google: Gemini 2.5 Flash TTS",
       "created": 1795135869,
@@ -4878,9 +4838,9 @@
         "tokenizer": "Gemma"
       },
       "pricing": {
-        "prompt": "0.00001460839744",
-        "completion": "0.00002444670592",
-        "input_cache_read": "0.00000730419872"
+        "prompt": "0.0000126705488",
+        "completion": "0.00002116726976",
+        "input_cache_read": "0.00000626074176"
       },
       "pricing_units": {
         "prompt": "token",
@@ -5325,9 +5285,9 @@
         "tokenizer": "Other"
       },
       "pricing": {
-        "prompt": "0.00000798564",
-        "completion": "0.00002395692",
-        "input_cache_read": "0.000001597128"
+        "prompt": "0.00004259008",
+        "completion": "0.00012777024",
+        "input_cache_read": "0.000008518016"
       },
       "pricing_units": {
         "prompt": "token",
@@ -15431,9 +15391,9 @@
         "tokenizer": "Other"
       },
       "pricing": {
-        "prompt": "0.000059626112",
-        "completion": "0.000119252224",
-        "input_cache_read": "0.0000044719584"
+        "prompt": "0.000011537652672",
+        "completion": "0.00023164744512",
+        "input_cache_read": "0.00001140349392"
       },
       "pricing_units": {
         "prompt": "token",
