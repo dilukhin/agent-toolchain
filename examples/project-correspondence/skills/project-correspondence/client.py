@@ -64,67 +64,117 @@ def _valid(reply, request):
             and hashlib.sha256(text.encode("utf-8")).hexdigest() == part["sha256"])
 
 
+class _Attempt:
+    def __init__(self, owner, request):
+        self.owner = owner
+        self.request = request
+        self.handle = object()
+        self.ticket = None
+
+
+class _Connection:
+    """One sequential stream shared by clients of the same connection."""
+
+    def __init__(self, provider):
+        self.provider = provider
+        self.pending = None
+
+
+class Profile:
+    """The host keeps one controller for the lifetime of the lesson."""
+
+    def __init__(self):
+        self._connection = _Connection(None)
+
+    def connect(self, provider):
+        # Detach every existing client, even when reusing the very same provider.
+        self._connection.provider = None
+        self._connection.pending = None
+        self._connection = _Connection(provider)
+
+    def disconnect(self):
+        self.connect(None)
+
+    def client(self, binding):
+        return Client(self._connection, binding)
+
+
 class Client:
     def __init__(self, provider, binding):
-        self._provider = provider
+        # Direct construction retains the original, isolated single-client mode.
+        self._connection = provider if isinstance(provider, _Connection) else _Connection(provider)
+        self._owner = object()
         self._binding = binding
-        self._pending = None
 
     def readiness(self):
         """No provider data call. A compatible interface alone does not prove access."""
         files = _ready()
-        interface = "absent" if self._provider is None else "unchecked"
-        if files and self._provider is not None:
+        provider = self._connection.provider
+        interface = "unchecked"
+        if files and provider is not None:
             interface = "incompatible"
             try:
-                if (self._provider.version == VERSION and callable(self._provider.prepare)
-                        and callable(self._provider.deliver)):
+                if (provider.version == VERSION and callable(provider.prepare)
+                        and callable(provider.deliver)):
                     interface = "compatible"
             except Exception:
                 pass  # Do not expose diagnostics from the provider.
+        if self._connection.provider is None:
+            interface = "absent"
+        if interface != "compatible":
+            self._connection.pending = None
         return {"files": files, "provider": interface,
                 "local_read": "unverified" if interface == "compatible" else "unavailable",
                 "import": "unsupported", "services": "not_requested"}
 
     def prepare(self, action, *, query="", ref=""):
-        self._pending = None
+        self._connection.pending = None
         request = _request(self._binding, action, query, ref)
         if request is None or self.readiness()["provider"] != "compatible":
             return None
+        attempt = _Attempt(self._owner, request)
+        self._connection.pending = attempt
         try:
-            ticket = self._provider.prepare(request.copy())
+            ticket = self._connection.provider.prepare(request.copy())
+            if (ticket is not None and self.readiness()["provider"] == "compatible"
+                    and self._connection.pending is attempt):
+                attempt.ticket = ticket
+                return attempt.handle
         except Exception:
-            return None
-        if ticket is None:
-            return None
-        handle = object()
-        self._pending = handle, ticket, request
-        return handle
+            pass
+        if self._connection.pending is attempt:
+            self._connection.pending = None
+        return None
 
     def deliver(self, handle):
         denied = {"status": "unavailable"}
-        pending = self._pending
-        if pending is None or handle is not pending[0]:
+        pending = self._connection.pending
+        if (pending is None or pending.owner is not self._owner
+                or handle is not pending.handle or pending.ticket is None):
             return denied
-        self._pending = None  # Consume this handle before any call out.
-        _, ticket, original = pending
+        ticket, pending.ticket = pending.ticket, None  # Consume before any call out.
+        original = pending.request
 
         def current():
             return _request(self._binding, original["action"], original["query"], original["ref"])
 
-        if self.readiness()["provider"] != "compatible":
-            return denied
-        request = current()
-        if request is None:
-            return denied
         try:
+            if self.readiness()["provider"] != "compatible" or self._connection.pending is not pending:
+                return denied
+            request = current()
+            if request is None:
+                return denied
             # Even a changed, valid binding consumes the provider's one-use ticket.
-            reply = self._provider.deliver(ticket, request.copy())
+            reply = self._connection.provider.deliver(ticket, request.copy())
             if (request == original and _valid(reply, original)
-                    and self.readiness()["provider"] == "compatible" and current() == original):
+                    and self.readiness()["provider"] == "compatible" and current() == original
+                    and self._connection.pending is pending):
                 return reply
         except Exception:
             pass
+        finally:
+            if self._connection.pending is pending:
+                self._connection.pending = None
         return denied
 
     def request(self, action, *, query="", ref=""):

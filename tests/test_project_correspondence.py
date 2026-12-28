@@ -246,6 +246,150 @@ assert module.recover(executor, "op-7") == "unknown"
 executor.submit.assert_called_once_with("op-7")
 """)
 
+    def test_provider_changes_in_one_profile_leave_installation_and_archive_untouched(self):
+        stage(self.root)
+        install(self.root)
+        (self.root / "archive").mkdir()
+        (self.root / "archive/original.md").write_bytes(b"synthetic lesson\n")
+        self.probe(r"""
+demo = module.demo
+binding = demo.LOCAL.copy()
+profile = module.Profile()
+absent = profile.client(binding)
+assert absent.readiness() == {
+    "files": True, "provider": "absent", "local_read": "unavailable",
+    "import": "unsupported", "services": "not_requested"}
+assert absent.request("read", ref="e-01") == denied
+
+provider = demo.Provider()
+provider.prepare = Mock(wraps=provider.prepare)
+provider.deliver = Mock(wraps=provider.deliver)
+profile.connect(provider)
+client = profile.client(binding)
+peer = profile.client(binding)
+assert absent.request("handoff") == denied
+assert client.readiness()["local_read"] == "unverified"
+provider.prepare.assert_not_called()
+provider.deliver.assert_not_called()
+assert client.request("read", ref="e-01")["fragment"]["revision"] == "r2"
+late = client.prepare("handoff")
+assert late is not None
+provider.version = "unknown"
+assert peer.readiness()["provider"] == "incompatible"
+provider.version = "0.1"
+assert client.deliver(late) == denied
+late = client.prepare("handoff")
+assert late is not None
+provider.version = "unknown"
+assert client.deliver(late) == denied and client.request("handoff") == denied
+assert provider.prepare.call_count == 3
+provider.deliver.assert_called_once()
+
+provider.version = "0.1"
+old = client.prepare("handoff")
+assert old is not None
+provider.prepare.reset_mock()
+provider.deliver.reset_mock()
+profile.disconnect()
+empty = profile.client(binding)
+for prior in (client, peer, empty):
+    assert prior.readiness()["provider"] == "absent"
+    assert prior.deliver(old) == denied and prior.request("handoff") == denied
+assert not provider.revoked
+profile.connect(provider)
+active = profile.client(binding)
+for prior in (client, peer, empty, active):
+    assert prior.deliver(old) == denied
+for prior in (client, peer, empty):
+    assert prior.request("handoff") == denied
+provider.prepare.assert_not_called()
+provider.deliver.assert_not_called()
+current = active.prepare("handoff")
+assert active.deliver(old) == profile.client(binding).deliver(current) == denied
+assert active.deliver(current)["status"] == "ok"
+
+old = active.prepare("read", ref="e-01")
+assert old is not None
+profile.disconnect()
+provider.revoked = True
+profile.connect(provider)
+revoked = profile.client(binding)
+assert revoked.deliver(old) == active.deliver(old) == denied
+assert revoked.request("read", ref="e-01") == denied
+profile.disconnect()
+provider.revoked = False
+profile.connect(provider)
+active = profile.client(binding)
+old = active.prepare("read", ref="e-01")
+assert old is not None
+profile.disconnect()
+demo.SOURCES["e-01"] = ("r3", "Опыт. ", "Влажность не изменилась.")
+profile.connect(provider)
+latest = profile.client(binding)
+assert active.deliver(old) == latest.deliver(old) == denied
+fragment = latest.request("read", ref="e-01")["fragment"]
+assert (fragment["revision"], fragment["text"]) == ("r3", "Влажность не изменилась.")
+
+old = latest.prepare("handoff")
+assert old is not None
+provider.prepare.reset_mock()
+provider.deliver.reset_mock()
+replacement = demo.Provider()
+profile.connect(replacement)
+fresh = profile.client(binding)
+assert latest.deliver(old) == fresh.deliver(old) == latest.request("handoff") == denied
+assert fresh.request("handoff")["status"] == "ok"
+provider.prepare.assert_not_called()
+provider.deliver.assert_not_called()
+""")
+
+    def test_provider_change_during_preparation_or_delivery_discards_result(self):
+        stage(self.root)
+        install(self.root)
+        self.probe(r"""
+demo = module.demo
+profile = module.Profile()
+for phase in ("prepare", "deliver"):
+    for change in ("disconnect", "swap", "version", "observed_mismatch"):
+        provider = demo.Provider()
+        profile.connect(provider)
+        client = profile.client(demo.LOCAL.copy())
+        original = getattr(provider, phase)
+        events = []
+
+        def interrupt(*args):
+            result = original(*args)
+            assert result is not None
+            if phase == "deliver":
+                assert result["status"] == "ok"
+            if change == "disconnect":
+                profile.disconnect()
+                profile.connect(provider)
+            elif change == "swap":
+                profile.connect(demo.Provider())
+            else:
+                provider.version = "unknown"
+                if change == "observed_mismatch":
+                    assert client.readiness()["provider"] == "incompatible"
+                    provider.version = "0.1"
+            events.append(change)
+            return result
+
+        setattr(provider, phase, interrupt)
+        if phase == "prepare":
+            provider.deliver = Mock(wraps=provider.deliver)
+            assert client.prepare("handoff") is None
+            provider.deliver.assert_not_called()
+        else:
+            assert client.request("handoff") == denied
+        assert events == [change]
+        setattr(provider, phase, original)
+        provider.version = "0.1"
+        if change in ("disconnect", "swap"):
+            assert client.request("handoff") == denied
+        assert profile.client(demo.LOCAL.copy()).request("handoff")["status"] == "ok"
+""")
+
     def test_missing_modified_or_unowned_member_refuses_start(self):
         stage(self.root)
         install(self.root)
