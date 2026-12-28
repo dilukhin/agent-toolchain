@@ -11,6 +11,7 @@ import stat
 import sys
 from pathlib import Path
 
+import setup_builtin_skills as bundles
 from setup_lib import (
     Reporter,
     STATE_CONFIGURED,
@@ -317,6 +318,18 @@ def main(argv: list[str] | None = None, *, managed_config=None) -> int:
         reporter.add("ownership manifest", STATE_CONFLICT, manifest_error)
         reporter.render()
         return 2
+    bundle_root = Path(args.skills_dir).expanduser().absolute()
+    try:
+        changes = bundles.plan(repo_root, bundle_root, manifest)
+    except (OSError, ValueError, RecursionError) as exc:
+        reporter.add("встроенные навыки", STATE_CONFLICT, str(exc))
+        reporter.render()
+        return 2
+    if args.check:
+        for path, change in changes.items():
+            state = STATE_MISSING if change.current is None and change.content is not None else STATE_OUTDATED
+            action = "удалить прежний файл" if change.content is None else "установить файл"
+            reporter.add(bundles.PREFIX + path, state, f"{action}: {change.destination}")
     initial_manifest = copy.deepcopy(manifest)
     if manifest_migration_pending:
         if args.check:
@@ -538,6 +551,21 @@ def main(argv: list[str] | None = None, *, managed_config=None) -> int:
             reporter.add("OpenCode config", STATE_SKIPPED, "сначала устраните ошибку установки пакетов")
             reporter.render()
             return 2
+        if changes:
+            try:
+                if bundles.plan(repo_root, bundle_root, initial_manifest) != changes:
+                    raise ValueError("Состав или файлы навыков изменились во время установки")
+                initial_manifest = bundles.publish(changes, manifest_path, initial_manifest, manifest_migration_pending)
+            except (OSError, ValueError, RecursionError) as exc:
+                reporter.add("встроенные навыки", STATE_CONFLICT, str(exc))
+                reporter.render()
+                return 2
+            manifest["managed_files"] = copy.deepcopy(initial_manifest["managed_files"])
+            manifest.pop(bundles.PENDING, None)
+            manifest_migration_pending = False
+            for path, change in changes.items():
+                action = "удалён" if change.content is None else "установлен"
+                reporter.add(bundles.PREFIX + path, STATE_CONFIGURED, f"{action}: {change.destination}")
     if api_key_file is not None:
         try:
             manifest_changed |= reconcile_opencode_config(**config_args, reporter=reporter, check=args.check)
