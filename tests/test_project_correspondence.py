@@ -268,7 +268,7 @@ assert profile.connect.call_args_list == [call(a), call(b)]
 """
 
 
-RECOVERY = WATCH + PROBE + EXPECTED + r"""
+READ_ONLY = WATCH + PROBE + EXPECTED + r"""
 import os
 from unittest.mock import call
 
@@ -279,6 +279,21 @@ def read_only(event, args):
         raise AssertionError(event)
 
 sys.addaudithook(read_only)
+
+def check(*expected):
+    assert events == list(expected), events
+    events.clear()
+
+
+def status(client, interface):
+    assert client.readiness() == {
+        "files": True, "provider": interface, "import": "unsupported", "services": "not_requested",
+        "local_read": "unverified" if interface == "compatible" else "unavailable"}
+    check()
+"""
+
+
+RECOVERY = READ_ONLY + r"""
 demo = module.demo
 first, second = demo.PROJECTS
 assert first[0] == second[0] and first[1:] != second[1:]
@@ -302,18 +317,6 @@ class Source(demo.ProjectProvider):
 
 def load_index(name):
     return json.loads((archives / name).read_bytes())
-
-
-def check(*expected):
-    assert events == list(expected), events
-    events.clear()
-
-
-def status(client, interface):
-    assert client.readiness() == {
-        "files": True, "provider": interface, "import": "unsupported", "services": "not_requested",
-        "local_read": "unverified" if interface == "compatible" else "unavailable"}
-    check()
 
 
 a = Source(first, lambda: load_index(index), lambda: access)
@@ -397,6 +400,140 @@ if previous:
     profile.connect(b)
     assert profile.client(demo.SECOND.copy()).request("read", ref="f") == fragment("f", "b1", "Цитата Б")
     check(("prepare", "p2", "read"), ("deliver", "p2", "read"), "b1.json")
+"""
+
+
+ACCOUNTS = READ_ONLY + r"""
+phase, previous = json.loads(sys.argv[2])
+demo = module.demo
+left = demo.LOCAL.copy()
+right = dict(left, area_ref="area-b")
+current = dict(left, generation=2)
+transfer = dict(demo.TRANSFER, generation=4)
+grant = dict(binding=left.copy(), actions=["search", "read"], revision="r1")
+other = dict(binding=right.copy(), actions=["search", "read"], revision="r1")
+quote = "Под навесом почва осталась влажной."
+
+
+def source(key, account, binding, access):
+    # The provider knows the account and owns the path. Neither comes from the client.
+    def archive():
+        record = json.loads((archives / (key + ".json")).read_bytes())
+        if record["account"] != account or record["file"] != key + ".txt":
+            raise ValueError("unavailable")
+        raw = (archives / (key + ".txt")).read_bytes()
+        if hashlib.sha256(raw).hexdigest() != record["digest"]:
+            raise ValueError("unavailable")
+        return dict(record, text=raw.decode("utf-8"))
+
+    provider = demo.ProjectProvider(("Практикум", "p1", binding["area_ref"]), archive, access)
+    provider.prepare = Mock(wraps=provider.prepare)
+    provider.deliver = Mock(wraps=provider.deliver)
+    return provider
+
+
+a = source("a", "account-1", left, lambda: grant)
+b = source("b", "account-2", right, lambda: other)
+profile = module.Profile()
+profile.connect = Mock(wraps=profile.connect)
+status(profile.client(left), "absent")
+profile.connect(a)
+client = profile.client(left)
+status(client, "compatible")
+assert profile.client(right).request("read", ref="f") == denied
+check()
+opened = ("a.json", "a.txt")
+if phase == "initial":
+    reply = client.request("read", ref="f")
+    assert reply == fragment("f", "r1", quote)
+    assert client.request("search", query="навес") == result("А1", "f")
+    check(*opened, *opened)
+    held = client.prepare("read", ref="f")
+    assert held is not None
+    grant = None
+    assert client.deliver(held) == client.request("read", ref="f") == denied
+    check()
+
+grant = dict(binding=current.copy(), actions=["search", "read"], revision="r1")
+client = profile.client(current)
+held = client.prepare("read", ref="f")
+assert held is not None
+if phase == "initial":
+    previous = dict(reply=reply, ticket=a._pending[0], request=a.prepare.call_args.args[0])
+    print(json.dumps(previous))
+else:
+    assert a.prepare.call_args.args[0] == previous["request"]
+    assert client.deliver(previous["reply"]) == client.deliver(previous["ticket"]) == denied
+    assert a.deliver(previous["ticket"], previous["request"]) == denied
+    check()
+    if phase == "restored":
+        assert client.deliver(held) == fragment("f", "r1", quote)
+        check(*opened)
+    elif phase == "corrected":
+        # The digest is correct, but the provider still grants r1 while the file is r2.
+        assert client.deliver(held) == client.request("search", query="навес") == denied
+        check(*opened, *opened)
+        held = client.prepare("read", ref="f")
+        assert held is not None
+        grant = dict(binding=dict(left, generation=3), actions=["search"], revision="r2")
+        assert client.deliver(held) == client.request("read", ref="f") == denied
+        client = profile.client(grant["binding"].copy())
+        assert client.request("read", ref="f") == denied
+        check()
+        assert client.request("search", query="навес") == result("А2")
+        check(*opened)
+        grant = dict(binding=transfer.copy(), actions=["handoff"], revision="r2")
+        client = profile.client(grant["binding"].copy())
+        assert client.request("handoff") == result("А2")
+        assert client.request("search", query="навес") == denied
+        assert client.request("read", ref="f") == client.request("export") == denied
+        check(*opened)
+    else:
+        assert client.deliver(held) == client.request("search", query="навес") == denied
+        paths = ("a.json",) if phase in ("account", "file") else opened
+        check(*paths, *paths)
+    status(client, "compatible")
+
+b.prepare.assert_not_called()
+b.deliver.assert_not_called()
+assert profile.connect.call_args_list == [call(a)]
+# Switching retires the client handle. The provider owns its internal ticket.
+a.prepare.reset_mock()
+a.deliver.reset_mock()
+profile.connect(b)
+fresh = profile.client(right)
+assert profile.client(left).request("read", ref="f") == denied
+assert fresh.request("search", query="навес") == result("Б1", "f")
+pending = fresh.prepare("read", ref="f")
+assert pending is not None
+assert client.deliver(held) == fresh.deliver(held) == denied
+assert b.deliver(previous["ticket"], b.prepare.call_args.args[0]) == denied
+assert fresh.deliver(pending) == fragment("f", "r1", quote)
+assert fresh.deliver(pending) == fresh.request("handoff") == denied
+assert profile.connect.call_args_list == [call(a), call(b)]
+a.prepare.assert_not_called()
+a.deliver.assert_not_called()
+check("b.json", "b.txt", "b.json", "b.txt")
+
+# A valid fragment reaches the client after the host has selected a different account.
+if phase == "restored":
+    profile.connect(a)
+    active = profile.client(current)
+    sent = []
+    deliver = a.deliver
+
+    def switch(ticket, request):
+        sent.append(deliver(ticket, request))
+        profile.connect(b)
+        return sent[0]
+
+    a.deliver = Mock(side_effect=switch)
+    assert active.request("read", ref="f") == denied
+    assert sent == [fragment("f", "r1", quote)]
+    assert profile.client(right).request("search", query="навес") == result("Б1", "f")
+    a.prepare.assert_called_once()
+    a.deliver.assert_called_once()
+    check(*opened, "b.json", "b.txt")
 """
 
 
@@ -743,6 +880,50 @@ assert client.request("search", query="навес") == {"status": "ok", "entries
                     after.pop(key)
                 self.assertEqual(before, after)
                 self.assertEqual(run(second_ref, previous), "")
+
+    def test_two_accounts_in_one_project(self):
+        import hashlib
+
+        stage(self.root)
+        install(self.root)
+        (self.skill / "personal.txt").write_bytes(b"practice note\r\n")
+        archives = self.root / "archives"
+        archives.mkdir()
+        original = "Под навесом почва осталась влажной.".encode("utf-8")
+        first, second = archives / "a.txt", archives / "b.txt"
+        first.write_bytes(original)
+        second.write_bytes(original)
+        self.assertFalse(first.samefile(second))
+        self.assertEqual(first.read_bytes(), second.read_bytes())
+        record = dict(account="account-1", file="a.txt", project_id="p1", area_ref="area-a",
+                      ref="f", revision="r1", digest=hashlib.sha256(original).hexdigest(),
+                      summary="А1", private="Закрыто А")
+        other = dict(record, account="account-2", file="b.txt", area_ref="area-b",
+                     summary="Б1", private="Закрыто Б")
+        (archives / "b.json").write_bytes(json.dumps(other).encode())
+        previous = None
+
+        def run(phase, **changes):
+            (archives / "a.json").write_bytes(json.dumps(dict(record, **changes)).encode())
+            before = snapshot(self.root)
+            out = _run(self.root, ACCOUNTS, json.dumps([phase, previous]))
+            self.assertEqual(snapshot(self.root), before)
+            if phase == "initial":
+                return json.loads(out)
+            self.assertEqual(out, "")
+
+        previous = run("initial")
+        for field in ("account", "file", "area_ref"):
+            with self.subTest(field=field):
+                run(field, **{field: other[field]})
+        first.unlink()
+        run("missing")
+        first.write_bytes(original)
+        run("restored")
+        first.write_bytes("Новая запись А".encode("utf-8"))
+        run("mismatch")
+        run("corrected", revision="r2", digest=hashlib.sha256(first.read_bytes()).hexdigest(),
+            summary="А2")
 
     def test_readiness_during_recovery_and_restart(self):
         stage(self.root)
