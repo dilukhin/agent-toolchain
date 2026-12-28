@@ -5,8 +5,8 @@
   "_managed_notice": "Managed RouterAI prices; do not edit. See docs/routerai_prices_contract_ru.md.",
   "state": "published",
   "source_url": "https://routerai.ru/api/v1/models",
-  "source_checked_at": "2026-12-27T10:15:24Z",
-  "snapshot_id": "sha256:40f0ef4c6ce44cc0e88e68228692fcc7e6a863d1c9d9da873ad4a7c430aab5a4",
+  "source_checked_at": "2026-12-28T11:28:18Z",
+  "snapshot_id": "sha256:c5a30455f97fa844f8156c01324b8afa3f0731af69787bbb87c0a457f1c642e1",
   "content": {
     "currency": "RUB",
     "models": {
@@ -2464,8 +2464,8 @@
           ]
         },
         "catalog_pricing": {
-          "prompt": "0.000014906528",
-          "completion": "0.000067079376"
+          "prompt": "0.000029813056",
+          "completion": "0.000134158752"
         },
         "catalog_pricing_units": {
           "prompt": "token",
@@ -3982,48 +3982,6 @@
         "endpoints": [],
         "price_ceilings": {}
       },
-      "google/gemini-2.5-flash-lite": {
-        "id": "google/gemini-2.5-flash-lite",
-        "status": "unpriced",
-        "reason": "endpoints-not-checked",
-        "architecture": {
-          "input_modalities": [
-            "text",
-            "image",
-            "file",
-            "audio",
-            "video"
-          ],
-          "output_modalities": [
-            "text"
-          ]
-        },
-        "catalog_pricing": {
-          "audio": "0.00003194256",
-          "image": "0.00001064752",
-          "prompt": "0.00001064752",
-          "completion": "0.00004259008",
-          "web_search": "1.4906528",
-          "input_cache_read": "0.000001064752",
-          "input_audio_cache": "0.000003194256",
-          "input_cache_write": "0.000008872933333333334",
-          "internal_reasoning": "0.00004259008"
-        },
-        "catalog_pricing_units": {
-          "audio": "token",
-          "image": "token",
-          "prompt": "token",
-          "completion": "token",
-          "web_search": "request",
-          "input_cache_read": "token",
-          "input_audio_cache": "token",
-          "input_cache_write": "token",
-          "internal_reasoning": "token"
-        },
-        "api": null,
-        "endpoints": [],
-        "price_ceilings": {}
-      },
       "google/gemini-2.5-flash-tts": {
         "id": "google/gemini-2.5-flash-tts",
         "status": "unpriced",
@@ -5376,9 +5334,9 @@
           ]
         },
         "catalog_pricing": {
-          "prompt": "0.00001460839744",
-          "completion": "0.00002444670592",
-          "input_cache_read": "0.00000730419872"
+          "prompt": "0.0000126705488",
+          "completion": "0.00002116726976",
+          "input_cache_read": "0.00000626074176"
         },
         "catalog_pricing_units": {
           "prompt": "token",
@@ -5881,9 +5839,9 @@
           ]
         },
         "catalog_pricing": {
-          "prompt": "0.00000798564",
-          "completion": "0.00002395692",
-          "input_cache_read": "0.000001597128"
+          "prompt": "0.00004259008",
+          "completion": "0.00012777024",
+          "input_cache_read": "0.000008518016"
         },
         "catalog_pricing_units": {
           "prompt": "token",
@@ -17194,9 +17152,9 @@
           ]
         },
         "catalog_pricing": {
-          "prompt": "0.000059626112",
-          "completion": "0.000119252224",
-          "input_cache_read": "0.0000044719584"
+          "prompt": "0.000011537652672",
+          "completion": "0.00023164744512",
+          "input_cache_read": "0.00001140349392"
         },
         "catalog_pricing_units": {
           "prompt": "token",
@@ -17847,12 +17805,12 @@
       }
     }
   },
-  "published_at": "2026-12-27T10:25:15Z",
-  "content_changed_at": "2026-12-27T10:25:15Z",
+  "published_at": "2026-12-28T11:36:21Z",
+  "content_changed_at": "2026-12-28T11:36:21Z",
   "validation": {
     "status": "success",
     "workflow": "validate.yml",
-    "candidate_sha": "2fec4eaf44e2a40b7dc866cb24a405f34c69581c",
-    "run_id": 52093664029
+    "candidate_sha": "01d9a0cacb89fd2853e0527b9f0cd069c39e248a",
+    "run_id": 52285694477
   }
 }
