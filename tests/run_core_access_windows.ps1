@@ -71,7 +71,7 @@ try {
 
     # Explicit negative fixtures. Restore only the ACL we changed, on our objects.
     foreach ($target in @($core, (Join-Path $core '.agent-toolchain-managed-core.json'),
-            (Join-Path $core 'config_data.json'), (Join-Path $root 'current\bin\toolchainctl.cmd'))) {
+            (Join-Path $core 'config_data.json'), (Join-Path $root 'current\bin\toolchainctl.exe'))) {
         $original = Get-Acl -LiteralPath $target
         $denied = Get-Acl -LiteralPath $target
         if (Test-Path -LiteralPath $target -PathType Container) {

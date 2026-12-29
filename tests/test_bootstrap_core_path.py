@@ -189,7 +189,7 @@ class BootstrapCoreTests(unittest.TestCase):
             self.assertIsNone(bootstrap_core._owned_core(core))
 
     def test_windows_entrypoint_is_utf8_without_bom(self) -> None:
-        data = bootstrap_core._entrypoint_bytes(Path(r"C:\agent-toolchain\core"), windows=True)
+        data = bootstrap_core._script_bytes(Path(r"C:\agent-toolchain\core"), windows=True)
         self.assertFalse(data.startswith(b"\xef\xbb\xbf"))
         self.assertTrue(data.startswith(b"@REM agent-toolchain:managed-core-entrypoint:v1\r\n"))
         self.assertEqual(

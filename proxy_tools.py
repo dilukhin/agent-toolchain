@@ -470,7 +470,15 @@ def _launch_with_proxy(command: str, argv: list[str], env: dict[str, str], guard
             return 78
     _show_routerai_status()
     child = subprocess.Popen([*executable, *child_args], cwd=os.getcwd(), env=env)
-    exit_code = child.wait()
+    while True:
+        try:
+            exit_code = child.wait()
+            break
+        except KeyboardInterrupt:
+            if os.name != "nt":
+                raise
+            # В Windows дочерняя программа получила то же событие. Если она
+            # отменила только ввод, сохраняем прокси до её настоящего выхода.
     if interactive and not guarded and exit_code == 0:
         print(
             "Чтобы продолжить через прокси, в строке Continue замените opencode на opencode-proxied. "

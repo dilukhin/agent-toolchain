@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import hashlib
 from contextlib import contextmanager, nullcontext
-import io
 import json
 import os
 import re
@@ -12,9 +11,7 @@ import shlex
 import shutil
 import stat
 import sys
-import sysconfig
 import tempfile
-import zipfile
 import uuid
 
 
@@ -162,23 +159,11 @@ def _wrapper(path: Path) -> bytes:
     if os.name != "nt":
         return ("#!/bin/sh\nexec " + shlex.join(args) + ' "$@"\n').encode()
 
-    # pip's architecture-matched distlib console launcher is a real PE executable,
-    # not a .cmd renamed to .exe. No compiler or download during apply.
-    from importlib.resources import files
-    platform = sysconfig.get_platform().lower()
-    stub = {"win32": "t32.exe", "win-amd64": "t64.exe", "win-arm64": "t64-arm.exe"}.get(platform)
-    if not stub:
-        raise ValueError(f"нет поддерживаемого guard .exe для {platform}")
+    from bootstrap_core import windows_console
     try:
-        pe = files("pip._vendor.distlib").joinpath(stub).read_bytes()
-    except (ImportError, FileNotFoundError) as exc:
-        raise ValueError("для guard .exe необходим console launcher из pip этого Python") from exc
-    payload = io.BytesIO()
-    with zipfile.ZipFile(payload, "w") as archive:
-        archive.writestr(zipfile.ZipInfo("__main__.py"),
-                         "import subprocess,sys\n"
-                         f"sys.exit(subprocess.call({args!r} + sys.argv[1:]))\n")
-    return pe + f'#!"{sys.executable}"\n'.encode() + payload.getvalue()
+        return windows_console(args, guard=True)
+    except RuntimeError as exc:
+        raise ValueError(str(exc)) from exc
 
 
 def _capture_replace(stage: Path, path: Path, displaced: Path) -> None:

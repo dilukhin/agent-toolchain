@@ -62,10 +62,13 @@ def _windows_names(command: str) -> list[str]:
 
 
 def _proxy_entrypoint(path: Path) -> bool:
-    # POSIX resolves our symlink to the release. On Windows the public .cmd is
-    # a regular file. Exclude both before any --version probe, including check.
+    # Исключить собственные команды до любых проверок --version, включая check.
     if path.name in {"opencode.py", "opencode-proxied.py"}:
         return path.parent.parent == data_root() / "tools/proxy-tools/releases"
+    if os.name == "nt" and path.parent == public_bin_dir() and path.suffix.lower() == ".exe":
+        # Только фильтр инвентаризации, не доказательство владения при обновлении.
+        with path.open("rb") as stream:
+            return b"# agent-toolchain:windows-console:v1\n" in stream.read(1024 * 1024)
     if os.name == "nt" and path.parent == public_bin_dir() and path.suffix.lower() == ".cmd":
         with path.open("rb") as stream:
             return stream.readline(100).removeprefix(b"\xef\xbb\xbf").rstrip() == (

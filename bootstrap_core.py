@@ -235,13 +235,65 @@ def _owned_core(core: Path) -> dict[str, object] | None:
 
 
 def _entrypoint_path() -> Path:
-    return bin_dir() / ("toolchainctl.cmd" if os.name == "nt" else "toolchainctl")
+    return bin_dir() / ("toolchainctl.exe" if os.name == "nt" else "toolchainctl")
+
+
+def _console_stub() -> bytes:
+    """Консольная заготовка distlib из комплекта Python, без сетевой установки."""
+    import sysconfig
+    import zipfile
+
+    platform = sysconfig.get_platform().lower()
+    stub = {"win32": "t32.exe", "win-amd64": "t64.exe", "win-arm64": "t64-arm.exe"}.get(platform)
+    if not stub:
+        raise RuntimeError(f"Нет консольного загрузчика для {platform}")
+    # При обычном обновлении pip не заменяем работающий toolchainctl.exe.
+    bundled = Path(sysconfig.get_path("stdlib")) / "ensurepip" / "_bundled"
+    for wheel in sorted(bundled.glob("pip-*.whl"), reverse=True):
+        try:
+            with zipfile.ZipFile(wheel) as archive:
+                return archive.read("pip/_vendor/distlib/" + stub)
+        except (KeyError, zipfile.BadZipFile):
+            continue
+    for scheme in ("purelib", "platlib"):
+        path = Path(sysconfig.get_path(scheme)) / "pip" / "_vendor" / "distlib" / stub
+        if path.is_file():
+            return path.read_bytes()
+    raise RuntimeError("В составе Python не найден консольный загрузчик distlib из ensurepip или pip")
+
+
+def windows_console(argv: list[str], *, core: bool = False, guard: bool = False) -> bytes:
+    """Аргументы цели фиксируются в загрузчике. Командная оболочка не участвует."""
+    import io
+    import zipfile
+
+    # Консоль доставляет Ctrl+C каждому процессу. Посредник ждёт результат
+    # приложения, не посылая второе событие и не наследуя SIG_IGN в дочернем процессе.
+    label = "opencode-guard" if guard else "windows-console"
+    program = (
+        f"# agent-toolchain:{label}:v1\n"
+        "import os, signal, subprocess, sys\n"
+        "signal.signal(signal.SIGINT, lambda *_: None)\n"
+        + ("os.environ.update(PYTHONUTF8='1', PYTHONIOENCODING='utf-8')\n" if core else "")
+        + f"rc = subprocess.call({argv!r} + sys.argv[1:])\n"
+        "sys.exit(rc if rc < 2**31 else rc - 2**32)\n"
+    )
+    payload = io.BytesIO()
+    with zipfile.ZipFile(payload, "w") as archive:
+        archive.writestr(zipfile.ZipInfo("__main__.py"), program)
+
+    return _console_stub() + f'#!"{sys.executable}" -I -B\n'.encode() + payload.getvalue()
 
 
 def _entrypoint_bytes(core: Path, *, windows: bool | None = None) -> bytes:
+    if (os.name == "nt" if windows is None else windows):
+        return windows_console([sys.executable, "-B", str(core / "toolchainctl.py")], core=True)
+    return _script_bytes(core, windows=False)
+
+
+def _script_bytes(core: Path, *, windows: bool) -> bytes:
     tool = core / "toolchainctl.py"
-    is_windows = os.name == "nt" if windows is None else windows
-    if is_windows:
+    if windows:
         text = (
             f"@REM {ENTRYPOINT_MARKER}\r\n"
             "@echo off\r\n"
@@ -253,7 +305,7 @@ def _entrypoint_bytes(core: Path, *, windows: bool | None = None) -> bytes:
             "@endlocal & exit /b %_AGENT_TOOLCHAIN_RC%\r\n"
         )
         # cmd.exe treats an UTF-8 BOM as part of the first command (for example "я╗┐@REM").
-        # Keep the batch file BOM-free; _entrypoint_owned still accepts the historical BOM form.
+        # Явный вызов из старого пакета YC и обновление из уже запущенного .cmd.
         return text.encode("utf-8")
     text = (
         "#!/usr/bin/env bash\n"
@@ -272,14 +324,30 @@ def _entrypoint_owned(path: Path) -> bool:
         text = path.read_text(encoding="utf-8-sig")
     except OSError:
         return False
-    if os.name == "nt":
-        return text.splitlines()[:1] == [f"@REM {ENTRYPOINT_MARKER}"]
     lines = text.splitlines()
     return len(lines) >= 2 and lines[1] == f"# {ENTRYPOINT_MARKER}"
 
 
+def _windows_core_files(core: Path) -> dict[Path, bytes]:
+    path = _entrypoint_path()
+    return {path: _entrypoint_bytes(core), path.with_suffix(".cmd"): _script_bytes(core, windows=True)}
+
+
 def _preflight_entrypoint(core: Path) -> None:
     path = _entrypoint_path()
+    if os.name == "nt":
+        for suffix in (".ps1", ".bat", ".com"):
+            if os.path.lexists(path.with_suffix(suffix)):
+                raise RuntimeError(f"Имя команды занято: {path.with_suffix(suffix)}")
+        for entry, expected in _windows_core_files(core).items():
+            if not os.path.lexists(entry):
+                continue
+            if entry.is_file() and not entry.is_symlink():
+                current = entry.read_bytes()
+                if current == expected or (entry.suffix == ".cmd" and current == b"\xef\xbb\xbf" + expected):
+                    continue
+            raise RuntimeError(f"Refusing to replace foreign toolchainctl entrypoint: {entry}")
+        return
     if not _path_present(path):
         return
     desired = _entrypoint_bytes(core)
@@ -411,6 +479,25 @@ def _publish_core(source: Path, core: Path, fingerprint: str) -> tuple[bool, Pat
 
 def _publish_entrypoint(core: Path) -> bool:
     path = _entrypoint_path()
+    if os.name == "nt":
+        _preflight_entrypoint(core)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        changed = False
+        for entry, desired in _windows_core_files(core).items():
+            if os.path.lexists(entry):
+                continue
+            # В Windows rename не заменяет появившийся параллельно чужой файл.
+            temporary = entry.with_name(".toolchain-" + uuid.uuid4().hex + ".tmp")
+            stream = temporary.open("xb")
+            try:
+                with stream:
+                    stream.write(desired)
+                temporary.rename(entry)
+                changed = True
+            finally:
+                temporary.unlink(missing_ok=True)
+        _preflight_entrypoint(core)
+        return changed
     desired = _entrypoint_bytes(core)
     if _path_present(path):
         try:

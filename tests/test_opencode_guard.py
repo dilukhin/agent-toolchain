@@ -322,7 +322,7 @@ class OpencodeGuardTests(unittest.TestCase):
                         self.assertEqual(starts[0]["proxy"], starts[1]["proxy"])
                         self.assertTrue(starts[1]["proxy"].startswith("http://127.0.0.1:"))
                         self.assertEqual(Path(starts[1]["cwd"]), cwd)
-                        explicit = bindir / ("opencode-proxied.cmd" if os.name == "nt" else "opencode-proxied")
+                        explicit = bindir / ("opencode-proxied.exe" if os.name == "nt" else "opencode-proxied")
                         proxied = subprocess.run([str(explicit), *args], cwd=cwd, capture_output=True, timeout=15)
                         self.assertEqual(proxied.returncode, 37, proxied.stderr)
                         starts = [json.loads(line) for line in log.read_text().splitlines()]
@@ -350,7 +350,7 @@ class OpencodeGuardTests(unittest.TestCase):
                         server.shutdown()
                         thread.join()
 
-                public = bindir / ("opencode.cmd" if os.name == "nt" else "opencode")
+                public = bindir / ("opencode.exe" if os.name == "nt" else "opencode")
                 public.unlink()
                 public.write_bytes(b"foreign command")
                 if os.name != "nt":
