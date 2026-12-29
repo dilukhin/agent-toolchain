@@ -181,7 +181,7 @@ class ManagedPythonToolRuntimeTests(unittest.TestCase):
             with mock.patch.dict(os.environ, env, clear=False), \
                     mock.patch.object(managed, "run", fake_run), \
                     mock.patch.object(managed.shutil, "which", side_effect=lambda name: (
-                        str(bin_dir / (name + ".cmd" if os.name == "nt" else name))
+                        str(bin_dir / (name + ".exe" if os.name == "nt" else name))
                         if name == "ssh_relay" else "/fake/git" if name == "git" else None
                     )):
                 first = Reporter()

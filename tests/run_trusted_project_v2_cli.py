@@ -554,7 +554,7 @@ def main(binary):
                     assert "edit" in report["new_allows"]
                 assert not receipt.exists()
                 if stage == "clean":
-                    entry = public / ("opencode-proxied.cmd" if os.name == "nt" else "opencode-proxied")
+                    entry = public / ("opencode-proxied.exe" if os.name == "nt" else "opencode-proxied")
                     old = entry.with_name("old-launcher")
                     entry.rename(old)
                     cli(project, "enable", *args, "--accept", token, expected=2)
@@ -573,7 +573,7 @@ def main(binary):
                     assert (receipt.read_bytes(), receipt.stat().st_mtime_ns) == stamp
                 assert "выключен" in cli(sibling, "status")
                 name = "opencode" if stage == "clean" else "opencode-proxied"
-                launcher = public / (name + (".cmd" if os.name == "nt" else ""))
+                launcher = public / (name + (".exe" if os.name == "nt" else ""))
                 proc = subprocess.run([str(launcher), "run",
                                        "--model", "fixture/fixture", "Exercise the project fixture"],
                                       cwd=project, capture_output=True, encoding="utf-8", errors="replace",

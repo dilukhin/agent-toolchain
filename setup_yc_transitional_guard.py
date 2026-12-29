@@ -446,7 +446,7 @@ def _trusted_python(data_dir: Path, bin_dir: Path) -> Path:
         import bootstrap_core as bootstrap
 
     core = Path(data_dir).resolve() / "core"
-    launcher = Path(bin_dir).resolve() / ("toolchainctl.cmd" if os.name == "nt" else "toolchainctl")
+    launcher = Path(bin_dir).resolve() / ("toolchainctl.exe" if os.name == "nt" else "toolchainctl")
     _require(bootstrap._owned_core(core) is not None, "YC_TRUSTED_CORE_UNVERIFIED")
     _require(launcher.is_file() and not launcher.is_symlink(), "YC_TRUSTED_LAUNCHER_UNVERIFIED")
     _require(launcher.read_bytes() == bootstrap._entrypoint_bytes(core), "YC_TRUSTED_LAUNCHER_UNVERIFIED")
