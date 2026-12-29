@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import shutil
+import tarfile
 import sys
 import tempfile
 import unittest
@@ -78,6 +80,116 @@ class WindowsConsoleTests(unittest.TestCase):
         config = json.loads((ROOT / "config_data.json").read_text(encoding="utf-8"))
         self.specs, error = parse_tool_specs(config["managed_environment"])
         self.assertIsNone(error)
+
+    def test_standard_npm_codex_receives_control_event_without_a_question(self):
+        npm = shutil.which("npm")
+        self.assertIsNotNone(npm)
+        archive = self.root / "fixture.tgz"
+        package = {"name": "@openai/codex", "version": "0.0.1", "bin": {"codex": "bin/codex.js"}}
+        fixture = b"""#!/usr/bin/env node
+const fs = require('node:fs');
+const { spawn } = require('node:child_process');
+fs.writeFileSync('arguments.json', JSON.stringify(process.argv.slice(2)));
+process.on('SIGINT', () => {});
+spawn(process.env.PROBE_PYTHON, ['event.py'], {stdio:'inherit'})
+  .on('exit', status => { process.exitCode = status; });
+"""
+        with tarfile.open(archive, "w:gz") as out:
+            for name, content in (("bin/codex.js", fixture),
+                                  ("package.json", json.dumps(package).encode())):
+                entry = tarfile.TarInfo("package/" + name)
+                entry.size = len(content)
+                out.addfile(entry, io.BytesIO(content))
+        subprocess.run([npm, "install", "-g", "--prefix", str(self.bin), "--ignore-scripts",
+                        "--offline", "--no-audit", "--no-fund", str(archive)], cwd=self.root, timeout=30, check=True)
+        path = self.bin / "codex.cmd"
+        original = path.read_bytes()
+        (self.root / "event.py").write_text(PROBE, encoding="utf-8")
+        script = self.root / "proxy.py"
+        script.write_text(
+            "import sys, os\n"
+            f"sys.path.insert(0, {str(ROOT)!r})\n"
+            "from pathlib import Path\n"
+            "from types import SimpleNamespace as Record\n"
+            "import proxy_tools as proxy\n"
+            "proxy._show_routerai_status = lambda: None\n"
+            "proxy.load_cache = lambda: {}\n"
+            f"inventory = Record(active=Record(canonical_path=Path({str(path)!r})))\n"
+            "sys.exit(proxy._launch_with_proxy('codex', sys.argv[1:], dict(os.environ), False, inventory))\n",
+            encoding="utf-8")
+        public = self.bin / "codex-proxied.exe"
+        public.write_bytes(bootstrap.windows_console([sys.executable, str(script)]))
+        with subprocess.Popen([str(public), "exec", "two words"], cwd=self.root, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              env={**os.environ, "PROBE_PYTHON": sys.executable},
+                              creationflags=subprocess.CREATE_NEW_CONSOLE) as child:
+            try:
+                child.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                raise
+            output = child.stdout.read()
+            self.assertNotIn(b"Y/N", output)
+            self.assertNotIn(b"Y(", output)
+            self.assertNotIn(b"KeyboardInterrupt", output)
+            self.assertEqual((self.root / "done").read_text(), "1")
+            self.assertEqual(json.loads((self.root / "arguments.json").read_bytes()), ["exec", "two words"])
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_old_opencode_cmd_first_in_path_remains_owned_until_switch(self):
+        spec = self.specs["proxy-tools"]
+        legacy = self.bin / "opencode.cmd"
+        old = self.root / "old" / "opencode.py"
+        target = self.root / "next" / "opencode.py"
+        vendor = self.root / "external" / "opencode.exe"
+        legacy.write_bytes(managed._render_windows_entrypoint(spec, old))
+        previous = {"entrypoints": {"opencode": {"public_path": str(legacy), "target": str(old)}}}
+        manifest = {"managed_tools": {spec.name: previous}}
+        with patch("setup_inventory.raw_opencode_target", return_value=(vendor, [str(vendor)])), \
+                patch("opencode_legacy.reconcile_installation", return_value=False):
+            self.assertTrue(managed._check_opencode_guard(spec, target, Reporter(), False, manifest))
+            self.assertEqual(managed._reconcile_entrypoint(spec, "opencode", target, previous, Reporter(), False),
+                             (True, True))
+            self.assertEqual(Path(shutil.which("opencode")).resolve(), self.bin / "opencode.exe")
+            self.assertFalse(legacy.exists())
+
+    def test_interrupted_migration_and_newer_release(self):
+        from dataclasses import replace
+        with patch.object(managed, "data_root", return_value=self.root):
+            spec = replace(self.specs["agent-safe"], ref="b" * 40)
+            release = managed._release_dir(spec)
+            target = managed._venv_command(release / "venv", "safe")
+            target.parent.mkdir(parents=True)
+            target.write_bytes(b"synthetic fixture")
+            marker = managed._marker_path(release)
+            marker.write_text(json.dumps(managed._marker_payload(spec)))
+            public = self.bin / "safe.exe"
+            public.write_bytes(managed._windows_image(spec, target))
+            newer = replace(spec, ref="c" * 40)
+            second = managed._venv_command(managed._release_dir(newer) / "venv", "safe")
+            self.assertEqual(managed._reconcile_entrypoint(newer, "safe", second, None, Reporter(), False),
+                             (True, True))
+            self.assertEqual(public.read_bytes(), managed._windows_image(newer, second))
+            marker.unlink()
+            self.assertFalse(managed._interrupted_publication(newer, "safe", managed._windows_image(spec, target)))
+
+    def test_legacy_replaced_during_upgrade_is_retained(self):
+        spec = self.specs["agent-safe"]
+        legacy = self.bin / "safe.cmd"
+        target = Path(sys.executable)
+        previous = {"entrypoints": {"safe": {"public_path": str(legacy), "target": str(target)}}}
+        legacy.write_bytes(managed._render_windows_entrypoint(spec, target))
+        rename = Path.rename
+
+        def swap(path, destination):
+            if path == legacy:
+                path.write_bytes(b"edited")
+            return rename(path, destination)
+
+        with patch.object(Path, "rename", swap):
+            self.assertEqual(managed._reconcile_entrypoint(spec, "safe", target, previous, Reporter(), False),
+                             (False, False))
+        self.assertEqual(legacy.read_bytes(), b"edited")
 
     def test_control_event_once_for_each_public_name(self):
         probe = self.core / "toolchainctl.py"

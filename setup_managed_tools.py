@@ -611,6 +611,31 @@ def _interrupted_publication(spec: ToolSpec, command: str, current: bytes) -> bo
     return False
 
 
+def _retire_cmd(legacy: Path, spec: ToolSpec, command: str, previous: Any) -> None:
+    """Сверить фактически снятый с прежнего пути файл, а не только результат preflight."""
+    import uuid
+
+    paths = _previous_entrypoint(previous, command)
+    if not paths or paths[0] != legacy.resolve():
+        raise RuntimeError(f"Не подтверждён путь прежней команды: {legacy}")
+    captured = legacy.with_name(f".{legacy.name}-{uuid.uuid4().hex}.previous")
+    legacy.rename(captured)
+    try:
+        if captured.is_file() and not captured.is_symlink() and captured.read_bytes() in {
+                _render_windows_entrypoint(spec, paths[1]),
+                _render_windows_entrypoint(spec, paths[1], legacy_bom=True)}:
+            captured.unlink()
+            return
+    except OSError:
+        pass
+    try:
+        # Windows не разрешает rename поверх появившегося файла.
+        captured.rename(legacy)
+    except OSError as exc:
+        raise RuntimeError(f"Не удалось вернуть прежнюю команду, файл сохранён: {captured}") from exc
+    raise RuntimeError(f"Прежняя команда изменилась или занята, файл сохранён: {legacy}")
+
+
 def _windows_entrypoint(spec: ToolSpec, command: str, target: Path, public: Path,
                         previous: Any, reporter: Reporter, check: bool, npm: bool) -> tuple[bool, bool]:
     component = f"{spec.name} entrypoint"
@@ -630,8 +655,9 @@ def _windows_entrypoint(spec: ToolSpec, command: str, target: Path, public: Path
                 raise RuntimeError(f"Имя команды занято: {public}")
             current = public.read_bytes()
             if current != image:
-                if not (_current_entrypoint_is_owned(spec, command, public, previous)
-                        or _interrupted_publication(spec, command, current)):
+                prior = _previous_entrypoint(previous, command)
+                owned = prior and prior[0] == public.resolve() and current == _windows_image(spec, prior[1])
+                if not owned and not _interrupted_publication(spec, command, current):
                     raise RuntimeError(f"Сохранён посторонний или изменённый файл: {public}")
         if current == image and not migrate:
             reporter.add(component, STATE_OK, f"{public} -> {target}")
@@ -644,9 +670,7 @@ def _windows_entrypoint(spec: ToolSpec, command: str, target: Path, public: Path
             _windows_publish(public, image, current)
         if migrate:
             # Повторный apply после прерывания между публикацией и удалением .cmd.
-            if legacy.is_symlink() or not _current_entrypoint_is_owned(spec, command, legacy, previous):
-                raise RuntimeError(f"Прежняя команда изменилась: {legacy}")
-            legacy.unlink()
+            _retire_cmd(legacy, spec, command, previous)
         reporter.add(component, STATE_CONFIGURED, f"{public} -> {target}")
         return True, True
     except (OSError, RuntimeError) as exc:
