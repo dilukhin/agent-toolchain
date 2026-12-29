@@ -79,6 +79,7 @@ denied = {"status": "unavailable"}
 
 # Track even forbidden attempts whose exceptions a client might suppress.
 WATCH = r"""
+import os
 import sys
 from pathlib import Path
 archives = Path(sys.argv[1]).parent / "archives"
@@ -88,8 +89,10 @@ def watch(event, args):
     if event.startswith(("socket.", "subprocess.", "os.system", "os.exec", "os.spawn")):
         events.append(event)
         raise AssertionError(event)
-    if event == "open" and isinstance(args[0], str) and Path(args[0]).parent == archives:
-        events.append(Path(args[0]).name)
+    if event == "open" and isinstance(args[0], (str, bytes)):
+        path = Path(os.path.abspath(os.fsdecode(args[0])))
+        if path.parent == archives:
+            events.append(path.name)
 
 sys.addaudithook(watch)
 """
@@ -268,7 +271,7 @@ assert profile.connect.call_args_list == [call(a), call(b)]
 """
 
 
-READ_ONLY = WATCH + PROBE + EXPECTED + r"""
+READ_CHECKS = PROBE + EXPECTED + r"""
 import os
 from unittest.mock import call
 
@@ -291,6 +294,9 @@ def status(client, interface):
         "local_read": "unverified" if interface == "compatible" else "unavailable"}
     check()
 """
+
+
+READ_ONLY = WATCH + READ_CHECKS
 
 
 RECOVERY = READ_ONLY + r"""
@@ -537,18 +543,20 @@ if phase == "restored":
 """
 
 
-PROFILES = r"""
-import sys
-from pathlib import Path
-
+PROFILES = WATCH + r"""
+other = Path(sys.argv[3])
 notes = []
 
-def watch_notes(event, args):
-    if event == "open" and isinstance(args[0], str) and Path(args[0]).name == "personal.txt":
-        notes.append(args[0])
+def watch_profiles(event, args):
+    if event == "open" and isinstance(args[0], (str, bytes)):
+        path = Path(os.path.abspath(os.fsdecode(args[0])))
+        if path.name == "personal.txt":
+            notes.append(path)
+        if path.parent == other / "archives":
+            events.append("other/" + path.name)
 
-sys.addaudithook(watch_notes)
-""" + READ_ONLY + r"""
+sys.addaudithook(watch_profiles)
+""" + READ_CHECKS + r"""
 binding = module.demo.LOCAL.copy()
 renewed = dict(binding, generation=2)
 assert binding["actor"] == binding["recipient"] == "student"
@@ -598,15 +606,6 @@ if previous:
     assert first.deliver(handle) == full
     check("record.json")
 else:
-    other = Path(sys.argv[3])
-
-    def watch_other(event, args):
-        if event == "open" and isinstance(args[0], str):
-            path = Path(args[0])
-            if path.parent == other / "archives":
-                events.append("other/" + path.name)
-
-    sys.addaudithook(watch_other)
     launch = other / "core" / "skills" / name / "launch.py"
     runtime = runpy.run_path(str(launch))["load"](other / "skills", other / "state/manifest.json")
     _, second, right, _ = connect(runtime, other, binding, ["search"])
@@ -641,6 +640,9 @@ else:
     assert first.deliver(late) == first.request("read", ref="f") == denied
     check()
     status(first, "compatible")
+    left.prepare = Mock(wraps=left.prepare)
+    left.deliver = Mock(wraps=left.deliver)
+    access.reset_mock()
     a.disconnect()
     status(first, "absent")
     reloaded = load(skills, manifest)
@@ -657,6 +659,9 @@ else:
     _, saved = pending(active, source)
     assert saved["request"] == dict(p["request"], generation=2)
     check()
+    left.prepare.assert_not_called()
+    left.deliver.assert_not_called()
+    access.assert_not_called()
     print(json.dumps(dict(saved, reply=renewed_reply)))
 assert not notes
 """
@@ -1021,7 +1026,7 @@ assert client.request("search", query="навес") == {"status": "ok", "entries
             before = list(map(snapshot, homes))
             saved = _run(self.root, PROFILES, "null", str(other))
             self.assertEqual(list(map(snapshot, homes)), before)
-            self.assertEqual(_run(self.root, PROFILES, saved), "")
+            self.assertEqual(_run(self.root, PROFILES, saved, str(other)), "")
             self.assertEqual(list(map(snapshot, homes)), before)
 
     def test_two_accounts_in_one_project(self):
