@@ -716,6 +716,8 @@ reject_foreign(a, b)
 if previous:
     assert profile.client(dict(a, generation=1)).request("search", **search) == denied
     verify()
+assert first.request("search", **search) == linked
+verify("a")
 assert first.request("read", ref="f") == fragment("f", "r1", "А1")
 assert first.request("export") == first.request("handoff") == denied
 verify("a")
