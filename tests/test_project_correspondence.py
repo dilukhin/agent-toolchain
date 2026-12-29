@@ -537,6 +537,131 @@ if phase == "restored":
 """
 
 
+PROFILES = r"""
+import sys
+from pathlib import Path
+
+notes = []
+
+def watch_notes(event, args):
+    if event == "open" and isinstance(args[0], str) and Path(args[0]).name == "personal.txt":
+        notes.append(args[0])
+
+sys.addaudithook(watch_notes)
+""" + READ_ONLY + r"""
+binding = module.demo.LOCAL.copy()
+renewed = dict(binding, generation=2)
+assert binding["actor"] == binding["recipient"] == "student"
+search = dict(query="навес")
+full = result("Итог", "f")
+limited = result("Итог")
+quote = fragment("f", "r1", "Цитата")
+previous = json.loads(sys.argv[2])
+
+
+def connect(runtime, home, local, actions):
+    profile = runtime.Profile()
+    status(profile.client(local.copy()), "absent")
+    access = Mock(return_value=None)
+
+    def archive():
+        record = json.loads((home / "archives" / "record.json").read_bytes())
+        assert record["account"] == "account-1"
+        return record
+
+    provider = runtime.demo.ProjectProvider(runtime.demo.PROJECTS[0], archive, access)
+    profile.connect(provider)
+    client = profile.client(local.copy())
+    status(client, "compatible")
+    access.assert_not_called()
+    assert client.request("search", **search) == denied
+    check()
+    access.return_value = dict(binding=local.copy(), revision="r1", actions=actions)
+    return profile, client, provider, access
+
+
+def pending(client, provider):
+    handle = client.prepare("search", **search)
+    assert handle is not None
+    ticket, request, _ = provider._pending
+    return handle, dict(ticket=ticket, request=request)
+
+
+a, first, left, access = connect(module, root, renewed if previous else binding, ["search", "read"])
+if previous:
+    # A new process with the same grant and an identical outstanding request.
+    handle, fresh = pending(first, left)
+    assert previous["request"] == fresh["request"]
+    assert left.deliver(previous["ticket"], previous["request"]) == denied
+    assert first.deliver(previous["reply"]) == denied
+    check()
+    assert first.deliver(handle) == full
+    check("record.json")
+else:
+    other = Path(sys.argv[3])
+
+    def watch_other(event, args):
+        if event == "open" and isinstance(args[0], str):
+            path = Path(args[0])
+            if path.parent == other / "archives":
+                events.append("other/" + path.name)
+
+    sys.addaudithook(watch_other)
+    launch = other / "core" / "skills" / name / "launch.py"
+    runtime = runpy.run_path(str(launch))["load"](other / "skills", other / "state/manifest.json")
+    _, second, right, _ = connect(runtime, other, binding, ["search"])
+    assert runtime.demo.LOCAL == binding
+    assert first.request("read", ref="f") == quote
+    assert second.request("read", ref="f") == denied
+    for client in (first, second):
+        assert client.request("handoff") == client.request("export") == denied
+    check("record.json")
+
+    one, p = pending(first, left)
+    two, q = pending(second, right)
+    assert p["request"] == q["request"]
+    assert second.deliver(one) == first.deliver(two) == denied
+    assert right.deliver(p["ticket"], p["request"]) == denied
+    assert left.deliver(q["ticket"], q["request"]) == denied
+    check()
+    reply = first.deliver(one)
+    assert reply == full
+    assert second.deliver(reply) == second.deliver(quote) == denied
+    assert second.deliver(two) == limited
+    assert first.deliver(one) == second.deliver(two) == denied
+    check("record.json", "other/record.json")
+
+    # Leave B's request pending while A loses access and reloads its installation.
+    waiting, _ = pending(second, right)
+    late = first.prepare("read", ref="f")
+    assert late is not None
+    access.return_value = None
+    assert first.deliver(late) == first.request("search", **search) == denied
+    access.return_value = dict(binding=renewed.copy(), revision="r1", actions=["search", "read"])
+    assert first.deliver(late) == first.request("read", ref="f") == denied
+    check()
+    status(first, "compatible")
+    a.disconnect()
+    status(first, "absent")
+    reloaded = load(skills, manifest)
+    current, active, source, _ = connect(reloaded, root, renewed, ["search", "read"])
+    assert current.client(binding.copy()).request("read", ref="f") == denied
+    assert first.request("read", ref="f") == denied
+    assert active.deliver(late) == denied
+    assert active.request("read", ref="f") == quote
+    renewed_reply = active.request("search", **search)
+    assert renewed_reply == full
+    assert second.deliver(waiting) == limited
+    assert second.request("read", ref="f") == denied
+    check("record.json", "record.json", "other/record.json")
+    _, saved = pending(active, source)
+    assert saved["request"] == dict(p["request"], generation=2)
+    check()
+    print(json.dumps(dict(saved, reply=renewed_reply)))
+assert not notes
+"""
+
+
 class InstalledCorrespondenceTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -880,6 +1005,24 @@ assert client.request("search", query="навес") == {"status": "ok", "entries
                     after.pop(key)
                 self.assertEqual(before, after)
                 self.assertEqual(run(second_ref, previous), "")
+
+    def test_one_person_in_two_profiles(self):
+        record = dict(account="account-1", project_id="p1", area_ref="area-a", revision="r1",
+                      ref="f", text="Цитата", summary="Итог")
+        with tempfile.TemporaryDirectory() as tmp:
+            other = Path(tmp).resolve()
+            homes = (self.root, other)
+            for home, note in zip(homes, (b"note A", b"note B")):
+                stage(home)
+                install(home)
+                (home / "skills" / NAME / "personal.txt").write_bytes(note)
+                (home / "archives").mkdir()
+                (home / "archives" / "record.json").write_bytes(json.dumps(record).encode())
+            before = list(map(snapshot, homes))
+            saved = _run(self.root, PROFILES, "null", str(other))
+            self.assertEqual(list(map(snapshot, homes)), before)
+            self.assertEqual(_run(self.root, PROFILES, saved), "")
+            self.assertEqual(list(map(snapshot, homes)), before)
 
     def test_two_accounts_in_one_project(self):
         import hashlib
