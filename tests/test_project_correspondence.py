@@ -667,6 +667,130 @@ assert not notes
 """
 
 
+PARTICIPANTS = READ_ONLY + r"""
+profile = module.Profile()
+previous = json.loads(sys.argv[2])
+search = dict(query="навес")
+model = Mock(side_effect=lambda shared, personal: shared + " / " + personal)
+
+
+def participant(person, filename, actions, generation=1):
+    binding = dict(module.demo.LOCAL, actor=person, recipient=person, generation=generation)
+    access = Mock(return_value=dict(binding=binding.copy(), revision="r1", actions=actions))
+
+    def archive():
+        # The host selects the history independently of the request and model.
+        source = json.loads((archives / "common.json").read_bytes())
+        history = json.loads((archives / filename).read_bytes())
+        assert history["owner"] == person
+        summary = model(source["label"], history["label"])
+        return dict(source, summary=summary, text=history["label"])
+
+    provider = module.demo.ProjectProvider(module.demo.PROJECTS[0], archive, access)
+    provider.prepare = Mock(wraps=provider.prepare)
+    provider.deliver = Mock(wraps=provider.deliver)
+    return binding, provider, access
+
+
+def verify(*people):
+    labels = {"a": "А1", "b": "Б1"}
+    assert model.call_args_list == [call("Общая", labels[p]) for p in people]
+    model.reset_mock()
+    check(*(path for p in people for path in ("common.json", p + ".json")))
+
+
+def reject_foreign(own, other):
+    for fields in ({"actor": other["actor"]}, {"recipient": other["recipient"]}, other):
+        assert profile.client(dict(own, **fields)).request("search", **search) == denied
+    verify()
+
+
+a, left, access = participant("a", "a.json", ["search", "read"], 2 if previous else 1)
+b, right, _ = participant("b", "b.json", ["search"])
+linked = result("Общая / А1", "f")
+limited = result("Общая / Б1")
+profile.connect(left)
+first = profile.client(a)
+status(first, "compatible")
+reject_foreign(a, b)
+if previous:
+    assert profile.client(dict(a, generation=1)).request("search", **search) == denied
+    verify()
+assert first.request("read", ref="f") == fragment("f", "r1", "А1")
+assert first.request("export") == first.request("handoff") == denied
+verify("a")
+
+held = first.prepare("search", **search)
+assert held is not None
+ticket = left._pending[0]
+
+# Switch participants after the provider has produced A's valid result.
+sent = []
+deliver = left.deliver
+
+def switch(token, message):
+    sent.append(deliver(token, message))
+    profile.connect(right)
+    return sent[0]
+
+left.deliver = switch
+assert first.deliver(held) == denied and sent == [linked]
+left.deliver = deliver
+verify("a")
+left.prepare.reset_mock()
+left.deliver.reset_mock()
+second = profile.client(b)
+status(first, "absent")
+status(second, "compatible")
+reject_foreign(b, a)
+assert first.request("search", **search) == denied
+assert second.request("read", ref="f") == denied
+assert second.request("handoff") == second.request("export") == denied
+waiting = second.prepare("search", **search)
+assert waiting is not None
+assert second.deliver(held) == second.deliver(sent[0]) == denied
+request = right.prepare.call_args.args[0]
+assert right.deliver(ticket, request) == denied
+if previous:
+    assert request == previous["request"]
+    assert right.deliver(previous["ticket"], request) == denied
+    assert second.deliver(previous["reply"]) == denied
+left.prepare.assert_not_called()
+left.deliver.assert_not_called()
+verify()
+assert second.deliver(waiting) == limited
+assert second.deliver(waiting) == denied
+verify("b")
+
+profile.connect(left)
+active = profile.client(a)
+generate = model.side_effect
+completed = []
+
+def withdraw(shared, personal):
+    completed.append(generate(shared, personal))
+    access.return_value = None
+    return completed[0]
+
+model.side_effect = withdraw
+assert active.request("search", **search) == denied and completed == ["Общая / А1"]
+model.side_effect = generate
+verify("a")
+assert active.request("search", **search) == denied
+status(active, "compatible")
+verify()
+profile.connect(right)
+restored = profile.client(b)
+assert restored.request("search", **search) == limited
+verify("b")
+if not previous:
+    assert restored.prepare("search", **search) is not None
+    unfinished, request, _ = right._pending
+    verify()
+    print(json.dumps(dict(ticket=unfinished, request=request, reply=sent[0])))
+"""
+
+
 class InstalledCorrespondenceTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -1010,6 +1134,21 @@ assert client.request("search", query="навес") == {"status": "ok", "entries
                     after.pop(key)
                 self.assertEqual(before, after)
                 self.assertEqual(run(second_ref, previous), "")
+
+    def test_two_people_with_one_model(self):
+        stage(self.root)
+        install(self.root)
+        archives = self.root / "archives"
+        archives.mkdir()
+        common = dict(project_id="p1", area_ref="area-a", revision="r1", ref="f", label="Общая")
+        for key, record in (("common", common), ("a", dict(owner="a", label="А1")),
+                            ("b", dict(owner="b", label="Б1"))):
+            (archives / (key + ".json")).write_bytes(json.dumps(record).encode())
+        before = snapshot(self.root)
+        saved = _run(self.root, PARTICIPANTS, "null")
+        self.assertEqual(snapshot(self.root), before)
+        self.assertEqual(_run(self.root, PARTICIPANTS, saved), "")
+        self.assertEqual(snapshot(self.root), before)
 
     def test_one_person_in_two_profiles(self):
         record = dict(account="account-1", project_id="p1", area_ref="area-a", revision="r1",
