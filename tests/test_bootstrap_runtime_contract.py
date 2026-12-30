@@ -83,7 +83,7 @@ class BootstrapArgumentsTests(unittest.TestCase):
 class WindowsEntrypointEncodingTests(unittest.TestCase):
     def test_managed_cmd_enables_utf8_locally_and_preserves_exit_code(self) -> None:
         core = Path("C:/agent-toolchain/core")
-        text = bootstrap_core._entrypoint_bytes(core, windows=True).decode("utf-8-sig")
+        text = bootstrap_core._script_bytes(core, windows=True).decode("utf-8-sig")
         self.assertIn("@setlocal\r\n", text)
         self.assertIn('@set "PYTHONUTF8=1"\r\n', text)
         self.assertIn('@set "PYTHONIOENCODING=utf-8"\r\n', text)

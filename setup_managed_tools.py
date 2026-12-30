@@ -451,7 +451,7 @@ def _install_release(spec: ToolSpec, python_exe: str, reporter: Reporter) -> Pat
 
 
 def _public_entrypoint(spec: ToolSpec, command: str) -> Path:
-    suffix = ".cmd" if os.name == "nt" else ""
+    suffix = ".exe" if os.name == "nt" else ""
     return public_bin_dir() / f"{command}{suffix}"
 
 
@@ -493,7 +493,11 @@ def _current_entrypoint_is_owned(spec: ToolSpec, command: str, public: Path, pre
     old_target = previous_paths[1]
     if os.name == "nt":
         try:
+            if public.is_symlink() or not public.is_file():
+                return False
             current = public.read_bytes()
+            if public.suffix.lower() == ".exe":
+                return current == _windows_image(spec, old_target)
             return current in {
                 _render_windows_entrypoint(spec, old_target),
                 _render_windows_entrypoint(spec, old_target, legacy_bom=True),
@@ -511,6 +515,10 @@ def _current_entrypoint_is_owned(spec: ToolSpec, command: str, public: Path, pre
 def _entrypoint_matches_desired(spec: ToolSpec, public: Path, target: Path) -> bool:
     if os.name == "nt":
         try:
+            if public.is_symlink() or not public.is_file():
+                return False
+            if public.suffix.lower() == ".exe":
+                return public.read_bytes() == _windows_image(spec, target)
             return public.read_bytes() == _render_windows_entrypoint(spec, target)
         except OSError:
             return False
@@ -522,6 +530,154 @@ def _entrypoint_matches_desired(spec: ToolSpec, public: Path, target: Path) -> b
         return False
 
 
+def _windows_image(spec: ToolSpec, target: Path) -> bytes:
+    from bootstrap_core import windows_console
+
+    argv = [str(target)]
+    if spec.runtime == "python-builtin":
+        argv = [sys.executable, "-B", str(target)]
+    return windows_console(argv)
+
+
+def _windows_publish(public: Path, image: bytes, old: bytes | None) -> None:
+    from opencode_winlock import replace_open_file
+
+    public.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=public.parent, delete=False) as stream:
+        stage = Path(stream.name)
+        stream.write(image)
+    try:
+        if old is None:
+            # В Windows rename отказывает, если место уже занято.
+            stage.rename(public)
+        else:
+            displaced = stage.with_suffix(".previous")
+            if os.path.lexists(displaced) or public.is_symlink() or public.read_bytes() != old:
+                raise RuntimeError(f"Файл изменился перед публикацией: {public}")
+            # Сохранить запущенный образ при переключении на новую версию.
+            replace_open_file(stage, public, displaced)
+            if displaced.is_symlink() or displaced.read_bytes() != old:
+                raise RuntimeError(f"Во время замены файл изменился, предыдущая копия: {displaced}")
+            try:
+                displaced.unlink()
+            except PermissionError:
+                # Отображённый в память образ можно удалить после выхода приложения.
+                pass
+        if public.is_symlink() or public.read_bytes() != image:
+            raise RuntimeError(f"Не удалось подтвердить опубликованный файл: {public}")
+    finally:
+        stage.unlink(missing_ok=True)
+
+
+def _interrupted_publication(spec: ToolSpec, command: str, current: bytes) -> bool:
+    """После сбоя до сохранения manifest ветка уже могла уйти вперёд."""
+    import dataclasses
+    releases = _release_dir(spec).parent
+    if not releases.is_dir():
+        return False
+    for release in releases.iterdir():
+        if release.is_symlink() or not release.is_dir():
+            continue
+        if spec.runtime == "python-builtin":
+            if not release.name.startswith("builtin-"):
+                continue
+            target = release / f"{command}.py"
+        elif not _is_commit_sha(release.name):
+            continue
+        elif spec.runtime == "python-venv":
+            target = _venv_command(release / "venv", command)
+        else:
+            target = _go_command(release, command)
+        if target.is_symlink() or not target.is_file() or current != _windows_image(spec, target):
+            continue
+        if spec.runtime != "python-builtin":
+            return _owned_release(release, dataclasses.replace(spec, ref=release.name))
+        # У старой встроенной версии иной набор файлов. Сверяем запись и
+        # воспроизводим отпечаток фактической поставки по всем её файлам.
+        try:
+            marker = json.loads(_marker_path(release).read_bytes())
+        except (ValueError, OSError):
+            return False
+        digest = hashlib.sha256()
+        for path in sorted(release.iterdir()):
+            if path.is_symlink() or not path.is_file():
+                return False
+            if path.name != _RUNTIME_MARKER:
+                digest.update(path.name.encode() + b"\0" + path.read_bytes() + b"\0")
+        return (isinstance(marker, dict) and marker.get("owner") == "agent-toolchain"
+                and marker.get("tool") == spec.name and marker.get("runtime") == spec.runtime
+                and marker.get("payload_sha256") == digest.hexdigest()
+                and release.name == "builtin-" + digest.hexdigest())
+    return False
+
+
+def _retire_cmd(legacy: Path, spec: ToolSpec, command: str, previous: Any) -> None:
+    """Сверить фактически снятый с прежнего пути файл, а не только результат preflight."""
+    import uuid
+
+    paths = _previous_entrypoint(previous, command)
+    if not paths or paths[0] != legacy.resolve():
+        raise RuntimeError(f"Не подтверждён путь прежней команды: {legacy}")
+    captured = legacy.with_name(f".{legacy.name}-{uuid.uuid4().hex}.previous")
+    legacy.rename(captured)
+    try:
+        if captured.is_file() and not captured.is_symlink() and captured.read_bytes() in {
+                _render_windows_entrypoint(spec, paths[1]),
+                _render_windows_entrypoint(spec, paths[1], legacy_bom=True)}:
+            captured.unlink()
+            return
+    except OSError:
+        pass
+    try:
+        # Windows не разрешает rename поверх появившегося файла.
+        captured.rename(legacy)
+    except OSError as exc:
+        raise RuntimeError(f"Не удалось вернуть прежнюю команду, файл сохранён: {captured}") from exc
+    raise RuntimeError(f"Прежняя команда изменилась или занята, файл сохранён: {legacy}")
+
+
+def _windows_entrypoint(spec: ToolSpec, command: str, target: Path, public: Path,
+                        previous: Any, reporter: Reporter, check: bool, npm: bool) -> tuple[bool, bool]:
+    component = f"{spec.name} entrypoint"
+    legacy = public.with_suffix(".cmd")
+    try:
+        for ext in ((".com", ".bat") if npm else (".com", ".bat", ".ps1")):
+            if os.path.lexists(public.with_suffix(ext)):
+                raise RuntimeError(f"Имя команды занято: {public.with_suffix(ext)}")
+        migrate = not npm and os.path.lexists(legacy)
+        if migrate and (legacy.is_symlink() or not legacy.is_file() or
+                        not _current_entrypoint_is_owned(spec, command, legacy, previous)):
+            raise RuntimeError(f"Не подтверждена принадлежность прежней команды: {legacy}")
+        image = _windows_image(spec, target)
+        current = None
+        if os.path.lexists(public):
+            if public.is_symlink() or not public.is_file():
+                raise RuntimeError(f"Имя команды занято: {public}")
+            current = public.read_bytes()
+            if current != image:
+                prior = _previous_entrypoint(previous, command)
+                owned = prior and prior[0] == public.resolve() and current == _windows_image(spec, prior[1])
+                if not owned and not _interrupted_publication(spec, command, current):
+                    raise RuntimeError(f"Сохранён посторонний или изменённый файл: {public}")
+        if current == image and not migrate:
+            reporter.add(component, STATE_OK, f"{public} -> {target}")
+            return True, False
+        if check:
+            reporter.add(component, STATE_OUTDATED if current or migrate else STATE_MISSING,
+                         f"toolchainctl apply опубликует {public} -> {target}")
+            return False, False
+        if current != image:
+            _windows_publish(public, image, current)
+        if migrate:
+            # Повторный apply после прерывания между публикацией и удалением .cmd.
+            _retire_cmd(legacy, spec, command, previous)
+        reporter.add(component, STATE_CONFIGURED, f"{public} -> {target}")
+        return True, True
+    except (OSError, RuntimeError) as exc:
+        reporter.add(component, STATE_CONFLICT, str(exc))
+        return False, False
+
+
 def _reconcile_entrypoint(
     spec: ToolSpec,
     command: str,
@@ -529,8 +685,12 @@ def _reconcile_entrypoint(
     previous: Any,
     reporter: Reporter,
     check: bool,
+    *,
+    npm: bool = False,
 ) -> tuple[bool, bool]:
     public = _public_entrypoint(spec, command)
+    if os.name == "nt":
+        return _windows_entrypoint(spec, command, target, public, previous, reporter, check, npm)
     exists = public.exists() or public.is_symlink()
     if exists and _entrypoint_matches_desired(spec, public, target):
         reporter.add(f"{spec.name} entrypoint", STATE_OK, f"{public} -> {target}")
@@ -551,23 +711,20 @@ def _reconcile_entrypoint(
         return False, False
 
     public.parent.mkdir(parents=True, exist_ok=True)
-    if os.name == "nt":
-        atomic_write(public, _render_windows_entrypoint(spec, target))
-    else:
-        temporary = public.with_name(public.name + f".tmp-{os.getpid()}")
+    temporary = public.with_name(public.name + f".tmp-{os.getpid()}")
+    if temporary.exists() or temporary.is_symlink():
+        reporter.add(
+            f"{spec.name} entrypoint",
+            STATE_FAILED,
+            f"temporary entrypoint path already exists: {temporary}",
+        )
+        return False, False
+    try:
+        os.symlink(str(target), str(temporary))
+        os.replace(temporary, public)
+    finally:
         if temporary.exists() or temporary.is_symlink():
-            reporter.add(
-                f"{spec.name} entrypoint",
-                STATE_FAILED,
-                f"temporary entrypoint path already exists: {temporary}",
-            )
-            return False, False
-        try:
-            os.symlink(str(target), str(temporary))
-            os.replace(temporary, public)
-        finally:
-            if temporary.exists() or temporary.is_symlink():
-                temporary.unlink(missing_ok=True)
+            temporary.unlink(missing_ok=True)
     reporter.add(f"{spec.name} entrypoint", STATE_CONFIGURED, f"published {public} -> {target}")
     return True, True
 
@@ -637,13 +794,37 @@ def _check_opencode_guard(spec: ToolSpec, target: Path, reporter: Reporter, chec
     except ValueError as exc:
         reporter.add("защита opencode", STATE_CONFLICT, f"защита не готова: {exc}; opencode -> {resolved}; ожидается {public}")
         return False
-    if not resolved or Path(resolved).resolve() not in {public.resolve(), target.resolve(), candidate}:
+    accepted = {public.resolve(), target.resolve(), candidate}
+    if os.name == "nt":
+        legacy = public.with_suffix(".cmd")
+        previous = manifest.get("managed_tools", {}).get(spec.name)
+        if _current_entrypoint_is_owned(spec, "opencode", legacy, previous):
+            accepted.add(legacy.resolve())
+    if not resolved or Path(resolved).resolve() not in accepted:
         reporter.add("защита opencode", STATE_CONFLICT,
                      f"защита не активна: opencode -> {resolved}; ожидается {public}. "
                      f"До проверки в новом терминале запускайте обёртку по полному пути: {public}.")
         return False
     reporter.add("защита opencode", STATE_OK, f"{resolved} через прокси; защищён прежний путь: {vendor}")
     return True
+
+
+def _prefer_windows_opencode(public: Path, manifest: dict, reporter: Reporter, check: bool) -> None:
+    """Сместить только подтверждённый каталог команд перед проверенным npm."""
+    from setup_path import PathOwnershipError, promote_owned_public_bin_before
+
+    resolved = shutil.which("opencode")
+    if not resolved or Path(resolved).suffix.lower() != ".cmd":
+        return
+    if not check and manifest.get("managed_path_entries", {}).get("agent-toolchain-bin"):
+        try:
+            if promote_owned_public_bin_before(manifest, Path(resolved).parent):
+                reporter.add("OpenCode PATH", STATE_CONFIGURED, f"Откройте новый терминал для запуска {public}")
+                return
+        except PathOwnershipError as exc:
+            reporter.add("OpenCode PATH", STATE_OUTDATED, str(exc))
+    reporter.add("OpenCode PATH", STATE_OUTDATED,
+                 f"Команда запускает {resolved}. Для Ctrl+C без запроса используйте {public} или поставьте его каталог раньше в PATH.")
 
 
 def _npm_owns_public_slot(public: Path) -> bool | str:
@@ -784,23 +965,26 @@ def reconcile_builtin_tool(spec: ToolSpec, reporter: Reporter, *, check: bool, m
     desired = _manifest_record(spec, release)
     for command in spec.entrypoints:
         target = release / f"{command}.py"
+        npm_slot = False
         if command == "opencode":
-            npm_slot = _npm_owns_public_slot(_public_entrypoint(spec, command))
+            public = _public_entrypoint(spec, command)
+            npm_slot = _npm_owns_public_slot(public.with_suffix(".cmd") if os.name == "nt" else public)
             if isinstance(npm_slot, str):
                 reporter.add("защита opencode", STATE_CONFLICT, npm_slot)
                 del desired["entrypoints"][command]
                 continue
-            if npm_slot:
+            if npm_slot and (os.name != "nt" or not public.with_suffix(".cmd").is_file()):
                 del desired["entrypoints"][command]
                 _check_opencode_guard(spec, target, reporter, check, manifest)
                 continue
         # A newly published public shim must not shadow an unsupported installation.
-        guarded_first = (command == "opencode" and not os.path.lexists(_public_entrypoint(spec, command))
-                         and bool(shutil.which(command)))
+        guarded_first = (npm_slot or (command == "opencode" and not os.path.lexists(_public_entrypoint(spec, command))
+                         and bool(shutil.which(command))))
         if guarded_first and not _check_opencode_guard(spec, target, reporter, check, manifest):
             del desired["entrypoints"][command]
             continue
-        ok, _ = _reconcile_entrypoint(spec, command, target, manifest.get("managed_tools", {}).get(spec.name), reporter, check)
+        ok, _ = _reconcile_entrypoint(spec, command, target, manifest.get("managed_tools", {}).get(spec.name),
+                                      reporter, check, npm=npm_slot)
         if not ok:
             if command != "opencode":
                 return False
@@ -809,11 +993,21 @@ def reconcile_builtin_tool(spec: ToolSpec, reporter: Reporter, *, check: bool, m
             del desired["entrypoints"][command]
             continue
         if command == "opencode":
-            if not guarded_first:
-                _check_opencode_guard(spec, target, reporter, check, manifest)
+            if not guarded_first and not _check_opencode_guard(spec, target, reporter, check, manifest):
+                continue
+            if os.name == "nt" and not npm_slot:
+                _prefer_windows_opencode(public, manifest, reporter, check)
         else:
             _report_resolution(spec, command, target, reporter)
     previous = manifest.setdefault("managed_tools", {}).get(spec.name)
+    # Отказ проверки защиты не должен лишать следующий apply доказательства
+    # владения ранее установленной неизменённой обёрткой.
+    if os.name == "nt" and "opencode" in spec.entrypoints and "opencode" not in desired["entrypoints"]:
+        old = _previous_entrypoint(previous, "opencode")
+        public = _public_entrypoint(spec, "opencode")
+        if old and old[0] in (public, public.with_suffix(".cmd")) and _current_entrypoint_is_owned(
+                spec, "opencode", old[0], previous):
+            desired["entrypoints"]["opencode"] = previous["entrypoints"]["opencode"]
     if previous != desired:
         if check:
             reporter.add(f"{spec.name} ownership metadata", STATE_OUTDATED, "managed_tools metadata will be recorded by apply")

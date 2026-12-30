@@ -20,7 +20,7 @@ class PublicSlotTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        self.public = self.root / "npm-bin" / ("opencode.cmd" if os.name == "nt" else "opencode")
+        self.public = self.root / "npm-bin" / ("opencode.exe" if os.name == "nt" else "opencode")
         self.public.parent.mkdir()
         self.release = self.root / "release"
         self.release.mkdir()

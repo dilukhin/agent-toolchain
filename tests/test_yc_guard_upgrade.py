@@ -248,7 +248,7 @@ class GuardUpgradeTests(unittest.TestCase):
         # Windows CI may expose temp directories through an 8.3 alias.
         core = self.data.resolve() / "core"
         core.mkdir()
-        launcher = self.bin / ("toolchainctl.cmd" if os.name == "nt" else "toolchainctl")
+        launcher = self.bin / ("toolchainctl.exe" if os.name == "nt" else "toolchainctl")
         launcher.write_bytes(bootstrap_core._entrypoint_bytes(core))
         # Runtime injects its integrity-checked bootstrap module explicitly.
         # Do the same in the fixture so unrelated test module state cannot

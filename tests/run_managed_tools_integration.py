@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -120,7 +121,7 @@ def main() -> int:
                 if record.get("source_ref") != spec.ref:
                     raise AssertionError(f"{tool_name} manifest ref mismatch: {record.get('source_ref')} != {spec.ref}")
                 for command in spec.entrypoints:
-                    suffix = ".cmd" if os.name == "nt" else ""
+                    suffix = ".exe" if os.name == "nt" else ""
                     public = bin_dir / f"{command}{suffix}"
                     if not (public.exists() or public.is_symlink()):
                         raise AssertionError(f"missing public entrypoint: {public}")
@@ -166,6 +167,13 @@ def main() -> int:
                 raise AssertionError("repeat apply must be a no-op")
             if _snapshot(manifest) != manifest_before_repeat:
                 raise AssertionError("repeat apply changed ownership manifest metadata")
+
+            if os.name == "nt":
+                entry = manifest["managed_tools"]["ssh_relay"]["entrypoints"]["ssh_relay"]
+                target = Path(entry["target"])
+                subprocess.run([str(target.with_name("python.exe")), "-I", "-X", "utf8",
+                                str(ROOT / "tests" / "relay_console_probe.py"), str(target),
+                                entry["public_path"]], check=True, timeout=110)
 
             tunnel_state = root / "tunnelctl-state"
             with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(tunnel_state), "LOCALAPPDATA": str(tunnel_state)}):

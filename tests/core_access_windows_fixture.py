@@ -35,7 +35,7 @@ os.environ.update({
     'OPENCODE_STASH_DIR': str(base / 'stash'),
 })
 core = base / 'data/core'
-entry = base / 'bin/toolchainctl.cmd'
+entry = base / 'bin/toolchainctl.exe'
 
 def launch(*args):
     return subprocess.run([str(entry), *args], cwd=root, capture_output=True, timeout=30)

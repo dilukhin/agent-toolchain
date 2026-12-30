@@ -168,7 +168,7 @@ class ToolchainUpdateTests(unittest.TestCase):
             }
             (core / toolchainctl.CORE_MARKER).write_text(json.dumps(marker), encoding="utf-8")
             with mock.patch.object(toolchainctl, "__file__", str(tool)):
-                expected = "toolchainctl 0.3.9.39dea792"
+                expected = "toolchainctl 0.3.10.39dea792"
                 self.assertEqual(toolchainctl._version_text(), expected)
                 stdout = io.StringIO()
                 with contextlib.redirect_stdout(stdout), self.assertRaises(SystemExit) as exited:
@@ -189,7 +189,7 @@ class ToolchainUpdateTests(unittest.TestCase):
             }
             (core / toolchainctl.CORE_MARKER).write_text(json.dumps(marker), encoding="utf-8")
             with mock.patch.object(toolchainctl, "__file__", str(tool)):
-                self.assertEqual(toolchainctl._version_text(), "toolchainctl 0.3.9.local-bbbbbbbb")
+                self.assertEqual(toolchainctl._version_text(), "toolchainctl 0.3.10.local-bbbbbbbb")
 
     def test_update_archive_rejects_path_traversal(self) -> None:
         buffer = io.BytesIO()
@@ -236,7 +236,7 @@ class ToolchainUpdateTests(unittest.TestCase):
             )
             public_bin = data / "bin"
             public_bin.mkdir()
-            launcher = public_bin / ("toolchainctl.cmd" if os.name == "nt" else "toolchainctl")
+            launcher = public_bin / ("toolchainctl.exe" if os.name == "nt" else "toolchainctl")
             launcher.write_bytes(bootstrap_core._entrypoint_bytes(core))
             env = os.environ.copy()
             env.pop("PYTHONPATH", None)
