@@ -18,7 +18,8 @@ SOURCE = (r"\[[^]\n]+\]\((?:https://github\.com/[\w.-]+/[\w.-]+/"
 
 
 def check_journal(text):
-    intro, *cards = text.split("\n### ")
+    without_year_headings = re.sub(r"(?m)^## [0-9]{4}\n", "", text)
+    intro, *cards = without_year_headings.split("\n### ")
     if not cards or "](TEMPLATE.md)" not in intro:
         raise ValueError("missing journal or template link")
     seen = set()
