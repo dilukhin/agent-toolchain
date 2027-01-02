@@ -14,15 +14,16 @@ sys.path.insert(0, str(ROOT))
 import bootstrap_core as bootstrap
 import project_profile_launch as profile
 import setup_project_revision as revision
+import toolchainctl
 
 
 # Use the installed updater, ZIP validation, bootstrap, ownership checks and dispatch.
 # Replace transport and limit apply to the managed instructions. No system integrations.
 UPDATE = """
 from pathlib import Path
-import subprocess, sys
+import os, subprocess, sys
 from unittest.mock import patch
-core = Path(__import__("os").environ["AGENT_TOOLCHAIN_DATA_DIR"]) / "core"
+core = Path(os.environ["AGENT_TOOLCHAIN_DATA_DIR"]) / "core"
 sys.path.insert(0, str(core))
 import toolchainctl as ctl
 assert Path(ctl.__file__).parent == core
@@ -42,9 +43,9 @@ assert apply == [True]
 """
 
 APPLY = """
-import sys
+import os, sys
 from pathlib import Path
-core = Path(__import__("os").environ["AGENT_TOOLCHAIN_DATA_DIR"]) / "core"
+core = Path(os.environ["AGENT_TOOLCHAIN_DATA_DIR"]) / "core"
 sys.path.insert(0, str(core))
 import setup_lib as lib
 assert Path(lib.__file__).parent == core
@@ -87,6 +88,7 @@ class Delivery(unittest.TestCase):
         self.assertFalse(profile.revision_location(self.root).exists())
         self.assertEqual(list(self.root.iterdir()), [])
 
+    @unittest.skipUnless(toolchainctl._non_elevated(), "requires ordinary user (separate Windows job)")
     def test_clean(self):
         self.command(ROOT / "bootstrap_core.py")
         self.check_installed()
@@ -96,6 +98,7 @@ class Delivery(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("PREVIOUS_CORE_FIXTURE"), "requires previous checkout")
     def test_upgrade(self):
+        self.assertTrue(toolchainctl._non_elevated())
         previous = Path(os.environ["PREVIOUS_CORE_FIXTURE"]).resolve()
         self.command(previous / "bootstrap_core.py")
         self.assertFalse((self.core / "setup_project_revision.py").exists())

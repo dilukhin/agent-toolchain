@@ -67,6 +67,14 @@ elif mode in ('legacy-denied', 'denied'):
         with contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()):
             assert bootstrap.main() == 2
         assert output.getvalue() == '', output.getvalue()
+elif mode == 'delivery':
+    assert toolchainctl._non_elevated(), 'update requires an ordinary user'
+    previous = root / 'previous'
+    assert (previous / 'bootstrap_core.py').is_file()
+    env = {**os.environ, 'PREVIOUS_CORE_FIXTURE': str(previous), 'PYTHONUTF8': '1',
+           'TEMP': str(root), 'TMP': str(root)}
+    subprocess.run([sys.executable, '-B', str(source / 'tests/test_revision_delivery.py'), '-v'],
+                   env=env, cwd=root, check=True, timeout=100)
 elif mode == 'verify':
     assert toolchainctl._non_elevated(), 'positive probe must run without elevation'
     cp = launch('--bootstrap-access-check')

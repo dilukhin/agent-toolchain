@@ -45,13 +45,13 @@ jobs:
         with:
           python-version: '3.12'
       - uses: actions/checkout@v4
-        if: matrix.version == '2.4.6'
+        if: matrix.version == '2.4.6' && runner.os == 'Linux'
         with:
           persist-credentials: false
           path: .previous-core
           ref: 92434afe1e352980c921137fd61a7e6226cf5cfc
       - name: Установка и два обновления предыдущего ядра во временном каталоге
-        if: matrix.version == '2.4.6'
+        if: matrix.version == '2.4.6' && runner.os == 'Linux'
         env:
           PREVIOUS_CORE_FIXTURE: .previous-core
         run: python -B tests/test_revision_delivery.py -v

@@ -35,8 +35,14 @@ try {
     $source = Join-Path $root 'source'
     [void](New-Item -ItemType Directory -Path $source)
     Get-ChildItem -LiteralPath (Split-Path $PSScriptRoot -Parent) -Force |
-        Where-Object { $_.Name -notin @('.git', '__pycache__') } |
+        Where-Object { $_.Name -notin @('.git', '__pycache__', '.previous-core') } |
         Copy-Item -Destination $source -Recurse -Force
+    $previous = Join-Path (Split-Path $PSScriptRoot -Parent) '.previous-core'
+    $oldSource = Join-Path $root 'previous'
+    [void](New-Item -ItemType Directory -Path $oldSource)
+    Get-ChildItem -LiteralPath $previous -Force |
+        Where-Object { $_.Name -notin @('.git', '__pycache__') } |
+        Copy-Item -Destination $oldSource -Recurse -Force
     @{ root = $root; environment = 'disposable-github-actions' } | ConvertTo-Json |
         Set-Content -LiteralPath (Join-Path $root 'fixture.json') -Encoding UTF8
     $worker = Join-Path $source 'tests\core_access_windows_fixture.py'
@@ -91,6 +97,7 @@ try {
         }
     }
     Run-StandardUser 'verify'
+    Run-StandardUser 'delivery'
     Write-Host 'PASS admin publication -> standard-user access; legacy DACL reproduced; denied ACLs preserved.'
 } finally {
     if ($userCreated) { Remove-LocalUser -Name $userName }
