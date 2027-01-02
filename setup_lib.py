@@ -681,6 +681,13 @@ _PROGRESS_V1 = """## Комментарии о ходе работы
 - После важной проверки сообщи, что выяснилось и какой будет следующий шаг. Если план изменился или возникла ошибка, скажи об этом сразу.
 - Пиши эти сообщения по ходу работы, а не только в финальном ответе. Достаточно 1–2 предложений на шаг."""
 
+_TOOL_CHOICE_TITLE = "Выбор инструмента чтения"
+_TOOL_CHOICE_V1 = f"""## {_TOOL_CHOICE_TITLE}
+- Только основной `build` на Windows и Linux, в рамках текущего поручения и проекта. Для дочерних агентов эта подсказка не действует. Она не даёт прав. Локальные ограничения, ASK и DENY сохраняют приоритет.
+- Если доступный инструмент даёт полный результат, читай обычный файл через `read`, ищи имена через `glob`, текст через `grep`. Не заменяй их оболочкой ради удобства. Не выходи за корень через ссылки, не читай секреты.
+- Для сверки Git выбери проверенный `git_revision`, только если он доступен в сеансе и привязан к нужной дочерней копии прямо в корне сеанса. Сверь имя и привязку. Без загрузки и без передачи пути. Только `mode=refs` для HEAD и origin/main по порядку либо `mode=verify` и `oid` коммита (40 знаков 0–9, a–f). Неполный ответ не доказывает успех или отсутствие объекта.
+- При отказе или неясном результате остановись по этой операции. Не обходи решение сменой инструмента, дроблением команды или широким Always."""
+
 _PRE_SPLIT_AGENTS = b"""# Global OpenCode instructions
 
 - Never expose secrets, tokens, passwords, API keys, or credential files.
@@ -712,9 +719,10 @@ def _managed_instructions_path(destination: Path) -> Path:
     return destination.parent / "agent-toolchain" / "managed-instructions.md"
 
 
-def _managed_agents_block(managed_path: Path, *, progress: bool = True) -> bytes:
+def _managed_agents_block(managed_path: Path, *, progress: bool = True, tool_choice: bool = True) -> bytes:
     # This must be visible before the first tool call, including reads of managed_path.
     progress_section = f"\n{_PROGRESS_V1}\n" if progress else ""
+    choice_section = f"\n{_TOOL_CHOICE_V1}\n" if tool_choice else ""
     block = (
         f"{_AGENT_TOOLCHAIN_AGENTS_BLOCK_START}\n"
         "## agent-toolchain bootstrap\n"
@@ -723,6 +731,7 @@ def _managed_agents_block(managed_path: Path, *, progress: bool = True) -> bytes
         "- If that file cannot be read, do not perform state-changing actions that depend on agent-toolchain policy; report the problem.\n"
         "- Do not edit this managed block. Put machine-specific or user-specific persistent instructions outside these markers.\n"
         f"{progress_section}"
+        f"{choice_section}"
         f"{_AGENT_TOOLCHAIN_AGENTS_BLOCK_END}\n"
     )
     return block.encode("utf-8")
@@ -825,15 +834,21 @@ def _has_progress_section(text: str) -> bool:
     return bool(re.search(r"(?m)^\ufeff? {0,3}##[ \t]+Комментарии о ходе работы[ \t]*\r?$", text))
 
 
+def _desired_agents_block(managed_path: Path, outside: str) -> bytes:
+    custom = re.search(rf"(?m)^\ufeff? {{0,3}}##[ \t]+{re.escape(_TOOL_CHOICE_TITLE)}[ \t]*\r?$", outside)
+    return _managed_agents_block(managed_path, progress=not _has_progress_section(outside), tool_choice=not custom)
+
+
 def _plan_bootstrap_update(destination: Path, text: str, block: tuple[int, int, bytes],
                            previous: dict[str, Any] | None, force: bool) -> _AgentsPlan:
     start, end_pos, current_block = block
     managed_path = _managed_instructions_path(destination)
-    bootstrap_only = _managed_agents_block(managed_path, progress=False)
-    with_progress = _managed_agents_block(managed_path)
     # Validate the original managed range before considering any surrounding text.
     if previous is None:
-        if _canonical_managed_block(current_block) not in (bootstrap_only, with_progress):
+        # Without a manifest accept only exact shipped combinations, including pre-choice blocks.
+        known = {_managed_agents_block(managed_path, progress=p, tool_choice=c)
+                 for p in (False, True) for c in (False, True)}
+        if _canonical_managed_block(current_block) not in known:
             return _AgentsPlan(STATE_CONFLICT, "непринадлежащий manifest bootstrap-блок отличается от целевого; файл сохранён")
     else:
         previous_hash = previous.get("block_sha256")
@@ -845,7 +860,7 @@ def _plan_bootstrap_update(destination: Path, text: str, block: tuple[int, int, 
     replacement_end = _manual_progress_end(text, end_pos)
     outside = text[:start] + text[replacement_end:]
     # A local rule wins, even when it was added after the initial installation.
-    desired = bootstrap_only if _has_progress_section(outside) else with_progress
+    desired = _desired_agents_block(managed_path, outside)
     entry = _bootstrap_manifest_entry(destination, desired)
     if replacement_end == end_pos and _managed_blocks_equal(current_block, desired):
         if previous == entry:
@@ -898,7 +913,7 @@ def _plan_agents_file(*, destination: Path, previous: dict[str, Any] | None,
         if previous is not None:
             return _AgentsPlan(STATE_CONFLICT, "managed bootstrap-блок отсутствует или повреждён; пользовательский файл сохранён")
 
-    desired_block = _managed_agents_block(managed_path, progress=not _has_progress_section(text))
+    desired_block = _desired_agents_block(managed_path, text)
     desired_entry = _bootstrap_manifest_entry(destination, desired_block)
     fresh_document = _fresh_agents_document(desired_block)
 
@@ -1050,6 +1065,12 @@ def reconcile_agents_file(*, destination: Path, template_data: bytes, source_lab
 
     if check:
         reporter.add("global AGENTS.md", plan.state, plan.detail)
+        target = (plan.manifest_entry or previous or {}).get("block_sha256")
+        enabled = any(target == _managed_block_hash(_managed_agents_block(managed_path, progress=p))
+                      for p in (False, True))
+        reporter.add("OpenCode tool choice", STATE_INFO,
+                     "после apply будет стандартная подсказка для build" if enabled
+                     else "после apply действует раздел владельца без стандартной подсказки")
         return False
 
     changed = instructions_changed

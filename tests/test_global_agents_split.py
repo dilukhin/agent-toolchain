@@ -58,6 +58,10 @@ def _result(reporter: lib.Reporter, component: str):
     return [item for item in reporter.results if item.component == component][-1]
 
 
+def _without_choice(data: bytes) -> bytes:
+    return data.replace(("\n" + lib._TOOL_CHOICE_V1 + "\n").encode(), b"", 1)
+
+
 def _old_block() -> bytes:
     body = PRE_SPLIT_AGENTS.decode("utf-8").splitlines()[2:]
     return (
@@ -114,7 +118,8 @@ class GlobalAgentsSplitTests(unittest.TestCase):
             agents, _, state = self._paths(Path(tmp))
             self._apply(agents=agents, state=state, manifest={"managed_files": {}})
             text = agents.read_text(encoding="utf-8")
-            self.assertLessEqual(len(text.splitlines()), 15)
+            self.assertLessEqual(len(_without_choice(text.encode()).splitlines()), 15)
+            self.assertLessEqual(len(text.splitlines()), 21)
             self.assertEqual(text.count("## Комментарии о ходе работы"), 1)
             block = text.split("<!-- agent-toolchain:managed:start:v1 -->")[1]
             self.assertIn(MANUAL_PROGRESS, block.split("<!-- agent-toolchain:managed:end:v1 -->")[0])
@@ -130,7 +135,7 @@ class GlobalAgentsSplitTests(unittest.TestCase):
             agents.write_bytes(original)
             manifest = {"managed_files": {}}
             self._apply(agents=agents, state=state, manifest=manifest)
-            self.assertEqual(agents.read_bytes(), old + custom)
+            self.assertEqual(_without_choice(agents.read_bytes()), old + custom)
             report = self._check(agents=agents, state=state, manifest=manifest)
             self.assertEqual(_result(report, "global AGENTS.md").state, lib.STATE_OK)
             self.assertEqual([p.read_bytes() for p in state.rglob("AGENTS.md")], [original])
@@ -148,7 +153,7 @@ class GlobalAgentsSplitTests(unittest.TestCase):
                 local = ("\n" + MANUAL_PROGRESS + "\n- Особое правило пользователя.\n").encode()
                 agents.write_bytes(agents.read_bytes() + local)
                 self._apply(agents=agents, state=state, manifest=manifest)
-                self.assertEqual(agents.read_bytes(), b"# Global OpenCode instructions\n\n" * installed
+                self.assertEqual(_without_choice(agents.read_bytes()), b"# Global OpenCode instructions\n\n" * installed
                                  + _previous_bootstrap(managed) + local)
                 self.assertEqual(_result(self._check(agents=agents, state=state, manifest=manifest),
                                          "global AGENTS.md").state, lib.STATE_OK)

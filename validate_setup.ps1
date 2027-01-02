@@ -160,7 +160,9 @@ try {
     if (@(Compare-Object -ReferenceObject $policyModels -DifferenceObject @($generated.provider.routerai.models.PSObject.Properties.Name | Sort-Object) -CaseSensitive).Count -ne 0) {
         throw "Generated RouterAI models differ from policy."
     }
-    if ((Get-Content -LiteralPath (Join-Path $configDir "AGENTS.md")).Count -gt 15) { throw "AGENTS.md is not compact." }
+    $agentLines = Get-Content -Encoding UTF8 -LiteralPath (Join-Path $configDir "AGENTS.md")
+    if ($agentLines.Count -gt 21) { throw "AGENTS.md is not compact." }
+    if (@($agentLines -match 'git_revision').Count -ne 1) { throw "Expected one tool choice instruction." }
     Write-Host "PASS isolated Windows core reconciliation + ownership boundaries"
 
     $before = Get-TreeSnapshot -Path $testHome

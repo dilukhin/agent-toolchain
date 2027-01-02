@@ -28,6 +28,8 @@ EFFECTS = {"allow": "разрешено", "deny": "запрещено", "ask": "
 def add_parser(sub):
     cmd = sub.add_parser("project-profile", help="проектные разрешения OpenCode V2")
     modes = cmd.add_subparsers(dest="profile_action", required=True)
+    from setup_project_revision import add_modes
+    add_modes(modes)
     revisions = modes.add_parser("revision-plan", help="проверить правила сверки ревизий из папки над репозиторием",
                                  description="Сравнить решения без запуска команд Git. Запросы передаются без "
                                              "предложений сохранения. Подавление Always не проверяется.")
@@ -202,6 +204,9 @@ def _forecast(result, enabled, check_save):
 
 
 def run(args):
+    if args.profile_action in ("revision-status", "revision-preview", "revision-enable", "revision-disable"):
+        from setup_project_revision import run as revision_run
+        return revision_run(args)
     if args.profile_action == "revision-plan":
         from setup_project_git import run_revision_plan
         return run_revision_plan(args.workspace, args.repository, args.commit, args.profile_json)

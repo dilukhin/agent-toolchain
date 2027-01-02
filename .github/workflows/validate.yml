@@ -77,7 +77,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
-      - name: Validate core access as a standard Windows user
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          path: .previous-core
+          ref: 92434afe1e352980c921137fd61a7e6226cf5cfc
+      - name: Validate core access and upgrade as a standard Windows user
         shell: powershell
         run: .\tests\run_core_access_windows.ps1
       - name: Validate OpenCode core and BMAD regressions

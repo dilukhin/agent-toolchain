@@ -82,6 +82,7 @@ REQUIRED_FILES = (
     "setup_project_preview.py",
     "project_git_status.py",
     "setup_project_git.py",
+    "setup_project_revision.py",
     "setup_opencode_permissions_pilot_metrics.py",
     "setup_opencode_permissions_pilot.py",
     "setup_opencode_permissions_pilot_impl.py",

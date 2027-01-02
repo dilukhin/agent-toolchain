@@ -500,6 +500,7 @@ def main(binary):
             # Exercise the installed payload and public command even when the
             # hosted runner is elevated. Ordinary-user ACLs have a separate CI.
             core = root / "installed" / "core"
+            os.environ["AGENT_TOOLCHAIN_DATA_DIR"] = str(core.parent)
             bootstrap_core._copy_payload(ROOT, core, bootstrap_core.source_fingerprint(ROOT))
             bootstrap_core._publish_entrypoint(core)
             # Publish the bundled launchers using the installed core's identity.
@@ -621,6 +622,8 @@ def main(binary):
             assert not receipt.exists()
             check_git_preview(project, sibling, config, provider, core, version)
             check_revision_plan(project, config, provider, version)
+            from revision_delivery_ci import exercise
+            exercise(cli, root / "revision-session", config, provider, version, public)
             local = project / "opencode.json"
             local.write_text(json.dumps({"agents": {"build": {"permissions": [
                 {"action": "edit", "resource": "sample.txt", "effect": "deny"}]}}}), encoding="utf-8")
