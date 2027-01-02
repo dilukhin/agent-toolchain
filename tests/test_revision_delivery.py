@@ -126,6 +126,33 @@ class Delivery(unittest.TestCase):
             revision.withdraw(self.root)
         self.assertEqual(note.read_bytes(), b"other")
 
+    def test_incompatible_before_metadata_or_processes(self):
+        import argparse
+        import contextlib
+        import io
+        args = argparse.Namespace(profile_action="revision-preview", workspace=self.root,
+                                  repository="repo", profile_json=True)
+        def refused(reason):
+            stream = io.StringIO()
+            with contextlib.redirect_stdout(stream):
+                self.assertEqual(revision.run(args), 2)
+            self.assertEqual(json.loads(stream.getvalue()), dict(schema=1, mode="revision-preview",
+                                                                status="unverified", reason=reason))
+
+        with patch.object(revision, "_installed_launcher", side_effect=AssertionError), patch.object(
+                revision.git, "revision_conditions", side_effect=AssertionError):
+            with patch.object(revision.hashlib, "file_digest", None, create=True):
+                refused("python_digest")
+            (self.root / "repo").mkdir()
+            with patch.object(revision.hashlib, "file_digest", create=True), patch.object(
+                    revision.WorkspaceTrustProvider, "lookup", return_value=None):
+                refused("git_read")
+            with patch.object(revision.hashlib, "file_digest", create=True), patch.object(
+                    revision.WorkspaceTrustProvider, "lookup", return_value={"scopes": ["git_read"]}), patch.object(
+                    profile, "active", return_value=True):
+                refused("profile_conflict")
+        self.assertFalse(profile.revision_location(self.root).exists())
+
     def test_invalid_names_before_probe(self):
         with patch.object(revision, "_installed_launcher", side_effect=AssertionError):
             for name in ("..", "aux", "test/", "x\n", "a.b", "con", "d:repo", "a" * 64):

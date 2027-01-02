@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -17,7 +18,7 @@ import proxy_tools
 import setup_project_git as git
 from setup_project_git import require
 from setup_project_profile import _installed_launcher, _publish_package
-from setup_workspace_trust import _owned_state, _outside_workspace, _plain_stat, _writer_lock, observe_workspace
+from setup_workspace_trust import WorkspaceTrustProvider, _outside_workspace, _plain_stat, _writer_lock, observe_workspace
 from toolchain_state import canonical_state_dir
 
 
@@ -36,9 +37,25 @@ def add_modes(modes):
             parser.add_argument("--json", dest="profile_json", action="store_true")
 
 
+class Incompatible(ValueError):
+    """Fixed diagnostic codes only. Do not copy paths or configuration into reports."""
+
+
 def inspect(root, name):
     require(profile.valid_repository(name))
+    if not callable(getattr(hashlib, "file_digest", None)):
+        raise Incompatible("python_digest")
     state = canonical_state_dir()
+    target = root / name
+    _plain_stat(target, directory=True)
+    require(target.resolve(strict=True) == target)
+    observed = observe_workspace(str(target))
+    _outside_workspace(state, observed)
+    fact = WorkspaceTrustProvider().lookup(observed)
+    if not fact or "git_read" not in fact["scopes"]:
+        raise Incompatible("git_read")
+    if profile.active(root) or profile.active(target):
+        raise Incompatible("profile_conflict")
     _installed_launcher(state)
     initial = git.revision_conditions(root, name)
     require(initial["trusted"] and not initial["child_profile"])
@@ -189,6 +206,10 @@ def run(args):
             if not machine and report["eligible"]:
                 print(f"Папка {root}, копия {name}. Для revision-enable с теми же параметрами — --accept {stamp}")
         return 0
-    except (OSError, ValueError, RuntimeError, TypeError, KeyError, subprocess.SubprocessError):
+    except Incompatible as exc:
+        output("unverified", reason=exc.args[0])
+        return 2
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError, EOFError,
+            http.client.HTTPException, subprocess.SubprocessError):
         output("unverified")
         return 2
