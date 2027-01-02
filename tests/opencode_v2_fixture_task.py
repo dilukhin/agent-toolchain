@@ -10,6 +10,7 @@ import time
 
 # The sequence is identical before and after the candidate. A short real task
 # with deterministic model output removes model/provider variance from the test.
+REVISION_RESULTS = []
 CALLS = [
     ("read", {"path": "sample.txt"}),
     ("grep", {"pattern": "sample", "path": "sample.txt"}),
@@ -31,6 +32,8 @@ def local_model(*, advice_requests=None):
                 return
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             results = [m for m in request["messages"] if m["role"] == "tool"]
+            if len(results) == 1 and len(CALLS) == 1 and CALLS[0][0] == "git_revision":
+                REVISION_RESULTS.append(json.dumps(results[0]["content"]))
             index = len(results)
             names = {t["function"]["name"] for t in request.get("tools", [])}
             if advice_requests is not None:

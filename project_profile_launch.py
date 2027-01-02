@@ -95,7 +95,8 @@ def for_launch(env, argv, version, *, verified):
     if options and options[0] not in commands and not options[0].startswith("-") and Path(options[0]).is_dir():
         root = Path(options[0])
     root = root.resolve(strict=True)
-    if not active(root):
+    revision = revision_record(root)
+    if not revision and not active(root):
         return env
     if not verified:
         raise ValueError("Профиль требует подтверждённую установку OpenCode")
@@ -103,5 +104,102 @@ def for_launch(env, argv, version, *, verified):
         raise ValueError("Этот режим несовместим с разрешениями доверенного проекта")
     if any(a.partition("=")[0] in {"--server", "--attach", "--remote", "--no-standalone"} for a in argv):
         raise ValueError("Профиль проекта требует отдельный локальный сервер")
+    if revision:
+        if (version_number(version) != "2.4.6" or platform.machine().lower() not in {"amd64", "x86_64"}
+                or sys.platform not in {"win32", "linux"} or env.get("OPENCODE_CONFIG_CONTENT")):
+            raise ValueError("Профиль сверки несовместим. Для отключения используйте revision-disable")
+        entry = {"package": str(revision_location(root)), "options": {"root": str(root), "agent": "build"}}
+        rules = [{"action": "experimental.permission.save", "resource": value, "effect": "deny"}
+                 for value in ("git_revision:*", "shell:git --no-optional-locks *")]
+        return {**env, "OPENCODE_CONFIG_CONTENT": json.dumps({"plugins": [entry], "policies": rules})}
     directory, _ = location(root)
     return configured_env(env, root, policy_dir(directory), version)
+
+
+# Included in both the core and the immutable proxy-tools release.
+REVISION_PINS = {
+    "bridge.py": "306523681a3a747585030521c47aed9b9de32968e2d3f3f50886bf13ce3c3724",
+    "revision_reader.py": "35832108dac96885c3e8d530e243d2d3f73dbfeb9138d751ebd3b52bd08a40c3",
+    "profile.js": "cb9f1d16f3d140ba5f8acfb8328ee4df9e1a9ffaed13e0c5eff6e95eb57dee7e",
+    "package.json": DIGESTS["package.json"],
+    "project_git_status.py": "1bda355050ac59eb947a3895b992f2dfdd2782252a684c8b50f961a16ff168a7",
+}
+
+
+def revision_location(root):
+    directory, path = location(root)
+    return directory / ("revision-" + path.stem)
+
+
+def revision_sources(root, core=None):
+    from setup_lib import data_root
+    core = core or data_root() / "core"
+    base = core / "templates" / "git-revision-v1"
+    files = {}
+    for name, digest in REVISION_PINS.items():
+        path = (core if name == "project_git_status.py" else base) / name
+        if (_plain_stat(path).st_size > 65536 or path.resolve(strict=True) != path
+                or path.is_relative_to(root) or hashlib.sha256(path.read_bytes()).hexdigest() != digest):
+            raise ValueError("Нарушена целостность пакета сверки ревизий")
+        files[name] = path
+    return files
+
+
+def revision_package(root, record, core=None):
+    files = revision_sources(root, core)
+    python = Path(sys.executable).resolve(strict=True)
+    if python.is_relative_to(root) or python.stat().st_size > 64 * 1024 * 1024:
+        raise ValueError("Не подтверждён интерпретатор")
+    body = encoded(record)
+    checks = [[str(files[k]), v] for k, v in REVISION_PINS.items()]
+    checks += [[str(python), hashlib.sha256(python.read_bytes()).hexdigest()],
+               [str(revision_location(root) / "activation.json"), hashlib.sha256(body).hexdigest()]]
+    spec = dict(record=record, python=str(python), files=checks, bridge=str(files["bridge.py"]))
+    return {"package.json": files["package.json"].read_bytes(), "profile.js": files["profile.js"].read_bytes(),
+            "binding.js": b"export default " + encoded(spec), "activation.json": body}
+
+
+def valid_repository(name):
+    return (isinstance(name, str) and re.fullmatch("[A-Za-z][A-Za-z0-9_-]{0,62}", name)
+            and not re.fullmatch("con|prn|aux|nul|com[0-9]|lpt[0-9]", name.lower()))
+
+
+def revision_record(root, core=None):
+    folder = revision_location(root)
+    if not os.path.lexists(folder):
+        return None
+    state = canonical_state_dir()
+    _owned_state(state, required=True)
+    _outside_workspace(state, observe_workspace(str(root)))
+    _plain_stat(folder.parent, directory=True)
+    _plain_stat(folder, directory=True)
+    path = folder / "activation.json"
+    if _plain_stat(path).st_size > 16384:
+        raise ValueError("Повреждена запись сверки")
+    row = json.loads(path.read_bytes())
+    if (not isinstance(row, dict) or set(row) != {"schema", "parent", "root", "repository", "target", "generation"}
+            or row["schema"] != "revision/1" or row["root"] != str(root)
+            or not valid_repository(row["repository"])
+            or not isinstance(row["target"], dict) or not isinstance(row["generation"], str)
+            or not re.fullmatch("[0-9a-f]{32}", row["generation"])):
+        raise ValueError("Неверная запись сверки")
+    target = root / row["repository"]
+    observed = observe_workspace(str(target))
+    from setup_workspace_trust import WorkspaceTrustProvider
+    fact = WorkspaceTrustProvider().lookup(observed)
+    if (active(root) or active(target) or not fact or "git_read" not in fact["scopes"]
+            or row["target"].get("workspace") != observed
+            or any(os.path.lexists(p / ".git") for p in (root, *root.parents))
+            or any(os.path.lexists(target / f) for f in (".opencode", "opencode.json", "opencode.jsonc",
+                                                          ".opencode.json", ".opencode.jsonc", "tui.json", "tui.jsonc", ".gitmodules"))):
+        raise ValueError("Изменились условия сверки или отозван git_read")
+    info = _plain_stat(root, directory=True)
+    if row["parent"] != f"{info.st_dev}:{info.st_ino}":
+        raise ValueError("Изменился каталог запуска")
+    package = revision_package(root, row, core)
+    if {p.name for p in folder.iterdir()} != set(package):
+        raise ValueError("Изменён состав профиля сверки")
+    for name, data in package.items():
+        if _plain_stat(folder / name).st_size != len(data) or (folder / name).read_bytes() != data:
+            raise ValueError("Изменён файл профиля сверки")
+    return row

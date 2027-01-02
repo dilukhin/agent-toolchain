@@ -13,6 +13,11 @@ on:
       - 'project_git_status.py'
       - 'bootstrap_core.py'
       - 'templates/git-status-v2/**'
+      - 'templates/git-revision-v1/**'
+      - 'tests/revision_delivery_ci.py'
+      - 'tests/test_revision_delivery.py'
+      - 'tests/test_tool_choice_instructions.py'
+      - 'setup_lib.py'
       - 'tests/test_project_git_preview.py'
       - 'tests/test_project_git_status.py'
       - 'templates/trusted-project-v2/**'
@@ -39,6 +44,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Проверка поставки и пользовательских инструкций
+        run: python -B -m unittest tests.test_toolchain_update tests.test_global_agents_split tests.test_tool_choice_instructions -v
       - name: Проверка отдельного чтения Git
         if: matrix.version == '2.4.6'
         run: python tests/test_project_git_status.py -v
