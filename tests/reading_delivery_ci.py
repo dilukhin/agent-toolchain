@@ -77,7 +77,7 @@ def run(binary, temp):
                 assert found == ["Found 1 matches", f"{sample}:", "  Line 2: R2Needle"]
             assert sample.read_bytes() == data and other.read_bytes() == b"other\n"
             expected = stage in ("updated", "repeat")
-            assert observed == [expected] * 3, (stage, observed)
+            assert observed == [(expected, expected, stage == "override")] * 3, (stage, observed)
             print(f"READING_DELIVERY stage={stage} advice={expected} verified=3 prompts=0 ui=unknown", flush=True)
 
 

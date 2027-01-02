@@ -20,6 +20,16 @@ CALLS = [
 ]
 
 
+def observe_choice(messages):
+    reading = "читай обычный файл через `read`, ищи имена через `glob`, текст через `grep`"
+    scope = ("Для дочерних агентов", "не даёт прав", "ASK и DENY", "не читай секреты")
+    revisions = ("git_revision", "mode=refs", "mode=verify", "Не обходи решение")
+    texts = [json.dumps(msg["content"], ensure_ascii=False) for msg in messages]
+    return (any(reading in t for t in texts),
+            any(all(key in t for key in (reading, *scope, *revisions)) for t in texts),
+            any("Правила владельца." in t for t in texts))
+
+
 @contextmanager
 def local_model(*, advice_requests=None, observed_choices=None):
     class Handler(BaseHTTPRequestHandler):
@@ -36,9 +46,7 @@ def local_model(*, advice_requests=None, observed_choices=None):
                 REVISION_RESULTS.append(json.dumps(results[0]["content"]))
             if observed_choices is not None and not results and request.get("tools"):
                 # Only record presence, never log system messages or tool outputs.
-                context = json.dumps(request["messages"], ensure_ascii=False)
-                observed_choices.append(all(x in context for x in ("Для дочерних агентов",
-                                                                  "git_revision", "mode=refs", "mode=verify")))
+                observed_choices.append(observe_choice(request["messages"]))
             index = len(results)
             names = {t["function"]["name"] for t in request.get("tools", [])}
             if advice_requests is not None:
