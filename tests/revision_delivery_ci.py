@@ -96,6 +96,12 @@ def exercise(cli, parent, config, provider, version, public):
         marker = revision_location(parent) / "activation.json"
         activation = marker.read_bytes()
         cli(parent, *enabled, "--accept", digest)
+        cli(parent, *enabled, "--accept", "invalid", expected=2)
+        rules["permission"]["bash"][commands["refs"]] = "deny"
+        config.write_bytes(json.dumps({**rules, "provider": provider}).encode())
+        assert json.loads(cli(parent, "revision-status", "--json"))["status"] == "blocked"
+        cli(parent, *enabled, "--accept", digest, expected=2)
+        config.write_bytes(expected)
         assert activation == marker.read_bytes()
         assert registry.read_bytes() == saved and config.read_bytes() == expected
         with proxy_tools.project_probe_environment() as env:

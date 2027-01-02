@@ -170,7 +170,11 @@ def run(args):
         if action == "revision-enable":
             if row:
                 require(row["repository"] == args.repository)
-                output("registered")
+                report, record, digest = inspect(root, args.repository)
+                require({**record, "generation": row["generation"]} == row and report["eligible"])
+                require(args.accept is None or args.accept == digest)
+                require(profile.revision_record(root) == row)
+                output("registered", **report)
             else:
                 enable(root, args.repository, args.accept)
             return 0
