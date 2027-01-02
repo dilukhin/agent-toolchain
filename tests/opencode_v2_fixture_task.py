@@ -21,7 +21,7 @@ CALLS = [
 
 
 @contextmanager
-def local_model(*, advice_requests=None):
+def local_model(*, advice_requests=None, observed_choices=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -34,6 +34,11 @@ def local_model(*, advice_requests=None):
             results = [m for m in request["messages"] if m["role"] == "tool"]
             if len(results) == 1 and len(CALLS) == 1 and CALLS[0][0] == "git_revision":
                 REVISION_RESULTS.append(json.dumps(results[0]["content"]))
+            if observed_choices is not None and not results and request.get("tools"):
+                # Only record presence, never log system messages or tool outputs.
+                context = json.dumps(request["messages"], ensure_ascii=False)
+                observed_choices.append(all(x in context for x in ("Для дочерних агентов",
+                                                                  "git_revision", "mode=refs", "mode=verify")))
             index = len(results)
             names = {t["function"]["name"] for t in request.get("tools", [])}
             if advice_requests is not None:

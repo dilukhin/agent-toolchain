@@ -15,6 +15,7 @@ on:
       - 'templates/git-status-v2/**'
       - 'templates/git-revision-v1/**'
       - 'tests/revision_delivery_ci.py'
+      - 'tests/reading_delivery_ci.py'
       - 'tests/test_revision_delivery.py'
       - 'tests/test_tool_choice_instructions.py'
       - 'setup_lib.py'
@@ -90,5 +91,8 @@ jobs:
           curl --fail --location --retry 2 -o "$archive" "https://github.com/anomalyco/opencode/releases/download/v$VERSION/$archive"
           echo "$digest  $archive" | sha256sum --check
           if [[ "$RUNNER_OS" == Windows ]]; then python -m zipfile -e "$archive" .; else tar -xzf "$archive"; fi
+          if [[ "$VERSION" == 2.4.6 ]]; then
+            python "$GITHUB_WORKSPACE/tests/reading_delivery_ci.py" --binary "./$binary"
+          fi
           python "$GITHUB_WORKSPACE/tests/run_opencode_v2_permissions.py" --binary "./$binary" --version "$VERSION"
           python "$GITHUB_WORKSPACE/tests/run_trusted_project_v2_cli.py" --binary "./$binary"
