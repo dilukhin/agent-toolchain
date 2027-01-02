@@ -87,7 +87,7 @@ class PreviewTests(unittest.TestCase):
             self.assertEqual(data["direct_extra_asks"], ["verify"])
             self.assertFalse(data["save_verified"])
             self.assertTrue(all(x["extra_ask"] for x in data["status_controls"].values()))
-            for name in ("nested", "workspace-trust.json"):
+            for name in ("sample", "nested", "workspace-trust.json"):
                 decisions.side_effect = [(before, "same"), (limited, "same")]
                 other = preview.revision_plan(Path.cwd(), name, args[-1])
                 self.assertFalse(other["fixture_name_supported"])
@@ -95,6 +95,9 @@ class PreviewTests(unittest.TestCase):
                 self.assertEqual(other["cases"]["verify"]["direct_shell"], "unknown")
                 self.assertEqual(other["cases"]["verify"]["original"], before["verify"])
                 self.assertEqual(other["cases"]["refs"]["direct_shell"], "deny")
+                with self.subTest(repository=name):
+                    self.check_revision_names(other, name)
+            self.check_revision_names(data, "repo")
             self.assertEqual(data["cases"]["refs"]["permissions"], "deny")
             self.assertEqual(data["cases"]["verify"]["with_current_trust"], "unavailable")
             self.assertNotIn(args[-1], json.dumps(data))
@@ -106,6 +109,21 @@ class PreviewTests(unittest.TestCase):
             observe.side_effect = [state, state, state, {**state, "trusted": True}]
             with self.assertRaises(ValueError):
                 preview.revision_plan(*args)
+
+    def check_revision_names(self, report, name):
+        output = io.StringIO()
+        with patch.object(preview, "revision_plan", return_value=report), redirect_stdout(output):
+            self.assertEqual(preview.run_revision_plan(Path.cwd(), name, "b" * 40, False), 0)
+        text = output.getvalue()
+        self.assertNotIn("Имя вне испытанной схемы", text)
+        self.assertIn("Пригодность копии для исполнения не подтверждена", text)
+        self.assertEqual("Имя совпадает с repo" in text, name == "repo")
+        self.assertEqual("проверено только имя repo" in text, name != "repo")
+        self.assertEqual("Имя совпадает с sample" in text, name == "sample")
+        self.assertEqual("Совпадает только форма имени" in text, name in ("repo", "nested"))
+        self.assertEqual("для такого имени не проверена" in text, name == "workspace-trust.json")
+        if name not in ("repo", "sample"):
+            self.assertNotIn(name, text)
 
     def test_revision_matrix_and_text(self):
         for tool, shell, final, first, second, extra in (
@@ -130,7 +148,7 @@ class PreviewTests(unittest.TestCase):
                 cases = dict.fromkeys(("refs", "verify"), row)
                 report = {"child_profile_enabled": False, "git_read_confirmed": True,
                           "fixture_name_supported": True, "status_controls": preview.status_controls(controls(), controls()),
-                          "exact_call": preview.exact_call_forecast("sample", cases, True), "cases": cases,
+                          "exact_call": preview.exact_call_forecast("repo", cases, True), "cases": cases,
                           "extra_asks": ["refs", "verify"] if extra else []}
                 output = io.StringIO()
                 with patch.object(preview, "revision_plan", return_value=report), redirect_stdout(output):

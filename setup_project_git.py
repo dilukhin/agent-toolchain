@@ -463,8 +463,11 @@ def run_revision_plan(workspace, repository, commit, as_json):
           ("включён." if report["child_profile_enabled"] else "выключен."))
     print("Для дочерней копии git_read " +
           ("подтверждено." if report["git_read_confirmed"] else "не подтверждено. Инструмент недоступен."))
-    if not report["fixture_name_supported"]:
-        print("Имя вне испытанной схемы. Порядок вопросов условный, решение профиля неизвестно.")
+    if report["fixture_name_supported"]:
+        print("Имя совпадает с repo из опыта №90 с прямым вызовом.")
+    else:
+        print("Для прямого вызова в опыте №90 проверено только имя repo. "
+              "Порядок вопросов условный, решение профиля неизвестно.")
     print("Проверены только основные элементы Git. Пригодность копии для исполнения не подтверждена.")
     print("Ограничение сохранения Always отдельно не проверялось.")
     for mode, title in (("verify", "Проверка коммита"), ("refs", "Сверка HEAD и origin/main")):
@@ -493,8 +496,11 @@ def run_revision_plan(workspace, repository, commit, as_json):
     exact = report["exact_call"]
     if exact["name_shape_matches"]:
         print("Если точная строка передана инструменту, действуют обе проверки выше.")
-        if not exact["fixture_name_matches"]:
-            print("Совпадает только форма имени. Для этой папки передача не проверена.")
+        if exact["fixture_name_matches"]:
+            print("Имя совпадает с sample из опыта №91 с передачей строки инструменту. "
+                  "Для этой рабочей копии передача не проверена.")
+        else:
+            print("Совпадает только форма имени из опыта №91. Для этой папки передача не проверена.")
         for mode, row in exact["cases"].items():
             print(f"{mode} по правилам — {EFFECT[row['rule_result']]}.")
             if row["keeps_original_allow_if_routed"] is True:
